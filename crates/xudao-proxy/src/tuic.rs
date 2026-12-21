@@ -160,13 +160,28 @@ impl TuicOutbound {
                     error = ProxyError::Io(io);
                     continue;
                 }
-                socket => socket?.into_std()?,
+                socket => socket?,
             };
             let mut endpoint_config = EndpointConfig::default();
             endpoint_config
                 .max_udp_payload_size(MAX_QUIC_PAYLOAD)
                 .map_err(|_| ProxyError::Connect("invalid TUIC QUIC UDP payload limit".into()))?;
-            let endpoint = Endpoint::new(endpoint_config, None, socket, Arc::new(socket::Runtime))?;
+            // Quinn's native UDP backend can open unapproved GSO/GRO probe sockets.
+            let endpoint = if dialer.requires_protection() {
+                Endpoint::new_with_abstract_socket(
+                    endpoint_config,
+                    None,
+                    Arc::new(socket::ProtectedSocket { io: socket }),
+                    Arc::new(quinn::TokioRuntime),
+                )
+            } else {
+                Endpoint::new(
+                    endpoint_config,
+                    None,
+                    socket.into_std()?,
+                    Arc::new(socket::Runtime),
+                )
+            }?;
             let connecting = endpoint.connect_with(config.clone(), address, &identity);
             let owner = EndpointOwner::new(endpoint, permit);
             let connecting = connecting.map_err(|error| {
@@ -257,7 +272,9 @@ struct Flow {
 }
 
 async fn setup<T>(dialer: &Dialer, open: impl Future<Output = Result<T>>) -> Result<T> {
-    if !dialer.permits(SocketPath::Tuic) {
+    if !dialer.permits(SocketPath::Tuic)
+        || (dialer.requires_protection() && dialer.mark().is_some())
+    {
         return Err(ProtectError.into());
     }
     timeout(SETUP_TIMEOUT, open)

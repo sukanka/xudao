@@ -69,11 +69,8 @@ mod tests {
         }
         assert!(sockets.permits(SocketPath::DirectDoq));
         assert!(sockets.permits(SocketPath::Hysteria2));
-        for path in [
-            SocketPath::Tuic,
-            SocketPath::SystemLookup,
-            SocketPath::ProviderDownload,
-        ] {
+        assert!(sockets.permits(SocketPath::Tuic));
+        for path in [SocketPath::SystemLookup, SocketPath::ProviderDownload] {
             assert!(!slot.can_protect(path));
             assert!(!sockets.permits(path));
         }
@@ -83,6 +80,7 @@ mod tests {
         slot.revoke();
         assert!(!can_protect_socket(&slot, 2));
         assert!(!sockets.permits(SocketPath::DirectDoq));
+        assert!(!sockets.permits(SocketPath::Tuic));
         assert_eq!(sockets.protect(&caller, None), Err(ProtectError));
         install_protect_fd(&slot, |_| false).unwrap();
         assert_eq!(sockets.protect(&caller, None), Err(ProtectError));

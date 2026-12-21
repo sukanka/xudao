@@ -88,7 +88,6 @@ impl ProfileLoader {
 }
 
 // Only an implicit GLOBAL made from proxy nodes is safe to offer (ADR 0073).
-// TUIC cannot satisfy Android socket protection and cannot be the only choice.
 pub(crate) fn pure_proxy_list(config: &Config) -> bool {
     if config.mode != RoutingMode::Rule || !config.rules.is_empty() || !config.groups.is_empty() {
         return false;
@@ -102,7 +101,6 @@ pub(crate) fn pure_proxy_list(config: &Config) -> bool {
             Outbound::Direct if name == DIRECT => (),
             Outbound::Reject if name == REJECT => (),
             Outbound::Direct | Outbound::Reject => return false,
-            Outbound::Tuic(_) => (),
             _ => usable = true,
         }
     }
@@ -297,6 +295,30 @@ fn denied() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tuic_alone_is_a_usable_proxy_for_an_implicit_global() {
+        use std::io::Write;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut profile = tempfile::NamedTempFile::with_suffix_in(".yaml", root.path()).unwrap();
+        profile
+            .write_all(
+                b"proxies:
+  - name: relay
+    type: tuic
+    server: 127.0.0.1
+    port: 443
+    uuid: 11111111-1111-4111-8111-111111111111
+    password: fixture
+",
+            )
+            .unwrap();
+        let mut config = load(root.path(), profile.path(), 1500).unwrap().config;
+        assert!(pure_proxy_list(&config));
+        config.outbounds.insert("bypass".into(), Outbound::Direct);
+        assert!(!pure_proxy_list(&config));
+    }
 
     #[test]
     fn profile_tcp_limit_overrides_the_forwarder_default() {

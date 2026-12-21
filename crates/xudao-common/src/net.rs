@@ -148,6 +148,7 @@ impl ProtectorSlot {
                 | SocketPath::DnsUdp
                 | SocketPath::DirectDoq
                 | SocketPath::Hysteria2
+                | SocketPath::Tuic
         ) && self.active()
     }
 

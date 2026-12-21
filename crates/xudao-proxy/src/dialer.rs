@@ -148,6 +148,10 @@ impl Dialer {
         self.mark
     }
 
+    pub(crate) fn requires_protection(&self) -> bool {
+        self.sockets.requires_protection()
+    }
+
     pub(crate) fn permits(&self, path: SocketPath) -> bool {
         self.sockets.permits(path)
     }

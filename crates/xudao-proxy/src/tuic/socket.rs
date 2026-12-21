@@ -1,15 +1,80 @@
 use std::future::Future;
 use std::io::{self, IoSliceMut};
+use std::mem::MaybeUninit;
 use std::net::{SocketAddr, UdpSocket};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Instant;
 
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncTimer, AsyncUdpSocket, Runtime as QuinnRuntime, TokioRuntime, UdpPoller};
+use tokio::io::ReadBuf;
 
 use super::MAX_QUIC_PAYLOAD;
+
+#[derive(Debug)]
+pub(super) struct ProtectedSocket {
+    pub(super) io: tokio::net::UdpSocket,
+}
+
+impl AsyncUdpSocket for ProtectedSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        Box::pin(ProtectedPoller(self))
+    }
+
+    fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+        if transmit.contents.len() > usize::from(MAX_QUIC_PAYLOAD) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.io
+            .try_send_to(transmit.contents, transmit.destination)
+            .map(|_| ())
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        // Quinn supplies exactly the advertised limit. Read one extra byte so
+        // recv_from cannot truncate an oversized packet into a valid one.
+        let mut storage = [MaybeUninit::uninit(); MAX_QUIC_PAYLOAD as usize + 1];
+        let mut buf = ReadBuf::uninit(&mut storage);
+        let addr = ready!(self.io.poll_recv_from(cx, &mut buf))?;
+        let packet = buf.filled();
+        let len = if packet.len() <= usize::from(MAX_QUIC_PAYLOAD) && packet.len() <= bufs[0].len()
+        {
+            bufs[0][..packet.len()].copy_from_slice(packet);
+            packet.len()
+        } else {
+            0
+        };
+        meta[0] = RecvMeta {
+            addr,
+            len,
+            stride: len,
+            ecn: None,
+            dst_ip: None,
+        };
+        Poll::Ready(Ok(1))
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.io.local_addr()
+    }
+}
+
+#[derive(Debug)]
+struct ProtectedPoller(Arc<ProtectedSocket>);
+
+impl UdpPoller for ProtectedPoller {
+    fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // A TUIC endpoint has one connection and one waiting writer.
+        self.0.io.poll_send_ready(cx)
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct Runtime;
@@ -52,7 +117,7 @@ impl AsyncUdpSocket for LimitedSocket {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        let received = std::task::ready!(self.0.poll_recv(cx, bufs, meta))?;
+        let received = ready!(self.0.poll_recv(cx, bufs, meta))?;
         for packet in &mut meta[..received] {
             // Quinn uses the advertised maximum to size its receive batches.
             // With GRO, the buffer can still accommodate an oversized UDP packet.

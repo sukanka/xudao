@@ -246,7 +246,7 @@ async fn hysteria2_does_not_send_quic_when_protection_is_refused() {
 }
 
 #[tokio::test]
-async fn tuic_refuses_protected_tcp_and_udp_before_resolving_or_binding() {
+async fn tuic_rejects_conflicting_marks_and_revocation_before_dns_or_bind() {
     struct UnusedResolver;
 
     #[async_trait]
@@ -274,14 +274,18 @@ async fn tuic_refuses_protected_tcp_and_udp_before_resolving_or_binding() {
         }
     })
     .unwrap();
-    let dialer = Dialer {
-        sockets: OutboundSockets::protected(slot),
+    let mut dialer = Dialer {
+        sockets: OutboundSockets::protected(slot.clone()),
         resolver: Some(Arc::new(UnusedResolver)),
         ..Dialer::default()
     };
     let target = Target::parse_authority("target.test:53").unwrap();
-    for server in ["node.test", "127.0.0.1"] {
-        let tuic = Outbound::Tuic(TuicOutbound::new(server, 443, [1; 16], "test", None));
+    let tuic = Outbound::Tuic(TuicOutbound::new("node.test", 443, [1; 16], "test", None));
+    for mark in [Some(0), Some(0x1234), None] {
+        dialer.mark = mark;
+        if mark.is_none() {
+            slot.revoke();
+        }
         assert!(matches!(
             tuic.connect(&target, &dialer).await,
             Err(ProxyError::Protect(_))

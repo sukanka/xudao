@@ -698,16 +698,20 @@ async fn dead_pin_tcp_retry_requires_a_permitted_backup() {
     };
     assert!(matches!(
         slow_primary("auto").await,
-        Ok(tcp::Attempt::Connected(()))
+        Ok(tcp::Attempt::Retry(backup)) if backup.name == "tuic"
     ));
 
     let pending = slow_primary("ordered");
     confirm_backup(&state, "ordered").await;
-    assert_eq!(protected.group_now("ordered").as_deref(), Some("b"));
+    assert_eq!(protected.group_now("ordered").as_deref(), Some("tuic"));
     assert_eq!(protected.group_fixed("ordered").as_deref(), Some("web"));
     // The pending setup must recheck even a concurrently confirmed backup.
     slot.revoke();
     assert!(matches!(pending.await, Ok(tcp::Attempt::Connected(()))));
+    assert!(matches!(
+        slow_primary("auto").await,
+        Ok(tcp::Attempt::Connected(()))
+    ));
 }
 
 #[cfg(not(target_os = "android"))]
@@ -741,10 +745,11 @@ fn protected_tcp_and_preview_require_a_permitted_udp_winner() {
     };
     // TUIC is the actual cold UDP winner. Do not substitute the runner-up for TCP.
     assert_eq!(route(&state, "auto").outbound_name, "tuic");
-    check("auto", "a");
+    check("auto", "tuic");
     check("native", "hy");
     check("tunnel", "b");
     slot.revoke();
+    check("auto", "a");
     check("native", "a");
     check("tunnel", "a");
 }

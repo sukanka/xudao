@@ -842,37 +842,80 @@ fn hysteria2_forwarder_sends_quic_only_after_socket_approval() {
 }
 
 #[test]
-fn protected_forwarder_blocks_tuic_on_both_transports() {
+fn tuic_forwarder_requires_approval_before_quic_for_tcp_and_udp() {
     let root = tempfile::tempdir().unwrap();
-    let upstream = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    upstream.set_nonblocking(true).unwrap();
-    let port = upstream.local_addr().unwrap().port();
-    let path = profile(
-        root.path(),
-        &format!(
-            "dns: {{enable: false}}\nproxies: [{{name: relay, type: tuic, server: 127.0.0.1, port: {port}, password: fixture, uuid: 11111111-1111-4111-8111-111111111111}}]\nrules: ['MATCH,relay']\n"
-        ),
-    );
-    let (original, peer) = pair(true);
-    let (options, _, approvals) = options();
-    let mut engine =
-        AndroidForwarder::start(root.path(), &path, original.as_fd(), MTU as i32, options).unwrap();
     let client = (CLIENT4, 40808).into();
     let target = (REMOTE4, 443).into();
-    open_tcp(&peer, client, target, b"first");
-    send(
-        &peer,
-        &build_udp_packet(client, target, b"first", MTU).unwrap(),
-    );
-    wait_for_stats(&engine, |stats| {
-        stats.tcp.established == 1 && stats.tcp.live_flows == 0 && stats.udp.flows_failed == 1
-    });
-    assert_eq!(engine.stop().unwrap().stats.udp.egress_packets, 0);
-    assert_eq!(approvals.load(Ordering::Relaxed), 0);
-    assert_eq!(
-        upstream.recv_from(&mut [0]).unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock
-    );
+    for transport in [Type::STREAM, Type::DGRAM] {
+        let upstream = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        upstream.set_nonblocking(true).unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let path = profile(
+            root.path(),
+            &format!(
+                "dns: {{enable: false}}\nproxies: [{{name: relay, type: tuic, server: 127.0.0.1, port: {port}, password: fixture, uuid: 11111111-1111-4111-8111-111111111111}}]\nrules: ['MATCH,relay']\n"
+            ),
+        );
+        let assert_silent = || {
+            assert_eq!(
+                upstream.recv_from(&mut [0]).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        };
+        for approve in [false, true] {
+            let slot = Arc::new(ProtectorSlot::default());
+            let (pending, requests) = mpsc::channel();
+            slot.install(move |fd: BorrowedFd<'_>| {
+                let socket = SockRef::from(&fd);
+                assert_eq!(socket.r#type().unwrap(), Type::DGRAM);
+                assert_eq!(socket.local_addr().unwrap().as_socket().unwrap().port(), 0);
+                assert!(socket.peer_addr().is_err());
+                let (reply, decision) = mpsc::sync_channel(1);
+                pending.send(reply).unwrap();
+                decision.recv_timeout(WAIT).unwrap()
+            })
+            .unwrap();
+            let options = ForwarderOptions {
+                sockets: OutboundSockets::protected(slot.clone()),
+                ..Default::default()
+            };
+            let (original, peer) = pair(true);
+            let mut engine =
+                AndroidForwarder::start(root.path(), &path, original.as_fd(), MTU as i32, options)
+                    .unwrap();
+            if transport == Type::STREAM {
+                open_tcp(&peer, client, target, b"first");
+            } else {
+                send(
+                    &peer,
+                    &build_udp_packet(client, target, b"first", MTU).unwrap(),
+                );
+            }
+            let reply = requests.recv_timeout(WAIT).unwrap();
+            assert_silent();
+            if approve {
+                reply.send(Ok(())).unwrap();
+                wait_readable(&upstream);
+                let mut packet = [0; MTU];
+                let (size, source) = upstream.recv_from(&mut packet).unwrap();
+                assert!(source.ip().is_loopback());
+                assert!((1200..=1400).contains(&size));
+                assert_eq!(packet[0] & 0xb0, 0x80); // QUIC v1 Initial, ignoring the fixed bit.
+                assert_eq!(&packet[1..5], &[0, 0, 0, 1]);
+                assert_eq!(slot.failures(), 0);
+            } else {
+                reply.send(Err(ProtectError)).unwrap();
+                wait_for_stats(&engine, |stats| match transport {
+                    Type::STREAM => stats.tcp.established == 1 && stats.tcp.live_flows == 0,
+                    _ => stats.udp.flows_failed == 1,
+                });
+                assert_eq!(slot.failures(), 1);
+                assert_silent();
+            }
+            assert_eq!(engine.stop().unwrap().stats.udp.egress_packets, 0);
+            assert!(requests.try_recv().is_err());
+        }
+    }
 }
 
 #[cfg(feature = "ssh")]
