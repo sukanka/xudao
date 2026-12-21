@@ -131,6 +131,7 @@ jobs:
             python3 -B tests/netns/ebpf_bench.py --run \
             --bin "$PWD/target/release/xudao" \
             --candidate-abi 3 \
+            --router-cpu \
             --iterations 3 \
             --sizes 64 512 1400 \
             --seconds 2 \

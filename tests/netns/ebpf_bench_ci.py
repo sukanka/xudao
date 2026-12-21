@@ -9,6 +9,18 @@ and last records alone.
 import json
 import sys
 
+ROUTER_CPU_FIELDS = (
+    "cpu",
+    "busy_ticks",
+    "busy_seconds",
+    "steal_ticks",
+    "tick_seconds",
+    "seconds_per_completion",
+    "microseconds_per_completion",
+    "verified_one_way_payload_bits",
+    "cpu_seconds_per_gbit",
+)
+
 
 class ValidationError(Exception):
     """The JSONL does not describe a complete benchmark run."""
@@ -63,18 +75,21 @@ def expected_plan(metadata):
             isinstance(order, list) and order,
             f"metadata.trial_order[{iteration - 1}] must be a non-empty list",
         )
-        require(
-            len(set(order)) == len(order),
-            f"metadata.trial_order[{iteration - 1}] repeats a mode",
-        )
         for mode in order:
             require(
                 isinstance(mode, str) and mode,
                 "metadata.trial_order entries must be mode names",
             )
-            require(
-                mode in binaries, f"metadata.trial_order names unknown mode {mode!r}"
-            )
+        require(
+            len(set(order)) == len(order),
+            f"metadata.trial_order[{iteration - 1}] repeats a mode",
+        )
+        require(
+            set(order) == set(binaries),
+            f"metadata.trial_order[{iteration - 1}] must name every mode in "
+            "metadata.binaries",
+        )
+        for mode in order:
             abi = binaries[mode].get("abi")
             require(
                 isinstance(abi, int), f"metadata.binaries[{mode!r}] has no integer abi"
@@ -108,6 +123,9 @@ def validate(records):
         for iteration, mode, abi in trials
         for name in names
     ]
+    sample_records = [
+        record for record in records if record.get("record") == "sample"
+    ]
     samples = [
         (
             record.get("iteration"),
@@ -115,8 +133,7 @@ def validate(records):
             record.get("abi"),
             record.get("case"),
         )
-        for record in records
-        if record.get("record") == "sample"
+        for record in sample_records
     ]
     for position, (actual, wanted) in enumerate(zip(samples, expected), 1):
         require(actual == wanted, f"sample {position} is {actual}, expected {wanted}")
@@ -130,6 +147,30 @@ def validate(records):
         f"but the JSONL has {len(samples)} samples",
     )
 
+    router_cpu = records[0].get("router_cpu")
+    if isinstance(router_cpu, dict) and router_cpu.get("enabled") is True:
+        cpu = router_cpu.get("cpu")
+        require(
+            isinstance(cpu, int),
+            "metadata.router_cpu.cpu must be an integer when sampling is enabled",
+        )
+        for position, record in enumerate(sample_records, 1):
+            observed = record.get("router_cpu")
+            require(
+                isinstance(observed, dict),
+                f"sample {position} is missing its router_cpu record",
+            )
+            require(
+                observed.get("cpu") == cpu,
+                f"sample {position} router_cpu.cpu is {observed.get('cpu')!r}, "
+                f"expected {cpu}",
+            )
+            missing = [field for field in ROUTER_CPU_FIELDS if field not in observed]
+            require(
+                not missing,
+                f"sample {position} router_cpu is missing {missing}",
+            )
+
     topology = [
         (record.get("iteration"), record.get("mode"), record.get("abi"))
         for record in records
@@ -140,14 +181,15 @@ def validate(records):
         f"topology records do not match the {len(trials)} planned trials",
     )
 
-    summaries = {
+    summaries = [
         (record.get("case"), record.get("mode"))
         for record in records
         if record.get("record") == "summary"
-    }
+    ]
     wanted_summaries = {(name, mode) for _, mode, _ in trials for name in names}
+    require(len(summaries) == len(set(summaries)), "duplicate summary records")
     require(
-        summaries == wanted_summaries,
+        set(summaries) == wanted_summaries,
         "summary records do not cover every planned mode and case",
     )
     return {"samples": len(samples), "trials": len(trials), "cases": len(names)}

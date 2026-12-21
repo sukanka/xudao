@@ -35,9 +35,15 @@ cargo build --release -p xudao --features ebpf
 python3 tests/netns/ebpf_bench.py --smoke
 
 sudo python3 tests/netns/ebpf_bench.py --run --candidate-abi 3 --cpus 2 4 6 \
+  --router-cpu \
   --iterations 6 --sizes 64 512 1400 --seconds 2 --pps 10000 \
   > ebpf-bench.jsonl
 ```
+
+`--router-cpu` additionally samples the assigned router CPU from
+`/proc/stat` for each measured case. Without it, samples have no `router_cpu`
+record. The fields and their limits are described under
+[Evidence and output](#evidence-and-output).
 
 The smoke command exercises pacing, echo validation, summary calculations,
 and path-counter checks without privilege. Where local socket binds are
@@ -86,19 +92,30 @@ with `XUDAO_EBPF_OBJECT` pointing at that object and verifies the embedded
 bytes. It does not build or run the Android GKI variant. It then runs:
 
 ```sh
-sudo python3 -B tests/netns/ebpf_bench.py --run \
-  --bin "$PWD/target/release/xudao" --candidate-abi 3 \
+sudo -n unshare --mount --pid --fork --kill-child --mount-proc \
+  --propagation private -- \
+  python3 -B tests/netns/ebpf_bench.py --run \
+  --bin "$PWD/target/release/xudao" --candidate-abi 3 --router-cpu \
   --iterations 3 --sizes 64 512 1400 --seconds 2 --warmup 0.5 \
   --pps 10000 --short-requests 64 --drain 0.25 --timeout 0.5 \
   > ebpf-benchmark.jsonl 2> ebpf-benchmark.log
 ```
 
+The private PID and mount namespace with `--kill-child` bounds a failed or
+interrupted run: leaked daemons, peers, and namespace anchors die with the
+namespace. `--router-cpu` records the tick-sampled router CPU cost in the
+same run.
+
 The artifact `ebpf-benchmark-<run>-<attempt>` keeps the JSONL samples, the
-stderr log, and `benchmark-env.txt` with the commit, kernel, CPU model,
-frequency governor, tool versions, and binary hashes for 30 days. The job
-summary repeats the environment metadata and the run result. A nonzero exit,
-an exit-77 skip, malformed JSON, or JSONL that does not end with a `complete`
-record fails the workflow; the artifact is still uploaded so the reason stays
+stderr log, and `benchmark-env.txt` with the commit, kernel, CPU model, the
+governor of every online CPU, tool versions, and binary hashes for 30 days. The
+job summary repeats the environment metadata and the run result. A nonzero
+exit, an exit-77 skip, malformed JSON, JSONL that does not start with
+`metadata` or end with `complete`, a round that omits a mode from
+`metadata.binaries`, a sample sequence that does not match `metadata.cases` and
+`metadata.trial_order`, a missing router CPU record when metadata enables it, a
+duplicate summary, or a `complete.samples` count that differs from the actual
+samples fails the workflow; the artifact is still uploaded so the reason stays
 available. The fixed profile is deliberately short and fixed. It does not
 enforce a throughput target or a 5% regression threshold; those decisions still
 require the dedicated-host repeats described under
@@ -191,10 +208,29 @@ for sustained UDP. Metadata records `SC_CLK_TCK`. A short sample can report
 zero because the counters are quantized to one clock tick. These counters
 cover CPU charged to the daemon process. They exclude work charged to
 other processes and kernel contexts, including TC, nftables, and forwarding
-work that runs outside the daemon. Full forwarding CPU cycles are pending.
+work that runs outside the daemon. Full forwarding PMU cycles are pending.
+
+With `--router-cpu`, the sample also reports a `router_cpu` object for the
+assigned router CPU, sampled from that CPU's `/proc/stat` line in the same
+measurement window. `busy_ticks` and `busy_seconds` exclude idle, iowait, and
+steal; `guest` and `guest_nice` are not added again because the kernel already
+counts them in `user` and `nice`. `steal_ticks` is reported separately and is
+not part of the busy time. The object reports `seconds_per_completion`,
+`microseconds_per_completion`, and `cpu_seconds_per_gbit` normalized by the
+verified one-way reply payload (`completed * size * 8` bits), plus
+`tick_seconds` for the local `SC_CLK_TCK` precision. The CPU line must have the
+columns through `steal`; a shorter line fails the sample. Reset detection covers
+only the busy counters, so idle, iowait, guest, and steal readings may decrease
+without failing the sample. This is a whole-CPU measurement: it includes every
+task, interrupt, and softirq on the assigned CPU, including work unrelated to
+the fixture. Softirq processing can run on a different CPU, so the figure is
+not a precise per-packet cost. A tick-sampled busy time is not a PMU hardware
+cycle count; `perf` cycles remain pending. Without `--router-cpu`, samples have
+no `router_cpu` object and metadata records `enabled: false`.
 
 Summaries report the median, median absolute deviation, minimum, and maximum
-of each per-trial metric, including daemon CPU time. `paired_change_by_baseline`
+of each per-trial metric, including daemon CPU time and, with `--router-cpu`,
+the router CPU busy time and normalized cost. `paired_change_by_baseline`
 compares each enabled mode to hybrid and compares the candidate to each
 supplied historical ABI. Each pair uses samples from the same iteration. Loss
 differences use percentage points. The other metrics use percent and omit
@@ -265,10 +301,12 @@ Repeatability and the 5% regression decision remain open.
 
 ## Qualification pending
 
-`perf` PMU measurements of router cycles per delivered datagram and CPU cost
-per Gbit/s remain pending, along with syscall and userspace copy counts.
-TCP bulk throughput, concurrent connection capacity, simultaneous mixed
-traffic, DNS, and reload-load performance also remain pending. Adoption
+`perf` PMU measurements of router cycles per delivered datagram remain
+pending. The optional `--router-cpu` tick-sampled busy CPU seconds, seconds per
+completion, and CPU seconds per Gbit are coarser and cover the whole assigned
+CPU rather than a PMU counter. Syscall and userspace copy counts, TCP bulk
+throughput, concurrent connection capacity, simultaneous mixed traffic, DNS,
+and reload-load performance also remain pending. Adoption
 requires a repeatable capture CPU benefit and justification for any
 regression over 5%. The minimum Linux 6.18 kernel and forwarding over
 physical NICs still require qualification.

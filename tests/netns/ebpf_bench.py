@@ -46,6 +46,12 @@ ROUTER_WAN4 = "10.98.0.1"
 ROUTER_WAN6 = "fd00:98::1"
 TOOLS = ("ip", "tc", "nft", "bpftool", "ethtool", "unshare", "nsenter", "sysctl", "taskset")
 ENV = dict(os.environ, LC_ALL="C", RUST_LOG="info", TOKIO_WORKER_THREADS="1")
+STAT_FIELDS = ("user", "nice", "system", "idle", "iowait", "irq", "softirq",
+               "steal", "guest", "guest_nice")
+BUSY_STAT_FIELDS = ("user", "nice", "system", "irq", "softirq")
+REQUIRED_STAT_FIELDS = STAT_FIELDS.index("steal") + 1
+ROUTER_CPU_METRICS = ("busy_seconds", "seconds_per_completion",
+                      "microseconds_per_completion", "cpu_seconds_per_gbit")
 TC_STATS = {
     "direct4": 0,
     "direct6": 1,
@@ -68,7 +74,7 @@ OFFLOADS = {
     "tx-udp-segmentation": "tx-udp-segmentation",
 }
 PENDING = [
-    "router CPU cycles per delivered UDP datagram and CPU per Gbit/s",
+    "PMU router hardware cycles per delivered UDP datagram (--router-cpu busy CPU sampling is coarser)",
     "syscalls and userspace packet copies",
     "TCP bulk and concurrent connection capacity",
     "concurrent mixed traffic, DNS and reload-load performance",
@@ -624,6 +630,55 @@ def daemon_cpu(pid, before, after, ticks_per_second, completed):
     }
 
 
+def parse_cpu_stat(text, cpu):
+    """Parse one CPU's /proc/stat counters as named integer ticks."""
+    for line in text.splitlines():
+        fields = line.split()
+        if fields and fields[0] == f"cpu{cpu}":
+            values = [int(value) for value in fields[1:]]
+            if len(values) < REQUIRED_STAT_FIELDS:
+                raise BenchmarkError(
+                    f"/proc/stat CPU {cpu} has {len(values)} columns; "
+                    f"at least {REQUIRED_STAT_FIELDS} are required")
+            # Older kernels may omit the guest fields; they are not used.
+            values += [0] * (len(STAT_FIELDS) - len(values))
+            return dict(zip(STAT_FIELDS, values))
+    raise BenchmarkError(f"/proc/stat does not report CPU {cpu}")
+
+
+def cpu_stat(cpu):
+    return parse_cpu_stat(Path("/proc/stat").read_text(), cpu)
+
+
+def busy_ticks(sample):
+    """Count CPU work ticks without idle, iowait, steal, or guest double count."""
+    return sum(sample[field] for field in BUSY_STAT_FIELDS)
+
+
+def router_cpu_cost(cpu, before, after, ticks_per_second, completed, size):
+    """Charge the whole assigned CPU's busy time to the verified replies."""
+    delta = {field: after[field] - before[field] for field in STAT_FIELDS}
+    for field in BUSY_STAT_FIELDS:
+        if delta[field] < 0:
+            raise BenchmarkError(f"router CPU {field} counter reset during measurement")
+    if completed <= 0:
+        raise BenchmarkError("router CPU cost requires a completed request")
+    ticks = busy_ticks(delta)
+    seconds = ticks / ticks_per_second
+    payload_bits = completed * size * 8
+    return {
+        "cpu": cpu,
+        "busy_ticks": ticks,
+        "busy_seconds": seconds,
+        "steal_ticks": delta["steal"],
+        "tick_seconds": 1 / ticks_per_second,
+        "seconds_per_completion": seconds / completed,
+        "microseconds_per_completion": seconds * 1e6 / completed,
+        "verified_one_way_payload_bits": payload_bits,
+        "cpu_seconds_per_gbit": seconds * 1e9 / payload_bits if payload_bits else None,
+    }
+
+
 def run_case(case, args, client, router, daemon, maps, abi, control, stack):
     process = stack.enter_context(child(
         exe_in(client, args.cpus[0], sys.executable, "-B", str(TRAFFIC),
@@ -637,18 +692,26 @@ def run_case(case, args, client, router, daemon, maps, abi, control, stack):
         raise BenchmarkError(f"{case.name}: invalid warmup {warm}")
     before = snapshot(router, maps, abi, control)
     cpu_before = daemon_ticks(daemon.pid)
+    router_before = cpu_stat(args.cpus[1]) if args.router_cpu else None
     process.stdin.write("measure\n")
     process.stdin.flush()
     result = json.loads(read_line(
         process, max(args.seconds + args.drain, args.short_requests * args.timeout * 2) + 10
     ))
     cpu_after = daemon_ticks(daemon.pid)
+    router_after = cpu_stat(args.cpus[1]) if args.router_cpu else None
     if process.wait(5):
         raise BenchmarkError(f"{case.name}: traffic client failed")
     delta = counter_delta(before, snapshot(router, maps, abi, control))
     validate_path(case, abi, result, delta)
-    cpu = daemon_cpu(daemon.pid, cpu_before, cpu_after, args.clock_ticks_per_second, result["completed"])
-    return {"case": case.name, "traffic": result, "warmup": warm, "path_delta": delta, "daemon_cpu": cpu}
+    sample = {"case": case.name, "traffic": result, "warmup": warm, "path_delta": delta,
+              "daemon_cpu": daemon_cpu(daemon.pid, cpu_before, cpu_after,
+                                       args.clock_ticks_per_second, result["completed"])}
+    if args.router_cpu:
+        sample["router_cpu"] = router_cpu_cost(
+            args.cpus[1], router_before, router_after, args.clock_ticks_per_second,
+            result["completed"], case.size)
+    return sample
 
 
 def config_for(abi, tail=("MATCH,DIRECT",)):
@@ -786,17 +849,22 @@ def paired_changes(trials, baseline, metrics):
     return changes
 
 
-def summarize(samples, modes, selected_cases):
+def summarize(samples, modes, selected_cases, router_cpu=False):
     traffic_metrics = ("offered_per_s", "delivered_per_s", "reply_payload_mbit_s", "loss_percent",
                        "latency_p50_us", "latency_p99_us")
     cpu_metrics = ("user_seconds", "system_seconds", "total_seconds", "microseconds_per_completion")
-    metrics = (*traffic_metrics, *(f"daemon_cpu_{key}" for key in cpu_metrics))
+    metrics = [*traffic_metrics, *(f"daemon_cpu_{key}" for key in cpu_metrics)]
+    if router_cpu:
+        metrics += [f"router_cpu_{key}" for key in ROUTER_CPU_METRICS]
     for case in selected_cases:
         by_mode = {mode: {} for mode, _, _ in modes}
         for sample in samples:
             if sample["case"] == case.name:
                 values = {key: sample["traffic"][key] for key in traffic_metrics}
                 values.update({f"daemon_cpu_{key}": sample["daemon_cpu"][key] for key in cpu_metrics})
+                if router_cpu:
+                    values.update({f"router_cpu_{key}": sample["router_cpu"][key]
+                                   for key in ROUTER_CPU_METRICS})
                 by_mode[sample["mode"]][sample["iteration"]] = values
         for mode, _, _ in modes:
             trials = by_mode[mode]
@@ -890,6 +958,14 @@ def benchmark(args, selected_cases):
     cpuinfo = Path("/proc/cpuinfo").read_text()
     model = re.search(r"^(?:model name|Hardware)\s*:\s*(.+)$", cpuinfo, re.MULTILINE)
     transport_rules = any(case.transport_rule for case in selected_cases)
+    router_cpu = {"enabled": args.router_cpu, "cpu": args.cpus[1]}
+    if args.router_cpu:
+        router_cpu.update(
+            source="/proc/stat",
+            tick_seconds=1 / args.clock_ticks_per_second,
+            accounting="whole assigned CPU including other tasks, interrupts and softirq; "
+                       "tick-quantized, not PMU hardware cycles",
+        )
     emit("metadata", schema=3, kernel=platform.release(), architecture=platform.machine(),
          cpu_model=model[1] if model else None, python=platform.python_version(),
          cpus=dict(zip(("client", "router", "peer"), args.cpus)), mtu=MTU, tools=tools,
@@ -900,6 +976,7 @@ def benchmark(args, selected_cases):
          tokio_worker_threads=1, cases=[asdict(case) for case in selected_cases],
          settings={name: getattr(args, name) for name in
                    ("seconds", "warmup", "pps", "short_requests", "drain", "timeout")},
+         router_cpu=router_cpu,
          trial_order=[[mode for mode, _, _ in order] for _, order in schedule], pending=pending)
     reference = None
     samples = []
@@ -907,7 +984,7 @@ def benchmark(args, selected_cases):
         for mode, binary, abi in order:
             measured, reference = run_trial(args, selected_cases, mode, binary, abi, index, reference)
             samples.extend(measured)
-    summarize(samples, modes, selected_cases)
+    summarize(samples, modes, selected_cases, args.router_cpu)
     emit("complete", samples=len(samples), pending=pending)
 
 
@@ -1083,6 +1160,30 @@ def smoke():
             after = dict(before, punt_no_rule4=count if abi else 0,
                          **{peer_key("wan_tcp", TRANSPORT4, UDP_PORT, ROUTER_WAN4): count})
         validate_path(PORT_CASE, abi, dict(result, attempted=count), counter_delta(before, after))
+    before = dict.fromkeys(STAT_FIELDS, 0) | {"idle": 1000, "iowait": 100,
+                                             "guest": 40, "guest_nice": 5, "steal": 10}
+    after = dict(before, user=60, system=20, irq=5, softirq=10, idle=900, iowait=80,
+                 guest=30, guest_nice=4, steal=15)
+    cost = router_cpu_cost(3, before, after, 100, 10, 1000)
+    if (cost["busy_ticks"], cost["steal_ticks"], round(cost["busy_seconds"], 6),
+            round(cost["cpu_seconds_per_gbit"], 3)) != (95, 5, 0.95, 11875.0):
+        raise BenchmarkError(f"smoke router CPU accounting mismatch: {cost}")
+    # Unused counters may decrease; only a busy counter decrease is a reset.
+    try:
+        router_cpu_cost(3, before, dict(after, user=-1), 100, 10, 1000)
+    except BenchmarkError:
+        pass
+    else:
+        raise BenchmarkError("smoke accepted reset router CPU counters")
+    parsed = parse_cpu_stat("cpu3 1 2 3 4 5 6 7 8\n", 3)
+    if (parsed["user"], parsed["steal"], parsed["guest"]) != (1, 8, 0):
+        raise BenchmarkError(f"smoke parsed /proc/stat incorrectly: {parsed}")
+    try:
+        parse_cpu_stat("cpu3 1 2 3 4 5 6 7\n", 3)
+    except BenchmarkError:
+        pass
+    else:
+        raise BenchmarkError("smoke accepted a short /proc/stat line")
     smoke_map_layouts()
     emit("smoke", status="passed", loopback=loopback)
 
@@ -1113,6 +1214,8 @@ def main():
     parser.add_argument("--short-requests", type=int, default=64, help="fresh requests per short workload")
     parser.add_argument("--drain", type=float, default=0.25, help="reply drain seconds for sustained UDP")
     parser.add_argument("--timeout", type=float, default=0.5, help="socket timeout seconds for short requests")
+    parser.add_argument("--router-cpu", action="store_true",
+                        help="sample the assigned router CPU from /proc/stat during each measurement")
     parser.add_argument("--case", action="append", help="run only this named case, repeat to select more")
     args = parser.parse_args()
     if not (1 <= args.iterations <= 120 and 1 <= args.pps <= 250_000
