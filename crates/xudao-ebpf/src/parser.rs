@@ -330,38 +330,99 @@ mod tests {
 
     use super::*;
     use crate::abi::STATS_MAX_ENTRIES;
-    use crate::test_frame::{Outcome, focused_cases, host_only_cases, view, view_with_len};
+    use crate::test_frame::{Case, Outcome, focused_cases, host_only_cases, view, view_with_len};
+
+    fn all_cases() -> impl Iterator<Item = Case> {
+        focused_cases().into_iter().chain(host_only_cases())
+    }
+
+    fn expected(case: &Case) -> Result<Packet, Punt> {
+        match case.outcome {
+            Outcome::Punt(punt) => Err(punt),
+            Outcome::Packet(packet) => Ok(packet),
+        }
+    }
 
     #[test]
     fn focused_frames_match_expected_outcomes_without_panicking() {
-        for case in focused_cases().into_iter().chain(host_only_cases()) {
+        for case in all_cases() {
             let outcome = catch_unwind(AssertUnwindSafe(|| parse_before_rules(&view(&case.frame))))
                 .unwrap_or_else(|_| panic!("{} panicked while parsing", case.name));
+            assert_eq!(outcome, expected(&case), "{}", case.name);
+        }
+    }
 
-            match (case.outcome, outcome) {
-                (Outcome::Punt(expected), Err(actual)) => {
-                    assert_eq!(actual, expected, "{} returned the wrong punt", case.name);
+    /// The structured parse phase stays separate from the DNS/QUIC gate, so a
+    /// pre-rule punt must still describe a fully parsed packet.
+    #[test]
+    fn pre_rule_punts_still_produce_a_structured_packet() {
+        for case in all_cases() {
+            let parsed = parse(&view(&case.frame));
+            match case.outcome {
+                Outcome::Punt(punt @ (Punt::Dns | Punt::Quic)) => {
+                    let packet = parsed.unwrap_or_else(|error| {
+                        panic!("{} should parse structurally, got {error:?}", case.name)
+                    });
+                    assert_eq!(pre_rule_punt(&packet), Some(punt), "{}", case.name);
+                    let port = if punt == Punt::Dns {
+                        DNS_PORT
+                    } else {
+                        QUIC_PORT
+                    };
+                    assert_eq!(packet.dst_port, port, "{}", case.name);
                 }
-                (Outcome::Packet(expected), Ok(actual)) => {
-                    assert_eq!(actual, expected, "{} parsed to the wrong packet", case.name);
-                }
-                (expected, actual) => {
-                    panic!("{} expected {expected:?}, got {actual:?}", case.name);
-                }
+                _ => assert_eq!(parsed, expected(&case), "{}", case.name),
             }
         }
     }
 
-    /// Bounded substitute for `cargo fuzz`.
-    ///
-    /// A real fuzz target would need a dedicated crate, a nightly sanitizer,
-    /// and a way to reach the `bpfel-unknown-none` classifier. The committed
-    /// toolchain supports neither, and `BPF_PROG_TEST_RUN` is separately gated
-    /// behind privileges in `test_run`. This fixed-seed corpus instead drives
-    /// arbitrary bytes, every truncation, declared-length mismatches, and
-    /// single-bit mutations through the exact shared parser.
+    /// Frames shorter than an Ethernet header cannot even expose the ethertype.
     #[test]
-    fn bounded_deterministic_fuzz_corpus_never_panics_without_cargo_fuzz() {
+    fn declared_lengths_below_the_ethernet_header_always_punt_parse() {
+        for case in all_cases() {
+            for declared in 0..ETH_HDR_LEN {
+                assert_eq!(
+                    parse_before_rules(&view_with_len(&case.frame, declared)),
+                    Err(Punt::Parse),
+                    "{} at declared length {declared}",
+                    case.name
+                );
+            }
+        }
+    }
+
+    /// Complete TCP/UDP frames require their full IP length; one byte less must
+    /// not parse.
+    #[test]
+    fn one_byte_short_of_the_ip_length_punts_parse() {
+        for name in ["ipv4 tcp", "ipv4 udp", "ipv6 tcp", "ipv6 udp"] {
+            let case = all_cases()
+                .find(|case| case.name == name)
+                .unwrap_or_else(|| panic!("missing sample {name}"));
+            assert_eq!(
+                parse_before_rules(&view(&case.frame)),
+                expected(&case),
+                "{name} full frame"
+            );
+            assert_eq!(
+                parse_before_rules(&view_with_len(&case.frame, case.frame.len() - 1)),
+                Err(Punt::Parse),
+                "{name} one byte short"
+            );
+        }
+    }
+
+    /// Bounded deterministic corpus.
+    ///
+    /// This is a fast, hermetic regression check that complements the focused
+    /// matrix: arbitrary bytes, declared-length mismatches, and single-bit
+    /// mutations all go through the exact shared parser. A real `cargo fuzz`
+    /// target can be layered on top later (it needs a separate crate and a
+    /// nightly sanitizer); this corpus keeps the stable-toolchain tests
+    /// hermetic, while the privileged `BPF_PROG_TEST_RUN` harness in `test_run`
+    /// remains the check for the kernel program itself.
+    #[test]
+    fn bounded_deterministic_corpus_is_total_and_deterministic() {
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = || {
             state ^= state << 13;
@@ -374,29 +435,53 @@ mod tests {
             let len = (next() % 192) as usize;
             let bytes = (0..len).map(|_| next() as u8).collect::<Vec<_>>();
             let declared = (next() as usize) % (len + 9);
-            assert_parse_does_not_panic(&bytes, declared);
+            assert_parse_is_bounded(&bytes, declared);
         }
 
-        for case in focused_cases().into_iter().chain(host_only_cases()) {
+        for case in all_cases() {
             for declared in 0..=case.frame.len() + 8 {
-                assert_parse_does_not_panic(&case.frame, declared);
+                assert_parse_is_bounded(&case.frame, declared);
             }
             for index in 0..case.frame.len() {
                 let mut mutated = case.frame.clone();
                 mutated[index] ^= 0x01;
-                assert_parse_does_not_panic(&mutated, mutated.len());
+                assert_parse_is_bounded(&mutated, mutated.len());
             }
         }
     }
 
-    fn assert_parse_does_not_panic(bytes: &[u8], declared: usize) {
-        let outcome = catch_unwind(AssertUnwindSafe(|| {
-            parse_before_rules(&view_with_len(bytes, declared))
-        }))
-        .unwrap_or_else(|_| panic!("parser panicked for {declared} declared bytes of {bytes:?}"));
-        if let Ok(packet) = outcome {
-            let stat = pre_rule_punt(&packet).map_or(0, Punt::stat_index);
-            assert!(stat < STATS_MAX_ENTRIES);
+    /// A parse either punts with a bounded counter or yields a packet that
+    /// survived the pre-rule DNS/QUIC gate, and repeating it is deterministic.
+    fn assert_parse_is_bounded(bytes: &[u8], declared: usize) {
+        let frame = view_with_len(bytes, declared);
+        let outcome =
+            catch_unwind(AssertUnwindSafe(|| parse_before_rules(&frame))).unwrap_or_else(|_| {
+                panic!("parser panicked for {declared} declared bytes of {bytes:?}")
+            });
+        match outcome {
+            Ok(packet) => {
+                assert!(
+                    declared >= ETH_HDR_LEN,
+                    "parsed {packet:?} from a sub-Ethernet frame"
+                );
+                assert_ne!(
+                    packet.dst_port, DNS_PORT,
+                    "DNS packet escaped the pre-rule gate"
+                );
+                assert!(
+                    !(packet.is_udp && packet.dst_port == QUIC_PORT),
+                    "QUIC packet escaped the pre-rule gate"
+                );
+                assert_eq!(
+                    parse_before_rules(&frame),
+                    Ok(packet),
+                    "parse is not deterministic"
+                );
+            }
+            Err(punt) => assert!(
+                punt.stat_index() < STATS_MAX_ENTRIES,
+                "{punt:?} maps outside the stats array"
+            ),
         }
     }
 
