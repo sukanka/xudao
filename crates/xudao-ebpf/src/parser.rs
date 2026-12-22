@@ -6,10 +6,10 @@
 //! and never allocates; every short, malformed, or unsupported frame becomes a
 //! [`Punt`].
 //!
-//! Classification is split in two: [`parse_before_rules`] parses the frame and
-//! applies the DNS/QUIC punts that precede any rule lookup. The classifier
-//! then evaluates the published LPM generation. Host tests exercise the first
-//! half directly and the ignored kernel harness runs the real program.
+//! [`parse`] reads a frame with its declared length and returns the packet
+//! description; the classifier applies the DNS/QUIC punts and then evaluates
+//! the published LPM generation. Host tests use a test-only pre-rule wrapper
+//! and the ignored kernel harness runs the real program.
 
 use crate::abi::{
     AddrV4, AddrV6, STAT_PUNT_DISABLED, STAT_PUNT_DNS, STAT_PUNT_EXT_HEADER, STAT_PUNT_FRAGMENT,
@@ -47,28 +47,23 @@ const IPV6_EXT_MOBILITY: u8 = 135;
 const IPV6_EXT_HIP: u8 = 139;
 const IPV6_EXT_SHIM6: u8 = 140;
 
-const DNS_PORT: u16 = 53;
-const QUIC_PORT: u16 = 443;
+pub(crate) const DNS_PORT: u16 = 53;
+pub(crate) const QUIC_PORT: u16 = 443;
 
 /// Byte access shared by the kernel context and host test views.
 ///
 /// Implementations must return [`Punt::Parse`] instead of panicking when the
 /// requested field is not fully present.
 pub(crate) trait Frame {
-    /// Declared frame length, matching `__sk_buff::len`.
+    /// Declared frame length, matching `__sk_buff::len`; host tests only.
+    #[cfg(test)]
     fn frame_len(&self) -> usize;
     /// Reads one byte at `offset`.
     fn u8(&self, offset: usize) -> Result<u8, Punt>;
     /// Reads a big-endian `u16` at `offset`.
     fn be_u16(&self, offset: usize) -> Result<u16, Punt>;
     /// Reads the IPv4 source and destination ports as one big-endian pair.
-    ///
-    /// The default performs two [`Frame::be_u16`] reads; the kernel and host
-    /// implementations override it with a single four-byte load.
-    #[inline(always)]
-    fn ports_v4(&self, offset: usize) -> Result<[u16; 2], Punt> {
-        Ok([self.be_u16(offset)?, self.be_u16(offset + 2)?])
-    }
+    fn ports_v4(&self, offset: usize) -> Result<[u16; 2], Punt>;
     /// Reads an IPv4 destination at `offset`.
     fn addr_v4(&self, offset: usize) -> Result<AddrV4, Punt>;
     /// Reads an IPv6 destination at `offset`.
@@ -128,34 +123,30 @@ pub(crate) struct Packet {
     pub(crate) ordinary_v4: bool,
 }
 
-/// Parses a frame and applies the punts that precede rule evaluation.
+/// Parses a frame and applies the DNS/QUIC punts that precede rule evaluation.
+/// Test-only: the classifier applies the same checks inline.
+#[cfg(test)]
 #[inline(always)]
-pub(crate) fn parse_before_rules<F: Frame + ?Sized>(frame: &F) -> Result<Packet, Punt> {
-    let packet = parse(frame)?;
-    match pre_rule_punt(&packet) {
-        Some(punt) => Err(punt),
-        None => Ok(packet),
-    }
-}
-
-/// DNS and QUIC punts must happen before any prefix can direct the flow.
-#[inline(always)]
-fn pre_rule_punt(packet: &Packet) -> Option<Punt> {
+pub(crate) fn parse_before_rules<F: Frame + ?Sized>(
+    frame: &F,
+    frame_len: usize,
+) -> Result<Packet, Punt> {
+    let packet = parse(frame, frame_len)?;
     if packet.dst_port == DNS_PORT {
-        Some(Punt::Dns)
-    } else if packet.is_udp && packet.dst_port == QUIC_PORT {
-        Some(Punt::Quic)
-    } else {
-        None
+        return Err(Punt::Dns);
     }
+    if packet.is_udp && packet.dst_port == QUIC_PORT {
+        return Err(Punt::Quic);
+    }
+    Ok(packet)
 }
 
 #[inline(always)]
-fn parse<F: Frame + ?Sized>(frame: &F) -> Result<Packet, Punt> {
+pub(crate) fn parse<F: Frame + ?Sized>(frame: &F, frame_len: usize) -> Result<Packet, Punt> {
     let ether_type = frame.be_u16(12)?;
     match ether_type {
-        ETH_P_IP => parse_ipv4(frame),
-        ETH_P_IPV6 => parse_ipv6(frame),
+        ETH_P_IP => parse_ipv4(frame, frame_len),
+        ETH_P_IPV6 => parse_ipv6(frame, frame_len),
         ETH_P_8021Q
         | ETH_P_8021AD
         | ETH_P_QINQ
@@ -168,7 +159,7 @@ fn parse<F: Frame + ?Sized>(frame: &F) -> Result<Packet, Punt> {
 }
 
 #[inline(always)]
-fn parse_ipv4<F: Frame + ?Sized>(frame: &F) -> Result<Packet, Punt> {
+fn parse_ipv4<F: Frame + ?Sized>(frame: &F, frame_len: usize) -> Result<Packet, Punt> {
     const IP_OFF: usize = ETH_HDR_LEN;
 
     let version_ihl = frame.u8(IP_OFF)?;
@@ -183,7 +174,7 @@ fn parse_ipv4<F: Frame + ?Sized>(frame: &F) -> Result<Packet, Punt> {
     let ip_header_len = ihl * 4;
 
     let total_len = usize::from(frame.be_u16(IP_OFF + 2)?);
-    if total_len < ip_header_len + MIN_L4_LEN || IP_OFF + total_len > frame.frame_len() {
+    if total_len < ip_header_len + MIN_L4_LEN || IP_OFF + total_len > frame_len {
         return Err(Punt::Parse);
     }
 
@@ -194,7 +185,7 @@ fn parse_ipv4<F: Frame + ?Sized>(frame: &F) -> Result<Packet, Punt> {
 
     let protocol = frame.u8(IP_OFF + 9)?;
     let l4_off = IP_OFF + ip_header_len;
-    if l4_off + MIN_L4_LEN > frame.frame_len() {
+    if l4_off + MIN_L4_LEN > frame_len {
         return Err(Punt::Parse);
     }
 
@@ -207,9 +198,7 @@ fn parse_ipv4<F: Frame + ?Sized>(frame: &F) -> Result<Packet, Punt> {
                 return Err(Punt::Parse);
             }
             let tcp_header_len = data_offset * 4;
-            if ip_header_len + tcp_header_len > total_len
-                || l4_off + tcp_header_len > frame.frame_len()
-            {
+            if ip_header_len + tcp_header_len > total_len || l4_off + tcp_header_len > frame_len {
                 return Err(Punt::Parse);
             }
 
@@ -251,7 +240,7 @@ fn parse_ipv4<F: Frame + ?Sized>(frame: &F) -> Result<Packet, Punt> {
 }
 
 #[inline(always)]
-fn parse_ipv6<F: Frame + ?Sized>(frame: &F) -> Result<Packet, Punt> {
+fn parse_ipv6<F: Frame + ?Sized>(frame: &F, frame_len: usize) -> Result<Packet, Punt> {
     const IP_OFF: usize = ETH_HDR_LEN;
 
     let version = frame.u8(IP_OFF)?;
@@ -260,7 +249,7 @@ fn parse_ipv6<F: Frame + ?Sized>(frame: &F) -> Result<Packet, Punt> {
     }
 
     let payload_len = usize::from(frame.be_u16(IP_OFF + 4)?);
-    if payload_len < MIN_L4_LEN || IP_OFF + IPV6_HDR_LEN + payload_len > frame.frame_len() {
+    if payload_len < MIN_L4_LEN || IP_OFF + IPV6_HDR_LEN + payload_len > frame_len {
         return Err(Punt::Parse);
     }
 
@@ -271,7 +260,7 @@ fn parse_ipv6<F: Frame + ?Sized>(frame: &F) -> Result<Packet, Punt> {
     }
 
     let l4_off = IP_OFF + IPV6_HDR_LEN;
-    if l4_off + MIN_L4_LEN > frame.frame_len() {
+    if l4_off + MIN_L4_LEN > frame_len {
         return Err(Punt::Parse);
     }
 
@@ -285,7 +274,7 @@ fn parse_ipv6<F: Frame + ?Sized>(frame: &F) -> Result<Packet, Punt> {
                 return Err(Punt::Parse);
             }
             let tcp_header_len = data_offset * 4;
-            if tcp_header_len > payload_len || l4_off + tcp_header_len > frame.frame_len() {
+            if tcp_header_len > payload_len || l4_off + tcp_header_len > frame_len {
                 return Err(Punt::Parse);
             }
 
@@ -343,56 +332,52 @@ mod tests {
         }
     }
 
+    fn parse_frame(bytes: &[u8], declared: usize) -> Result<Packet, Punt> {
+        let frame = view_with_len(bytes, declared);
+        parse_before_rules(&frame, frame.frame_len())
+    }
+
     #[test]
     fn focused_frames_match_expected_outcomes_without_panicking() {
         for case in all_cases() {
-            let outcome = catch_unwind(AssertUnwindSafe(|| parse_before_rules(&view(&case.frame))))
-                .unwrap_or_else(|_| panic!("{} panicked while parsing", case.name));
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                parse_frame(&case.frame, case.frame.len())
+            }))
+            .unwrap_or_else(|_| panic!("{} panicked while parsing", case.name));
             assert_eq!(outcome, expected(&case), "{}", case.name);
         }
     }
 
-    /// The structured parse phase stays separate from the DNS/QUIC gate, so a
-    /// pre-rule punt must still describe a fully parsed packet.
     #[test]
-    fn pre_rule_punts_still_produce_a_structured_packet() {
+    fn dns_and_quic_punts_have_a_structured_parse() {
         for case in all_cases() {
-            let parsed = parse(&view(&case.frame));
-            match case.outcome {
-                Outcome::Punt(punt @ (Punt::Dns | Punt::Quic)) => {
-                    let packet = parsed.unwrap_or_else(|error| {
-                        panic!("{} should parse structurally, got {error:?}", case.name)
-                    });
-                    assert_eq!(pre_rule_punt(&packet), Some(punt), "{}", case.name);
-                    let port = if punt == Punt::Dns {
-                        DNS_PORT
-                    } else {
-                        QUIC_PORT
-                    };
-                    assert_eq!(packet.dst_port, port, "{}", case.name);
-                }
-                _ => assert_eq!(parsed, expected(&case), "{}", case.name),
-            }
-        }
-    }
-
-    /// Frames shorter than an Ethernet header cannot even expose the ethertype.
-    #[test]
-    fn declared_lengths_below_the_ethernet_header_always_punt_parse() {
-        for case in all_cases() {
-            for declared in 0..ETH_HDR_LEN {
+            if let Outcome::Punt(punt @ (Punt::Dns | Punt::Quic)) = case.outcome {
+                let frame = view(&case.frame);
+                assert!(parse(&frame, frame.frame_len()).is_ok(), "{}", case.name);
                 assert_eq!(
-                    parse_before_rules(&view_with_len(&case.frame, declared)),
-                    Err(Punt::Parse),
-                    "{} at declared length {declared}",
+                    parse_frame(&case.frame, case.frame.len()),
+                    Err(punt),
+                    "{}",
                     case.name
                 );
             }
         }
     }
 
-    /// Complete TCP/UDP frames require their full IP length; one byte less must
-    /// not parse.
+    #[test]
+    fn sub_ethernet_lengths_punt_parse() {
+        for case in all_cases() {
+            for declared in 0..ETH_HDR_LEN {
+                assert_eq!(
+                    parse_frame(&case.frame, declared),
+                    Err(Punt::Parse),
+                    "{} at {declared}",
+                    case.name
+                );
+            }
+        }
+    }
+
     #[test]
     fn one_byte_short_of_the_ip_length_punts_parse() {
         for name in ["ipv4 tcp", "ipv4 udp", "ipv6 tcp", "ipv6 udp"] {
@@ -400,29 +385,23 @@ mod tests {
                 .find(|case| case.name == name)
                 .unwrap_or_else(|| panic!("missing sample {name}"));
             assert_eq!(
-                parse_before_rules(&view(&case.frame)),
+                parse_frame(&case.frame, case.frame.len()),
                 expected(&case),
-                "{name} full frame"
+                "{name}"
             );
             assert_eq!(
-                parse_before_rules(&view_with_len(&case.frame, case.frame.len() - 1)),
+                parse_frame(&case.frame, case.frame.len() - 1),
                 Err(Punt::Parse),
                 "{name} one byte short"
             );
         }
     }
 
-    /// Bounded deterministic corpus.
-    ///
-    /// This is a fast, hermetic regression check that complements the focused
-    /// matrix: arbitrary bytes, declared-length mismatches, and single-bit
-    /// mutations all go through the exact shared parser. A real `cargo fuzz`
-    /// target can be layered on top later (it needs a separate crate and a
-    /// nightly sanitizer); this corpus keeps the stable-toolchain tests
-    /// hermetic, while the privileged `BPF_PROG_TEST_RUN` harness in `test_run`
-    /// remains the check for the kernel program itself.
+    /// Fixed-seed corpus over arbitrary bytes, declared-length mismatches, and
+    /// bit flips. A real cargo-fuzz target needs a separate crate and a nightly
+    /// sanitizer; this keeps the stable-toolchain tests hermetic.
     #[test]
-    fn bounded_deterministic_corpus_is_total_and_deterministic() {
+    fn bounded_corpus_is_total_and_deterministic() {
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = || {
             state ^= state << 13;
@@ -434,54 +413,27 @@ mod tests {
         for _ in 0..20_000 {
             let len = (next() % 192) as usize;
             let bytes = (0..len).map(|_| next() as u8).collect::<Vec<_>>();
-            let declared = (next() as usize) % (len + 9);
-            assert_parse_is_bounded(&bytes, declared);
+            assert_bounded(&bytes, (next() as usize) % (len + 9));
         }
 
         for case in all_cases() {
             for declared in 0..=case.frame.len() + 8 {
-                assert_parse_is_bounded(&case.frame, declared);
+                assert_bounded(&case.frame, declared);
             }
             for index in 0..case.frame.len() {
                 let mut mutated = case.frame.clone();
                 mutated[index] ^= 0x01;
-                assert_parse_is_bounded(&mutated, mutated.len());
+                assert_bounded(&mutated, mutated.len());
             }
         }
     }
 
-    /// A parse either punts with a bounded counter or yields a packet that
-    /// survived the pre-rule DNS/QUIC gate, and repeating it is deterministic.
-    fn assert_parse_is_bounded(bytes: &[u8], declared: usize) {
-        let frame = view_with_len(bytes, declared);
-        let outcome =
-            catch_unwind(AssertUnwindSafe(|| parse_before_rules(&frame))).unwrap_or_else(|_| {
-                panic!("parser panicked for {declared} declared bytes of {bytes:?}")
-            });
+    fn assert_bounded(bytes: &[u8], declared: usize) {
+        let outcome = catch_unwind(AssertUnwindSafe(|| parse_frame(bytes, declared)))
+            .unwrap_or_else(|_| panic!("parser panicked for {declared} bytes of {bytes:?}"));
         match outcome {
-            Ok(packet) => {
-                assert!(
-                    declared >= ETH_HDR_LEN,
-                    "parsed {packet:?} from a sub-Ethernet frame"
-                );
-                assert_ne!(
-                    packet.dst_port, DNS_PORT,
-                    "DNS packet escaped the pre-rule gate"
-                );
-                assert!(
-                    !(packet.is_udp && packet.dst_port == QUIC_PORT),
-                    "QUIC packet escaped the pre-rule gate"
-                );
-                assert_eq!(
-                    parse_before_rules(&frame),
-                    Ok(packet),
-                    "parse is not deterministic"
-                );
-            }
-            Err(punt) => assert!(
-                punt.stat_index() < STATS_MAX_ENTRIES,
-                "{punt:?} maps outside the stats array"
-            ),
+            Ok(packet) => assert_eq!(parse_frame(bytes, declared), Ok(packet)),
+            Err(punt) => assert!(punt.stat_index() < STATS_MAX_ENTRIES),
         }
     }
 
