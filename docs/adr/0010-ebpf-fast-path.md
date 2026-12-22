@@ -6,9 +6,11 @@
 - Linux forwarded-ingress DIRECT was implemented on 2026-12-09. The benchmark
   report compares this slice with hybrid capture and ABI 2. The classifier-only
   GKI object now has a host-side netns closure (build, embed, load, attach,
-  transport rules, reload, cleanup) on the Linux runner. Android GKI 6.1 device
-  validation, SELinux/netd integration, the root helper, and forwarding CPU
-  qualification are pending. [Datapath benchmarks](../ebpf-benchmarks.md)
+  transport rules, reload, cleanup) on the Linux runner. The parser
+  `BPF_PROG_TEST_RUN` harness is wired into the trusted netns gate.
+  Coverage-guided fuzzing remains pending. Android GKI 6.1 device validation,
+  SELinux/netd integration, the root helper, and forwarding CPU qualification
+  are pending. [Datapath benchmarks](../ebpf-benchmarks.md)
 - Related: [0002](0002-hybrid-linux-datapath.md),
   [0005](0005-ipv6-tcp-transparent.md),
   [0007](0007-zero-downtime-reload.md),
@@ -912,7 +914,24 @@ the ignored `xudao-core` `netns_ebpf` test, covers forwarded IPv4/IPv6 TCP/UDP
 DIRECT bypass, proxied IPv4 TCP/UDP punts through SOCKS/TUN, a SIGHUP plan
 generation change with a held direct flow, cleanup after SIGTERM, and a
 `require = true` missing-interface startup failure. The remaining cases below,
-the parser test-run/fuzz harness, and GKI 6.1 hardware validation are pending.
+coverage-guided parser fuzzing, and GKI 6.1 hardware validation are pending.
+
+The trusted netns job also builds the ignored `xudao-ebpf` library harness with
+the explicit `kernel-test` feature (`cargo test --locked -p xudao-ebpf
+--features kernel-test --lib --no-run`). Its two library unit tests, not
+`--test` binaries, run through Aya's `BPF_PROG_TEST_RUN` for both the generic
+and GKI embedded classifiers. They cover the disabled and no-generation paths,
+DIRECT IPv4 and IPv6 rules, the conditional IPv4 TCP fallback, PROXY_UDP4
+delivery, pre-existing skb marks, DNS and QUIC punts, exact IPv6 rules and
+stale-generation mismatches. Every case must return `TC_ACT_OK`, leave the
+expected skb mark, and increment only its expected counter. The arbitrary-frame
+test mutates each parseable focused sample 64 times and recomputes the expected
+DIRECT or punt counter with the userspace parser. `tests/netns/run_ci.py`
+builds it unprivileged, verifies the compiled `--ignored --list` names, and
+runs each exact name in a `sudo -n unshare` mount/network/PID namespace, where
+a zero-match exact run fails. This is a regression gate for structured frames,
+not coverage-guided fuzzing or Android GKI 6.1 device validation.
+
 The scheduled netns job added a host-side GKI closure on 2026-12-20: it builds
 `target/ebpf/xudao-ebpf-gki.o`, embeds it into a separate daemon, verifies the
 bytes, and runs the transport-rule fixture. This is not Android GKI 6.1
@@ -964,9 +983,10 @@ The namespace benchmark records forwarding results and outstanding measurements.
     embed, load, attach, transport rules, reload and cleanup; this device/VM
     case remains pending.
 
-Fuzzing: a `cargo fuzz` or test-run harness for arbitrary frame bytes and
-truncated headers; the program must always return `TC_ACT_OK` and increment a
-punt counter, never panic or drop.
+Fuzzing: coverage-guided `cargo fuzz` remains pending. The trusted netns gate
+mutates each parseable focused sample 64 times. Every frame must return
+`TC_ACT_OK`, leave the expected skb mark, and increment only the counter that
+the userspace parser predicts, never panic or drop.
 
 Benchmarks (same host, kernel, MTU, config, and netns topology; record hardware
 and tool versions):
@@ -999,9 +1019,10 @@ First-slice status (2026-12-09):
       and the ownership-aware qdisc cleanup.
 - [x] Wire `xudao-core`/`RunningServer` start, reload, and shutdown, plus the
       opt-in `[ebpf]` config and mihomo YAML mapping.
-- [ ] Add the remaining tests: parser test-run/fuzz, DNS/QUIC punt counters,
-      crash reconciliation, and the full matrix in section 11. The plan/map,
-      netns e2e, fallback/reload, and cleanup tests exist.
+- [ ] Add the remaining tests, including coverage-guided parser fuzzing, crash
+      reconciliation, and the full matrix in section 11. The plan/map, netns
+      e2e, parser test-run (wired into the trusted netns gate), fallback/reload,
+      and cleanup tests exist.
 - [ ] Add metrics with the stable fallback codes; the stable codes and
       per-event logs exist, but metric exposure does not.
 - [ ] Validate the GKI 6.1 object on a device/VM, including SELinux and netd,

@@ -20,6 +20,24 @@ cargo clippy -p xudao-ebpf --all-targets -- -D warnings
 cargo check -p xudao-ebpf --features userspace
 ```
 
+The ignored kernel harness in `src/test_run.rs` compiles only with the explicit
+`kernel-test` feature. That feature embeds the generic and GKI objects at
+compile time, so build both variants before running it. The harness needs
+`CAP_BPF`, `CAP_NET_ADMIN`, and BTF. Build it with
+
+```sh
+cargo test --locked -p xudao-ebpf --features kernel-test --lib --no-run
+```
+
+and run each exact name inside `sudo -n unshare`. The trusted job verifies the
+compiled `--ignored --list` first. Both embedded classifiers run the focused
+rule, mark and counter matrix, including DIRECT, conditional TCP, PROXY_UDP4,
+pre-existing marks, DNS, QUIC, disabled and stale-generation cases. A second
+test mutates each parseable focused sample 64 times and checks the expected
+DIRECT or punt outcome. This is a host-kernel regression gate, not
+coverage-guided fuzzing or Android GKI 6.1 device validation. The zh-CN
+translation is pending.
+
 `userspace` enables the optional `aya` dependency and the `aya::Pod`
 implementation for the 16-byte `RuleValue`. The state map holds a single
 `u32` generation. Both inner LPM tries store the action, rule ID, generation,

@@ -284,6 +284,8 @@ generic object with `cargo xtask ebpf build` and check both nested ELFs with
   ```sh
   cargo xtask ebpf build
   cargo xtask ebpf verify
+  cargo xtask ebpf build --gki
+  cargo xtask ebpf verify --gki
   cargo build --locked -p xudao --target-dir target
   sh packaging/common/verify-ebpf-object.sh embedded target/ebpf/xudao-ebpf.o target/debug/xudao
   cargo test --locked -p xudao-core --features ebpf --test process_uid
@@ -303,6 +305,25 @@ generic object with `cargo xtask ebpf build` and check both nested ELFs with
   `ebpf_netns` targets use `sudo -n` in private namespaces. The UID fixture
   checks local attribution and forwarded traffic without a local socket.
   The separate `process_uid` tests cover unprivileged SOCKS clients.
+
+  The helper also builds the ignored `xudao-ebpf` library harness with the
+  explicit `kernel-test` feature and `--lib`
+  (`cargo test --locked -p xudao-ebpf --features kernel-test --lib --no-run`)
+  after the generic and GKI objects exist. These are library unit tests, not
+  `--test` integration binaries, so the runner is selected by `profile.test`
+  and the `xudao_ebpf` target name rather than `kind == ["test"]`. It verifies
+  the compiled `--ignored --list` names and runs each module-qualified name
+  with `sudo -n unshare`. A zero-match exact run fails.
+
+  Both embedded classifiers run the same coverage. The focused test checks the
+  disabled and no-generation paths, DIRECT IPv4 and IPv6 rules, the conditional
+  IPv4 TCP fallback, PROXY_UDP4 delivery, pre-existing skb marks, DNS and QUIC
+  punts, exact IPv6 rules and stale-generation mismatches. Every case must
+  return `TC_ACT_OK`, leave the expected skb mark, and increment only its
+  expected counter. The arbitrary-frame test mutates each parseable focused
+  sample 64 times and recomputes the expected DIRECT or punt counter with the
+  userspace parser. This is a regression gate for structured frames, not
+  coverage-guided fuzzing or Android GKI 6.1 device validation.
 
   The eBPF suite covers the `ebpf_netns` lifecycle, IPv4/IPv6 DIRECT, forwarded
   IPv4 UDP delivery through the guarded TUN route, TCP/DNS/QUIC punts,
@@ -610,12 +631,21 @@ Non-`master` pushes, tags, pull requests and manual CI dispatch still run
   `sysctl`, `timeout` and a local `nobody` account. UID 65534 must be able to
   execute the built daemon for the service profile. Missing prerequisites or
   ignored tests fail the job.
+  The same job runs the ignored `xudao-ebpf` `kernel-test` library unit tests
+  through `run_ci.py` under `sudo -n unshare`. Those are library unit tests,
+  not `--test` binaries, and cover both embedded classifiers. They check the
+  focused rule, mark and counter matrix plus 64 mutations of each parseable
+  focused sample. This is a regression gate for structured frames, not
+  coverage-guided fuzzing or Android GKI 6.1 device validation.
   The unprivileged `check` job runs
   `python3 tests/netns/run_ci.py --check-manifest`; the guard compares the
   curated sources in `SOURCES` with the `#[ignore]` fixtures in `TESTS` and
   discovers conventional `netns_*.rs` files in `xudao-core` and `*_netns.rs`
   in `xudao-datapath`, so a new fixture cannot silently miss `TESTS` without
-  flagging unrelated ignored tests.
+  flagging unrelated ignored tests. It also parses
+  `crates/xudao-ebpf/src/test_run.rs`, requires `lib.rs` to declare the
+  `test_run` module, and compares its module-qualified ignored tests with
+  `LIB_TESTS`. That check needs no compilation and no privileges.
   The zh-CN translation of the Arch, namespace CI and GKI host-closure updates
   is pending.
 - `linux-cross` (`.github/workflows/linux-cross.yml`, GitHub-hosted): builds the
