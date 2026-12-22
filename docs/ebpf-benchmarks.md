@@ -308,6 +308,38 @@ median was 5.2% lower than hybrid, with individual pairs ranging from
 directions. These are shared-host observations at a capped offered load.
 Repeatability and the 5% regression decision remain open.
 
+## Pre-release parser comparison for v0.2.5
+
+Six rounds compared ABI 3 release builds of `1473ade` (pre-change) and the
+v0.2.5 candidate on one shared AMD Ryzen 7 4800H host running Linux
+`7.3.8-zen1-1-zen`. The client, router, and peer used CPUs 0, 2, and 4 on
+separate physical cores of one NUMA node.
+The two binaries ran in alternating order across rounds.
+Sustained UDP targeted 10,000 pps for 2 s. Each short-flow case used
+64 requests.
+Each build ran once per round with `--iterations 1 --router-cpu`, always
+`hybrid` then `candidate`. All 288 samples across 12 cases, two modes, two
+builds, and six rounds had zero loss.
+
+We paired only `candidate` samples by case and round. We computed
+`median(100 * (new / old - 1))` against `1473ade`, skipping zero baselines.
+
+| Case | Adverse paired median changes over 5% |
+| --- | --- |
+| `direct4-tcp` | p50 RTT +38.4%, delivered/s -17% |
+| `direct4-udp` | p50 RTT +27% |
+| `direct6-udp` | p50 RTT +34.45% |
+| `proxy4-short-1400` | p50 RTT +31.75%, p99 RTT +7.71%, throughput -17.66% |
+| `proxy4-udp-512` | Router CPU time per completion +6.23% |
+| `proxy6-udp` | Router CPU time per completion +8.53% |
+
+Every listed metric moved in both directions across rounds. With 10 ms
+`/proc/stat` ticks, five of six short `direct4-tcp` baselines recorded zero
+router CPU time. The shared-host runs used no physical NIC or PMU counters.
+Static helper call counts matched and disassembly grew from 700 to 709 lines.
+Neither the counts nor these directional results establish a performance
+change. The 5% gate remains open.
+
 ## Qualification pending
 
 `perf` PMU measurements of router cycles per delivered datagram remain
