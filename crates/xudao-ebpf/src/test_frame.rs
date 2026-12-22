@@ -60,8 +60,8 @@ impl Frame for View<'_> {
     fn ports_v4(&self, offset: usize) -> Result<[u16; 2], Punt> {
         let bytes = self.at(offset, 4)?;
         Ok([
-            u16::from_be_bytes([bytes[0], bytes[1]]),
-            u16::from_be_bytes([bytes[2], bytes[3]]),
+            u16::from_ne_bytes([bytes[0], bytes[1]]),
+            u16::from_ne_bytes([bytes[2], bytes[3]]),
         ])
     }
 

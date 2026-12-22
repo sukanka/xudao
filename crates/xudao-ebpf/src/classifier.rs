@@ -15,7 +15,7 @@ use crate::abi::{
     STAT_DIRECT_V4, STAT_DIRECT_V6, STAT_PUNT_GENERATION_MISMATCH, STATE_MAX_ENTRIES,
     STATS_MAX_ENTRIES, Transport4, generation_slot, rule_decision,
 };
-use crate::parser::{Address, DNS_PORT, Frame, Punt, QUIC_PORT, parse};
+use crate::parser::{Address, Frame, Punt, check_pre_rule, parse};
 
 #[used]
 #[unsafe(link_section = "xudao_abi")]
@@ -56,8 +56,7 @@ impl Frame for TcContext {
 
     #[inline(always)]
     fn ports_v4(&self, offset: usize) -> Result<[u16; 2], Punt> {
-        let [src, dst] = self.load::<[u16; 2]>(offset).map_err(|_| Punt::Parse)?;
-        Ok([u16::from_be(src), u16::from_be(dst)])
+        self.load::<[u16; 2]>(offset).map_err(|_| Punt::Parse)
     }
 
     #[inline(always)]
@@ -103,12 +102,7 @@ fn classify(ctx: &TcContext) -> Result<(u32, u32), Punt> {
     }
 
     let packet = parse(ctx, skb.len as usize)?;
-    if packet.dst_port == DNS_PORT {
-        return Err(Punt::Dns);
-    }
-    if packet.is_udp && packet.dst_port == QUIC_PORT {
-        return Err(Punt::Quic);
-    }
+    check_pre_rule(&packet)?;
 
     let slot = generation_slot(generation);
     let (mark, stat) = match packet.address {

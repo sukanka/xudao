@@ -47,8 +47,8 @@ const IPV6_EXT_MOBILITY: u8 = 135;
 const IPV6_EXT_HIP: u8 = 139;
 const IPV6_EXT_SHIM6: u8 = 140;
 
-pub(crate) const DNS_PORT: u16 = 53;
-pub(crate) const QUIC_PORT: u16 = 443;
+const DNS_PORT: u16 = 53;
+const QUIC_PORT: u16 = 443;
 
 /// Byte access shared by the kernel context and host test views.
 ///
@@ -62,7 +62,8 @@ pub(crate) trait Frame {
     fn u8(&self, offset: usize) -> Result<u8, Punt>;
     /// Reads a big-endian `u16` at `offset`.
     fn be_u16(&self, offset: usize) -> Result<u16, Punt>;
-    /// Reads the IPv4 source and destination ports as one big-endian pair.
+    /// Reads the raw IPv4 source and destination ports; the parser applies
+    /// `u16::from_be` to each element.
     fn ports_v4(&self, offset: usize) -> Result<[u16; 2], Punt>;
     /// Reads an IPv4 destination at `offset`.
     fn addr_v4(&self, offset: usize) -> Result<AddrV4, Punt>;
@@ -123,21 +124,25 @@ pub(crate) struct Packet {
     pub(crate) ordinary_v4: bool,
 }
 
-/// Parses a frame and applies the DNS/QUIC punts that precede rule evaluation.
-/// Test-only: the classifier applies the same checks inline.
-#[cfg(test)]
+/// DNS/QUIC punts must happen before any prefix can direct the flow.
 #[inline(always)]
-pub(crate) fn parse_before_rules<F: Frame + ?Sized>(
-    frame: &F,
-    frame_len: usize,
-) -> Result<Packet, Punt> {
-    let packet = parse(frame, frame_len)?;
+pub(crate) fn check_pre_rule(packet: &Packet) -> Result<(), Punt> {
     if packet.dst_port == DNS_PORT {
         return Err(Punt::Dns);
     }
     if packet.is_udp && packet.dst_port == QUIC_PORT {
         return Err(Punt::Quic);
     }
+    Ok(())
+}
+
+/// Parses a frame and applies the pre-rule punts. Test entry for host tests and
+/// the kernel harness.
+#[cfg(test)]
+#[inline(always)]
+pub(crate) fn parse_before_rules<F: Frame + ?Sized>(frame: &F) -> Result<Packet, Punt> {
+    let packet = parse(frame, frame.frame_len())?;
+    check_pre_rule(&packet)?;
     Ok(packet)
 }
 
@@ -191,6 +196,8 @@ fn parse_ipv4<F: Frame + ?Sized>(frame: &F, frame_len: usize) -> Result<Packet, 
 
     let address = frame.addr_v4(IP_OFF + 16)?;
     let [src_port, dst_port] = frame.ports_v4(l4_off)?;
+    let src_port = u16::from_be(src_port);
+    let dst_port = u16::from_be(dst_port);
     match protocol {
         IPPROTO_TCP => {
             let data_offset = usize::from(frame.u8(l4_off + 12)? >> 4);
@@ -333,8 +340,7 @@ mod tests {
     }
 
     fn parse_frame(bytes: &[u8], declared: usize) -> Result<Packet, Punt> {
-        let frame = view_with_len(bytes, declared);
-        parse_before_rules(&frame, frame.frame_len())
+        parse_before_rules(&view_with_len(bytes, declared))
     }
 
     #[test]
