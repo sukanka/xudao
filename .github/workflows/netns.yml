@@ -93,9 +93,13 @@ jobs:
       - run: cargo test --locked -p xudao-core --features ebpf --test process_uid
       - name: Verify the netns test manifest is complete
         run: python3 tests/netns/run_ci.py --check-manifest
-      - name: Run hybrid, TPROXY DNS, reload, capture health, UID and eBPF namespace tests
+      - name: Run hybrid, TPROXY DNS, reload, capture health, UID, eBPF namespace and classifier test-run tests
         run: |
           set -o pipefail
+          # run_ci.py also builds the ignored `xudao-ebpf` library harness with
+          # the explicit `kernel-test` feature against the generic and GKI
+          # objects built above, verifies the compiled `--ignored --list`, and
+          # runs each exact name under sudo -n unshare. A zero-match run fails.
           python3 tests/netns/run_ci.py 2>&1 | tee netns-verification.log
       - name: Run GKI classifier transport-rule namespace test
         run: |
