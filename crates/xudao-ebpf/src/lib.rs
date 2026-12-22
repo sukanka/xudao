@@ -24,7 +24,7 @@ pub(crate) mod parser;
 
 #[cfg(test)]
 mod test_frame;
-#[cfg(all(test, feature = "userspace", target_os = "linux"))]
+#[cfg(all(test, feature = "kernel-test", target_os = "linux"))]
 mod test_run;
 
 #[cfg(all(

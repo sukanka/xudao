@@ -17,6 +17,8 @@ gki = []
 udp-socket-object = []
 tcp-socket-object = []
 userspace = ["dep:aya"]
+# Internal Linux tests embed both prebuilt classifier objects.
+kernel-test = ["userspace"]
 
 [dependencies]
 aya = { workspace = true, optional = true }
