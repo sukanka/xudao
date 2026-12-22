@@ -60,6 +60,13 @@ impl Frame for TcContext {
     }
 
     #[inline(always)]
+    fn ports_v4(&self, offset: usize) -> Result<[u16; 2], Punt> {
+        self.load::<[u16; 2]>(offset)
+            .map(|[src, dst]| [u16::from_be(src), u16::from_be(dst)])
+            .map_err(|_| Punt::Parse)
+    }
+
+    #[inline(always)]
     fn addr_v4(&self, offset: usize) -> Result<AddrV4, Punt> {
         self.load::<AddrV4>(offset).map_err(|_| Punt::Parse)
     }

@@ -61,6 +61,14 @@ pub(crate) trait Frame {
     fn u8(&self, offset: usize) -> Result<u8, Punt>;
     /// Reads a big-endian `u16` at `offset`.
     fn be_u16(&self, offset: usize) -> Result<u16, Punt>;
+    /// Reads the IPv4 source and destination ports as one big-endian pair.
+    ///
+    /// The default performs two [`Frame::be_u16`] reads; the kernel and host
+    /// implementations override it with a single four-byte load.
+    #[inline(always)]
+    fn ports_v4(&self, offset: usize) -> Result<[u16; 2], Punt> {
+        Ok([self.be_u16(offset)?, self.be_u16(offset + 2)?])
+    }
     /// Reads an IPv4 destination at `offset`.
     fn addr_v4(&self, offset: usize) -> Result<AddrV4, Punt>;
     /// Reads an IPv6 destination at `offset`.
@@ -191,8 +199,7 @@ fn parse_ipv4<F: Frame + ?Sized>(frame: &F) -> Result<Packet, Punt> {
     }
 
     let address = frame.addr_v4(IP_OFF + 16)?;
-    let src_port = frame.be_u16(l4_off)?;
-    let dst_port = frame.be_u16(l4_off + 2)?;
+    let [src_port, dst_port] = frame.ports_v4(l4_off)?;
     match protocol {
         IPPROTO_TCP => {
             let data_offset = usize::from(frame.u8(l4_off + 12)? >> 4);
