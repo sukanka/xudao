@@ -16,11 +16,12 @@ Linux 压缩包中的 `config.full.toml` 和 `config.full.zh-CN.toml` 与 `minim
 2. 可在 `docs/releases/vX.Y.Z.md` 和 `docs/i18n/zh-CN/releases/vX.Y.Z.md` 中分别撰写英文和简体中文亮点，
    只写 Markdown 无序列表，不加标题。CI 会自动汇总自上一个可达的稳定版标签以来的约定式提交，生成中英文摘要。
 3. 最后一次提交的标题必须严格写成 `release: vX.Y.Z`，版本号与工作区一致。
-   推送到 `master` 时，确保该提交位于分支顶端。这次推送只运行 Release 工作流，跳过常规 CI 检查，
+   推送到 `master` 时，确保该提交位于分支顶端。该推送由 Release 工作流处理，不经过可复用的常规 CI 与 netns 检查，
    随后自动创建标签，在 GitHub 上发布正式版并标为 [Latest](https://github.com/sukanka/xudao/releases/latest)，无需手动打标签。
 
-向 `master` 的其他推送会触发[每夜构建](https://github.com/sukanka/xudao/releases)，发布的预发行版不会改变 Latest。
-常规 CI 检查与打包并行执行，发布无需等待检查完成。
+向 `master` 的其他推送会发布[每夜预发布版](https://github.com/sukanka/xudao/releases)，不会改变 Latest。
+可复用的 CI 与 netns 检查与打包并行执行，每夜发布需等待两者完成。Android 和 Linux 交叉构建等独立工作流也可能在同一次推送中运行，
+但 Release 既不等待它们，也不会被它们阻塞。
 标签 `nightly-YYYY-MM-DDTHHMMSSZ-<sha>` 使用 UTC 提交时间，软件包版本号为 `<Cargo 版本号>.r<工作流运行编号>.g<提交 SHA 前 7 位>`。
 
 ## 4. Arch 软件包
@@ -75,7 +76,7 @@ systemd 的 pacman 钩子会应用 sysusers 和 tmpfiles 文件。软件包不�
 发布前，`build-arch.sh` 核对文件名和 `.PKGINFO` 中的版本、发行号及主机架构，并检查文件清单、属主、权限、ELF 文件头、服务账号、能力集以及 sysusers 和 tmpfiles 条目。包内不得包含 `/etc` 或 `/var`，且 `.INSTALL` 必须与已提交的 `xudao.install` 逐字节一致。可以手动检查本地构建的包。
 
 ```sh
-candidate=./target/packages/xudao-0.2.4-1-x86_64.pkg.tar.zst
+candidate=./target/packages/xudao-0.2.5-1-x86_64.pkg.tar.zst
 bsdtar -xOf "$candidate" .PKGINFO
 bsdtar -xOf "$candidate" .INSTALL
 bsdtar -tvf "$candidate"
