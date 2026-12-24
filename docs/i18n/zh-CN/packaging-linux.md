@@ -76,7 +76,7 @@ systemd 的 pacman 钩子会应用 sysusers 和 tmpfiles 文件。软件包不�
 发布前，`build-arch.sh` 核对文件名和 `.PKGINFO` 中的版本、发行号及主机架构，并检查文件清单、属主、权限、ELF 文件头、服务账号、能力集以及 sysusers 和 tmpfiles 条目。包内不得包含 `/etc` 或 `/var`，且 `.INSTALL` 必须与已提交的 `xudao.install` 逐字节一致。可以手动检查本地构建的包。
 
 ```sh
-candidate=./target/packages/xudao-0.2.5-1-x86_64.pkg.tar.zst
+candidate=./target/packages/xudao-0.2.6-1-x86_64.pkg.tar.zst
 bsdtar -xOf "$candidate" .PKGINFO
 bsdtar -xOf "$candidate" .INSTALL
 bsdtar -tvf "$candidate"
