@@ -209,7 +209,12 @@ impl Hysteria2Outbound {
                     "hysteria2: UDP relay not enabled by server".into(),
                 ));
             }
-            let session = client.udp().map_err(udp_error)?;
+            // A cached connection can serve dialers with different counters.
+            let session = match dialer.hysteria2_udp_stats() {
+                Some(stats) => client.udp_with_stats(stats),
+                None => client.udp(),
+            }
+            .map_err(udp_error)?;
             Ok(Box::new(DatagramSession {
                 session,
                 target: target.authority(),
@@ -496,7 +501,7 @@ mod tests {
     use xudao_common::net::{OutboundSockets, ProtectorSlot};
 
     use super::*;
-    use crate::{HostResolver, Outbound};
+    use crate::{HostResolver, Hysteria2UdpSnapshot, Hysteria2UdpStats, Outbound};
 
     const SERVER: &str = "hy2.example.invalid";
     const SNI: &str = "tls.example.invalid";
@@ -711,6 +716,67 @@ mod tests {
         assert!(poll.is_pending());
     }
 
+    #[tokio::test]
+    async fn udp_stats_follow_each_dialer_on_a_shared_connection() -> TestResult {
+        let (endpoint, outbound, target) = loopback_outbound()?;
+        let (dialer, resolver) = loopback_dialer(1);
+        let stats = Arc::new(Hysteria2UdpStats::default());
+        let dialer = dialer.with_hysteria2_udp_stats(stats.clone());
+        let other_stats = Arc::new(Hysteria2UdpStats::default());
+        let other_dialer = dialer.clone().with_hysteria2_udp_stats(other_stats.clone());
+        timeout(Duration::from_secs(5), async {
+            let (peer, first) =
+                tokio::join!(accept(&endpoint), outbound.connect_udp(&target, &dialer));
+            let (peer, _h3) = peer?;
+            let mut first = first?;
+            let mut second = outbound.connect_udp(&target, &dialer.clone()).await?;
+            let mut other = outbound.connect_udp(&target, &other_dialer).await?;
+            assert_eq!(resolver.lookups.load(Ordering::Relaxed), 1);
+
+            let payload = [0x41; 2048];
+            for session in [&mut first, &mut second] {
+                let mut sender = session.independent_sender().ok_or("missing UDP sender")?;
+                sender.send(&payload).await?;
+                let head = peer.read_datagram().await?;
+                let tail = peer.read_datagram().await?;
+                assert_eq!(&head[6..8], &[0, 2]);
+                assert_eq!(&tail[6..8], &[1, 2]);
+                assert_eq!(&head[..6], &tail[..6]);
+                peer.send_datagram(tail)?;
+                peer.send_datagram(head)?;
+                assert_eq!(session.recv().await?, payload);
+            }
+            let shared = Hysteria2UdpSnapshot {
+                fragmented_sends: 2,
+                fragments_received: 4,
+                reassembled: 2,
+                ..Hysteria2UdpSnapshot::default()
+            };
+            assert_eq!(stats.snapshot(), shared);
+            assert_eq!(other_stats.snapshot(), Hysteria2UdpSnapshot::default());
+
+            // Echo only the tail, then a whole packet to flush the orphan.
+            other.send(&payload).await?;
+            let _head = peer.read_datagram().await?;
+            peer.send_datagram(peer.read_datagram().await?)?;
+            other.send(b"whole").await?;
+            peer.send_datagram(peer.read_datagram().await?)?;
+            assert_eq!(other.recv().await?, b"whole");
+            assert_eq!(
+                other_stats.snapshot(),
+                Hysteria2UdpSnapshot {
+                    fragmented_sends: 1,
+                    fragments_received: 1,
+                    reassembly_drops: 1,
+                    ..Hysteria2UdpSnapshot::default()
+                }
+            );
+            assert_eq!(stats.snapshot(), shared);
+            Ok(())
+        })
+        .await?
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn udp_fragments_wait_without_evicting_an_accepted_datagram() -> TestResult {
         let (endpoint, Outbound::Hysteria2(outbound), target) = loopback_outbound()? else {
@@ -860,6 +926,8 @@ mod tests {
             unreachable!()
         };
         let (dialer, _) = loopback_dialer(1);
+        let stats = Arc::new(Hysteria2UdpStats::default());
+        let dialer = dialer.with_hysteria2_udp_stats(stats.clone());
         timeout(Duration::from_secs(5), async {
             let (peer, session) =
                 tokio::join!(accept(&endpoint), outbound.connect_udp(&target, &dialer));
@@ -890,6 +958,7 @@ mod tests {
                 room.saturating_sub(charge)
             );
             drop(partial);
+            assert_eq!(stats.snapshot(), Hysteria2UdpSnapshot::default());
 
             let mut whole = session.send(&split[..payload]);
             assert_pending(Pin::new(&mut whole)).await;

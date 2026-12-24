@@ -45,6 +45,7 @@ pub use inbound::{
     serve_with_options,
 };
 pub use outbound::{Hysteria2HopConfig, Hysteria2Outbound, Outbound, TuicOutbound};
+pub use rsteria2::{UdpSnapshot as Hysteria2UdpSnapshot, UdpStats as Hysteria2UdpStats};
 pub use smux::{SmuxPool, SmuxProtocol};
 pub use socks5_udp::MAX_UDP_FLOWS_PER_ASSOCIATION;
 #[cfg(feature = "ssh")]

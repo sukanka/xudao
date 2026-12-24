@@ -11,6 +11,7 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 use xudao_common::net::{IpFamily, OutboundSockets, SocketPath};
 
+use crate::Hysteria2UdpStats;
 use crate::error::{ProxyError, Result};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -107,6 +108,7 @@ pub struct Dialer {
     resolver: Option<Arc<dyn HostResolver>>,
     sockets: OutboundSockets,
     tcp: TcpOptions,
+    hysteria2_udp_stats: Option<Arc<Hysteria2UdpStats>>,
     #[cfg(target_os = "linux")]
     isolated_proxy: bool,
 }
@@ -130,6 +132,16 @@ impl Dialer {
     pub fn with_tcp_options(mut self, tcp: TcpOptions) -> Self {
         self.tcp = tcp;
         self
+    }
+
+    /// Share UDP diagnostics across Hysteria2 sessions opened by this dialer and its clones.
+    pub fn with_hysteria2_udp_stats(mut self, stats: Arc<Hysteria2UdpStats>) -> Self {
+        self.hysteria2_udp_stats = Some(stats);
+        self
+    }
+
+    pub(crate) fn hysteria2_udp_stats(&self) -> Option<Arc<Hysteria2UdpStats>> {
+        self.hysteria2_udp_stats.clone()
     }
 
     /// Enable the isolated proxy policy for `exec` across outbound transports.
