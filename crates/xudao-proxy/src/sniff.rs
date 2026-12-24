@@ -26,10 +26,13 @@ pub fn is_quic_initial(datagram: &[u8]) -> bool {
     quic_initial_id(datagram).is_some()
 }
 
-/// Identify retries by wire version and both length-prefixed connection IDs.
-/// The opaque value owns only header bytes and never borrows the datagram.
-pub fn quic_initial_connection(datagram: &[u8]) -> Option<impl Eq + Copy + use<>> {
-    quic_initial_id(datagram)
+/// Wire version and both length-prefixed connection IDs, without any payload.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct QuicInitialConnection(QuicInitialId);
+
+/// Identify retries without decrypting or retaining the datagram.
+pub fn quic_initial_connection(datagram: &[u8]) -> Option<QuicInitialConnection> {
+    quic_initial_id(datagram).map(QuicInitialConnection)
 }
 
 /// Maximum bytes inspected for a TLS ClientHello.

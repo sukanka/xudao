@@ -306,6 +306,76 @@ async fn sniffed_charged_initial_and_late_retry_are_sent_once_before_retirement(
 }
 
 #[tokio::test(start_paused = true)]
+async fn discarded_initials_leave_idle_and_retirement_deadlines_unchanged() {
+    struct Discard(QuicInitialConnection);
+    impl QuicInitialFilter for Discard {
+        fn discard_initial(&self, id: QuicInitialConnection) -> bool {
+            id == self.0
+        }
+    }
+    let discard = Discard(quic_initial_connection(V2).unwrap());
+    for retire in [false, true] {
+        let observer = Observer::retiring();
+        let queues = Arc::new(UdpQueues::new(V2.len(), 64));
+        let (tx, rx) = mpsc::channel(1);
+        let (replies, _rx) = mpsc::channel(1);
+        let (session, mut remote) = pair();
+        let upload = AtomicU64::new(0);
+        let download = AtomicU64::new(0);
+        let mut relay = std::pin::pin!(run_queued_observed(
+            Box::new(session),
+            RelayPackets {
+                packets: InboundPackets::Charged(rx),
+                initial_filter: Some(&discard),
+            },
+            OutboundReplies::Plain(replies),
+            UDP_IDLE_TIMEOUT,
+            Some(UdpCounters {
+                upload: &upload,
+                download: &download,
+            }),
+            Some(V2.to_vec()),
+            Some(&observer),
+        ));
+        let start = Instant::now();
+        assert!(poll_once(relay.as_mut()).is_pending());
+        assert!(remote.rx.is_empty());
+        if retire {
+            for gap in [0, 200] {
+                advance(Duration::from_millis(gap)).await;
+                tx.try_send(queues.try_ingress(V1).unwrap()).unwrap();
+                assert!(poll_once(relay.as_mut()).is_pending());
+                assert_eq!(remote.rx.try_recv().unwrap(), V1);
+            }
+        }
+        let idle_deadline = Instant::now() + UDP_IDLE_TIMEOUT;
+        advance(Duration::from_secs(if retire { 1 } else { 59 })).await;
+        tx.try_send(queues.try_ingress(V2).unwrap()).unwrap();
+        assert!(poll_once(relay.as_mut()).is_pending());
+        assert!(remote.rx.is_empty());
+        assert_eq!(queues.snapshot().ingress.charged_bytes, 0);
+        if retire {
+            let RelayExit::Stalled {
+                idle_deadline: deadline,
+                ..
+            } = relay.await.unwrap()
+            else {
+                panic!("a discarded ID must not reset the Initial retry window")
+            };
+            assert_eq!(deadline, idle_deadline);
+            assert_eq!(start.elapsed(), INITIAL_REPLY_TIMEOUT);
+            assert_eq!(observer.counts(), (1, 0));
+            assert_eq!(upload.load(Ordering::Relaxed), 2 * V1.len() as u64);
+        } else {
+            assert!(matches!(relay.await, Err(ProxyError::Timeout(_))));
+            assert_eq!(Instant::now(), idle_deadline);
+            assert_eq!(observer.counts(), (0, 0));
+            assert_eq!(upload.load(Ordering::Relaxed), 0);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn expired_initial_deadline_leaves_the_queued_retry_for_the_replacement() {
     let observer = Observer::retiring();
     let mut flow = Flow::new(Some(&observer), UDP_IDLE_TIMEOUT);

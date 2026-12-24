@@ -31,7 +31,9 @@ pub use queues::{Queued, UdpBudgetSnapshot, UdpQueueSnapshot, UdpQueues};
 
 use crate::error::{ProxyError, Result};
 use crate::inbound::ConnectionMeta;
-use crate::sniff::{QuicInitialId, quic_initial_id};
+use crate::sniff::{
+    QuicInitialConnection, QuicInitialId, quic_initial_connection, quic_initial_id,
+};
 use crate::target::Target;
 
 /// Capacity of each direction's payload channel.
@@ -136,6 +138,26 @@ impl InboundPackets {
         match self {
             Self::Plain(rx) => rx.recv().await,
             Self::Charged(rx) => Some(rx.recv().await?.into_inner().into_vec()),
+        }
+    }
+}
+
+/// A per-client check for Initials that cannot use the active route.
+pub trait QuicInitialFilter: Sync {
+    fn discard_initial(&self, id: QuicInitialConnection) -> bool;
+}
+
+/// A stalled relay returns the queue. The caller keeps its filter across retries.
+pub struct RelayPackets<'a> {
+    pub packets: InboundPackets,
+    pub initial_filter: Option<&'a dyn QuicInitialFilter>,
+}
+
+impl From<InboundPackets> for RelayPackets<'_> {
+    fn from(packets: InboundPackets) -> Self {
+        Self {
+            packets,
+            initial_filter: None,
         }
     }
 }
@@ -467,15 +489,19 @@ enum Datagram {
 /// After a reply, three sends spaced at least 200 ms apart over at least one
 /// second can signal a stall four seconds from the first send. A new Initial
 /// clears the window and pauses sampling until another reply. Relaying continues.
-pub async fn run_queued_observed(
+pub async fn run_queued_observed<'a>(
     mut session: Box<dyn UdpSession>,
-    mut packets: InboundPackets,
+    packets: impl Into<RelayPackets<'a>>,
     replies: OutboundReplies,
     idle: Duration,
     counters: Option<UdpCounters<'_>>,
     mut first_packet: Option<Vec<u8>>,
     observer: Option<&dyn UdpObserver>,
 ) -> Result<RelayExit> {
+    let RelayPackets {
+        mut packets,
+        initial_filter,
+    } = packets.into();
     let report_error = |error: &ProxyError| {
         if let Some(observer) = observer {
             observer.on_relay_error(error);
@@ -529,6 +555,11 @@ pub async fn run_queued_observed(
                         next.as_mut().poll(cx)
                     }).await
                 } => match packet {
+                    // Stay in this select loop so a discard preserves the receive
+                    // future, idle timer and any outstanding observation deadline.
+                    Some(payload) if initial_filter.is_some_and(|filter| {
+                        quic_initial_connection(&payload).is_some_and(|id| filter.discard_initial(id))
+                    }) => continue,
                     Some(payload) => break Datagram::Upload(payload),
                     None => return Ok(RelayExit::Closed),
                 },
