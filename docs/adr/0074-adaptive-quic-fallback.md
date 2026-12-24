@@ -18,7 +18,10 @@ Enable fallback with `adaptive_quic = true` under `[general]` in TOML or
 
 Run the normal planner, health checks and alternative selection first. Only
 consider new application flows starting with a QUIC v1 or v2 client Initial on
-UDP/443 when the routing domain is known and the selected leaf is Hysteria2.
+UDP/443 when the routing domain is known and the selected leaf is Hysteria2. The
+name must come from an explicit domain, a fake-IP mapping, an accepted QUIC SNI,
+or a unique Linux DNS association while `[routing] strict` is false; a name known
+only from a non-Linux DNS association or Linux strict history does not qualify.
 Explicit Hysteria2 selections qualify. Exclude DNS, control traffic and isolated
 `xudao exec` flows.
 
@@ -28,12 +31,21 @@ once if the relay reports a suspected stall after a reply or a retried Initial
 that went unanswered. Two distinct sessions for the same key within 60 seconds
 start a 60-second cooldown. After each expiry, a fresh pair within 60 seconds
 raises the cooldown to 300 seconds, then 900 seconds at most. Forget the history
-after a quiet period. Suppressed attempts neither count nor extend the cooldown.
+after a quiet period. A suppressed admission counts once in the statistics, not
+once per retransmitted Initial, and neither counts as a failure nor extends the
+cooldown.
 
-During cooldown, return the normal rejection only for a fresh matching Initial
-if the planner still selects that leaf. Never override a rule, introduce `DIRECT`
-or change a manual selection. Never migrate or end an established flow or replay
-its payload.
+During cooldown, the planner still selects that leaf, but a fresh matching
+Initial opens no new session. A new explicit-domain or fake-IP flow is refused
+immediately, while a suppressed replacement attempt only discards its datagram
+and keeps the remaining deadline. A real-IP flow keeps its admitted route,
+tracker entry and client channels within the original UDP idle deadline:
+suppressed Initials are dropped without replay, non-Initial datagrams and a
+fresh Initial after expiry pass on that route, so a retransmission of the same
+connection without a usable SNI keeps its rule. Only a different connection with
+an accepted, different SNI is routed as a new flow. Never override a rule,
+introduce `DIRECT` or change a manual selection. Never migrate, end or replay an
+established flow.
 
 ## Consequences
 

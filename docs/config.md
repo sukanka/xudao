@@ -1101,16 +1101,26 @@ within 60 seconds of one another form a pair. A pair starts a 60-second cooldown
 Another pair after expiry raises the cooldown to 300 seconds, then 900 seconds at
 most. The key is logically forgotten after 15 minutes of quiet following its
 expiry or last new failure, and an isolated missed session can delay that. When
-the cache is full, eviction protects active cooldowns. A suppressed Initial is
-counted separately and does not extend a cooldown.
+the cache is full, eviction protects active cooldowns. Each suppressed admission
+counts once in `suppressedInitials`, not every retransmitted Initial: repeat
+Initials are dropped until the cached deadline without another count, and
+suppression never extends a cooldown.
 
-During cooldown, the engine refuses to open a new session for a matching Initial
-that the planner still routes to the same leaf. The client may see a timeout and
-can decide to switch to TCP. The engine sends no explicit ICMP rejection and
-makes no promise that the client retries. The engine never overrides a rule,
-substitutes `DIRECT`, changes a manual selection, migrates or ends an established
-flow, or replays its payload. It cannot see HTTP progress inside QUIC, so a
-refusal does not prove the path failed. A client without TCP can wait or fail.
+During cooldown, the planner still selects the leaf, but the engine opens no new
+session for a matching Initial. A new explicit-domain or fake-IP flow is refused
+immediately, while a suppressed replacement attempt discards only that datagram
+and keeps the remaining deadline. A real-IP flow keeps its admitted route,
+tracker entry and client channels within the original UDP idle deadline:
+suppressed Initials are dropped without replay, non-Initial datagrams and a
+fresh Initial after expiry pass on that route, and a retransmission of the same
+connection without a usable SNI therefore keeps its rule. Only a different
+connection with an accepted, different SNI is routed as a new flow. In every
+case the client may see a timeout and decide to switch to TCP; the engine sends
+no explicit ICMP rejection and makes no promise that the client retries. It never
+overrides a rule, substitutes `DIRECT`, changes a manual selection, migrates or
+ends an established flow, or replays its payload. It cannot see HTTP progress
+inside QUIC, so a refusal does not prove the path failed. A client without TCP
+can wait or fail.
 
 `block_quic` drops all UDP/443 at a transparent inbound before routing.
 `adaptive_quic` affects only matching Initials for one known host and Hysteria2
@@ -2894,7 +2904,8 @@ reports `enabled`, `activeCooldowns`, `maxRemainingMs`, `quicStalls`,
 currently cooling and `maxRemainingMs` is the longest remaining cooldown, or `0`.
 `quicStalls` and `unansweredInitials` count every eligible failed session by its
 first detected reason, including during an active cooldown. `suppressedInitials`
-counts matching Initials refused during cooldown and does not extend cooldowns.
+counts each suppressed admission once, not every retransmitted Initial, and does
+not extend cooldowns.
 These values belong to the current snapshot and reset on reload. The object
 carries no host identifiers.
 
