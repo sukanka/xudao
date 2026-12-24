@@ -1162,6 +1162,7 @@ async fn socks_udp_setup_eof_keeps_the_proxy_for_application_and_dns() {
     let (replies, _rx) = mpsc::channel(1);
     let client = udp_relay::Client {
         packets: udp::InboundPackets::Plain(packets),
+        suppressed: None,
         replies: udp::OutboundReplies::Plain(replies),
         first_packet: None,
         retry_deadline: None,

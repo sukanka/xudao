@@ -4361,6 +4361,7 @@ impl EngineState {
         let mut retry = udp_relay::RetryRoute::capture(self, &route);
         let mut client = udp_relay::Client {
             packets,
+            suppressed: None,
             replies,
             first_packet,
             retry_deadline: None,
