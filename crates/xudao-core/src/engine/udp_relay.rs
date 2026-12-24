@@ -245,7 +245,10 @@ impl Client {
                 let Some(packet) = self.read_first().await? else {
                     return Ok(None);
                 };
-                meta.fallback = session.admit(packet)?;
+                meta.fallback = match session.admit(packet) {
+                    Ok(session) => session,
+                    Err(error) => return self.failed_attempt(error).await,
+                };
             }
             #[cfg(target_os = "linux")]
             let path = state
@@ -287,12 +290,7 @@ impl Client {
                         error = %LogError(&error),
                         "UDP outbound unavailable"
                     );
-                    let Some(deadline) = self.retry_deadline else {
-                        return Err(error);
-                    };
-                    // Keep the admitted flow, never the datagram that triggered this attempt.
-                    drop(self.first_packet);
-                    return Self::wait_for_retry(self.packets, self.replies, deadline).await;
+                    return self.failed_attempt(error).await;
                 }
             };
             let counters = tracked.map(|connection| UdpCounters {
@@ -392,6 +390,16 @@ impl Client {
             } => packet,
         };
         Ok(self.first_packet.as_deref())
+    }
+
+    async fn failed_attempt(self, error: ProxyError) -> xudao_proxy::Result<Option<Self>> {
+        let Some(deadline) = self.retry_deadline else {
+            return Err(error);
+        };
+        // The next datagram may lack the original SNI. Keep the admitted rule
+        // and channels across failed or suppressed replacements without replay.
+        drop(self.first_packet);
+        Self::wait_for_retry(self.packets, self.replies, deadline).await
     }
 
     async fn wait_for_retry(
@@ -813,6 +821,64 @@ rules: ['MATCH,DIRECT']",
         }
     }
 
+    fn cool_backup(state: &EngineState) -> domain::FlowTarget {
+        let flow = state
+            .lookup_target(Target::parse_authority("example.com:443").unwrap())
+            .unwrap()
+            .flow;
+        let backup = state.resolve_udp_route("backup", None, 443).unwrap();
+        for _ in 0..2 {
+            state
+                .quic_session(&backup, &flow)
+                .unwrap()
+                .admit(INITIAL)
+                .unwrap()
+                .unwrap()
+                .report(quic_fallback::Failure::Stall);
+        }
+        flow
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn suppressed_replacement_discards_only_its_packet_and_keeps_the_idle_deadline() {
+        let engine = adaptive_engine();
+        let state = engine.current();
+        let flow = cool_backup(&state);
+        let route = state.resolve_udp_route("backup", None, 443).unwrap();
+        let meta = || {
+            Some(RelayMeta {
+                fallback: state.quic_session(&route, &flow),
+                ..RelayMeta::default()
+            })
+        };
+        let (tx, packets) = mpsc::channel(1);
+        let (replies, _rx) = mpsc::channel(1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let client = Client {
+            packets: udp::InboundPackets::Plain(packets),
+            replies: udp::OutboundReplies::Plain(replies),
+            first_packet: Some(INITIAL.to_vec()),
+            retry_deadline: Some(deadline),
+        };
+        let mut retry = INITIAL.to_vec();
+        retry[600] ^= 1;
+        tx.try_send(retry.clone()).unwrap();
+        let next = client
+            .relay(&route, &flow.target, &state, meta())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.first_packet.as_ref(), Some(&retry));
+        assert_eq!(next.retry_deadline, Some(deadline));
+        time::advance(Duration::from_secs(2)).await;
+        let result = next.relay(&route, &flow.target, &state, meta()).await;
+        assert!(matches!(result, Err(ProxyError::Timeout(_))));
+        assert_eq!(Instant::now(), deadline);
+        assert!(tx.is_closed());
+        assert_eq!(engine.quic_fallback_snapshot().suppressed_initials, 2);
+        assert_eq!(engine.quic_fallback_snapshot().max_remaining_ms, 55_000);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn only_replacement_errors_wait_and_they_share_one_deadline() {
         let state = Engine::new(Config::default()).unwrap().current();
@@ -846,15 +912,28 @@ rules: ['MATCH,DIRECT']",
 
     #[tokio::test]
     async fn api_close_while_waiting_for_retry_releases_charged_ingress() {
+        close_waiting_retry(false).await;
+    }
+
+    #[tokio::test]
+    async fn suppressed_backup_keeps_the_sniffed_rule_and_channels_until_api_close() {
+        close_waiting_retry(true).await;
+    }
+
+    async fn close_waiting_retry(adaptive: bool) {
+        let alternative = if adaptive { "backup" } else { DIRECT };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = xudao_config::parse_mihomo(&format!(
             "mixed-port: 7890
+adaptive-quic: {adaptive}
 sniffer: {{enable: true, parse-pure-ip: true, sniff: {{QUIC: {{ports: [443]}}}}}}
 proxies:
   - {{name: silent, type: vless, server: 127.0.0.1, port: {}, uuid: 00000000-0000-0000-0000-000000000000, udp: true}}
+  - {{name: backup, type: hysteria2, server: 127.0.0.1, port: 1, password: test}}
 proxy-groups:
-  - {{name: auto, type: fallback, proxies: [silent, DIRECT]}}
-rules: ['MATCH,auto']", listener.local_addr().unwrap().port()
+  - {{name: outer, type: select, proxies: [auto, DIRECT]}}
+  - {{name: auto, type: fallback, proxies: [silent, {alternative}]}}
+rules: ['DOMAIN,example.com,outer', 'MATCH,DIRECT']", listener.local_addr().unwrap().port()
         )).unwrap().config;
         let engine = Arc::new(Engine::new(config).unwrap());
         let handler = Arc::clone(&engine).queued_udp().unwrap();
@@ -894,6 +973,33 @@ rules: ['MATCH,auto']", listener.local_addr().unwrap().port()
             let (mut peer, _) = listener.accept().await.unwrap();
             peer.read_to_end(&mut Vec::new()).await.unwrap();
             let id = engine.tracker().snapshot().connections[0].id;
+            if adaptive {
+                cool_backup(&engine.current());
+                let quality = engine.tracker().udp_quality_snapshot();
+                for count in 1..=2 {
+                    let mut retry = INITIAL.to_vec();
+                    retry[600] ^= count;
+                    assert!(sniff::parse_quic_initial(&retry).is_none());
+                    tx.try_send(queues.try_ingress(&retry).unwrap()).unwrap();
+                    while engine.quic_fallback_snapshot().suppressed_initials < u64::from(count) {
+                        assert!(!tx.is_closed());
+                        tokio::task::yield_now().await;
+                    }
+                    let tracked = engine.tracker().snapshot();
+                    assert_eq!(tracked.connections.len(), 1);
+                    let current = &tracked.connections[0];
+                    assert_eq!(current.host.as_deref(), Some("example.com"));
+                    assert_eq!(current.rule.as_deref(), Some("Domain,example.com"));
+                    assert_eq!(
+                        current.chains().collect::<Vec<_>>(),
+                        ["backup", "auto", "outer"]
+                    );
+                    assert_eq!(engine.tracker().udp_quality_snapshot(), quality);
+                    if count == 1 {
+                        engine.select_group("outer", DIRECT).unwrap();
+                    }
+                }
+            }
             let events = events.0.lock().unwrap();
             assert_eq!(events.len(), 1);
             let event = &events[0];
@@ -906,7 +1012,8 @@ rules: ['MATCH,auto']", listener.local_addr().unwrap().port()
             assert_eq!(event["upload_bytes"], (2 * INITIAL.len()).to_string());
             assert_eq!(event["download_bytes"], "0");
             assert_eq!(event["retry"], "true");
-            assert!(engine.tracker().close(id));
+            let current_id = engine.tracker().snapshot().connections[0].id;
+            assert!(engine.tracker().close(current_id));
             // Make cancellation and ingress ready on the same poll.
             tx.try_send(queues.try_ingress(INITIAL).unwrap()).unwrap();
         };
@@ -919,6 +1026,10 @@ rules: ['MATCH,auto']", listener.local_addr().unwrap().port()
         assert!(tx.is_closed());
         assert!(rx.recv().await.is_none());
         assert_eq!(queues.snapshot().ingress.charged_bytes, 0);
+        assert_eq!(
+            engine.quic_fallback_snapshot().suppressed_initials,
+            if adaptive { 2 } else { 0 }
+        );
         assert_eq!(engine.tracker().totals(), (2 * INITIAL.len() as u64, 0));
         assert!(engine.tracker().snapshot().connections.is_empty());
     }
