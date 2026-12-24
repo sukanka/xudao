@@ -33,6 +33,7 @@ pub(super) struct FlowTarget {
     pub(super) target: Target,
     original_ip: Option<IpAddr>,
     pub(super) host: Option<String>,
+    quic_host_eligible: bool,
     #[cfg(target_os = "linux")]
     domain: DomainMetadata,
 }
@@ -54,6 +55,9 @@ impl EngineState {
         let target = canonical_target(target);
         let original_ip = target.ip();
         let (target, host) = self.map_target(target)?;
+        // Capture explicit and fake-IP names before a forced DNS lookup can
+        // supply the last name seen on a shared IP outside Linux.
+        let quic_host_eligible = host.is_some();
         #[cfg(target_os = "linux")]
         let dns = target.ip().map_or(DomainCandidates::Unknown, |ip| {
             self.shared.domain_map.candidates(&ip)
@@ -83,6 +87,7 @@ impl EngineState {
                 target,
                 original_ip,
                 host,
+                quic_host_eligible,
                 #[cfg(target_os = "linux")]
                 domain,
             },
@@ -133,6 +138,7 @@ impl EngineState {
             && !sniffer.is_skipped(&found.domain)
         {
             lookup.rewrite = sniffer.override_destination(found.protocol);
+            flow.quic_host_eligible = found.protocol == SniffProtocol::Quic;
             #[cfg(target_os = "linux")]
             {
                 flow.domain = sniff_metadata(&found, &lookup.dns);
@@ -146,6 +152,7 @@ impl EngineState {
             DomainCandidates::Unique(name) => {
                 flow.host = Some(std::mem::take(name));
                 flow.domain = known(DomainSource::DnsAssociation);
+                flow.quic_host_eligible = !self.config.routing.strict;
             }
             DomainCandidates::Ambiguous { .. } => {
                 flow.domain = DomainMetadata {
@@ -345,10 +352,11 @@ fn sniff_metadata(found: &Sniffed, dns: &DomainCandidates) -> DomainMetadata {
 
 impl FlowTarget {
     pub(super) fn quic_host(&self) -> Option<&str> {
+        if !self.quic_host_eligible {
+            return None;
+        }
         #[cfg(target_os = "linux")]
-        if self.domain.status != DomainStatus::Known
-            || self.domain.source == DomainSource::DnsQuestion
-        {
+        if self.domain.status != DomainStatus::Known {
             return None;
         }
         self.host.as_deref()
@@ -389,5 +397,55 @@ impl FlowTarget {
         return tracker.track_with_domain(info, network, inbound_type, groups, self.domain);
         #[cfg(not(target_os = "linux"))]
         tracker.track_with_inbound_type(info, network, inbound_type, groups)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quic_eligibility_keeps_explicit_fake_ip_and_accepted_sni_names() {
+        for force in [false, true] {
+            let mut config = Config::default();
+            config.dns.enable = true;
+            config.dns.mode = ConfigDnsMode::FakeIp;
+            config.dns.fake_ip_range = Some("198.18.0.0/24".parse().unwrap());
+            config.sniffer.enable = true;
+            config.sniffer.force_dns_mapping = force;
+            config.sniffer.skip_domain = vec!["skipped.test".into()];
+            let state = Engine::new(config).unwrap().current();
+            let resolve = |target, sniffed| {
+                let mut lookup = state.lookup_target(target).unwrap();
+                state.resolve_domain(&mut lookup, sniffed);
+                lookup.flow
+            };
+            let explicit = Target::parse_authority("explicit.test:443").unwrap();
+            assert_eq!(resolve(explicit, None).quic_host(), Some("explicit.test"));
+            let fake = state.resolver.fake_ip_for("fake.test").unwrap();
+            let target = Target::new(TargetHost::Ip(fake), 443).unwrap();
+            assert_eq!(resolve(target, None).quic_host(), Some("fake.test"));
+
+            let ip: IpAddr = "192.0.2.1".parse().unwrap();
+            let target = Target::new(TargetHost::Ip(ip), 443).unwrap();
+            for (protocol, name, expected) in [
+                (SniffProtocol::Quic, "seen.test", Some("seen.test")),
+                (SniffProtocol::Quic, "skipped.test", None),
+                (SniffProtocol::Dns, "question.test", None),
+            ] {
+                let sniffed = Sniffed {
+                    protocol,
+                    domain: name.into(),
+                    alpn: None,
+                };
+                assert_eq!(resolve(target.clone(), Some(sniffed)).quic_host(), expected);
+            }
+            state.shared.domain_map.insert(ip, "first.test", 60);
+            state.shared.domain_map.insert(ip, "last.test", 60);
+            let mapped = resolve(target, None);
+            #[cfg(not(target_os = "linux"))]
+            assert_eq!(mapped.host.as_deref(), Some("last.test"));
+            assert_eq!(mapped.quic_host(), None);
+        }
     }
 }

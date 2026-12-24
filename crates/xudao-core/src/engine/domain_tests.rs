@@ -151,19 +151,22 @@ async fn definite_no_match_cannot_be_replaced_by_a_policy_or_missing_name() {
 
 #[tokio::test]
 async fn quic_fallback_uses_only_a_known_application_host_even_when_dialing_an_ip() {
-    for (names, protocol, expected) in [
-        (vec![], None, None),
-        (vec!["mapped.test"], None, Some("mapped.test")),
-        (vec!["a.test", "b.test"], None, None),
-        (vec![], Some(SniffProtocol::Quic), Some("seen.test")),
-        (vec!["other.test"], Some(SniffProtocol::Quic), None),
-        (vec![], Some(SniffProtocol::Dns), None),
+    for (names, protocol, strict, expected) in [
+        (vec![], None, false, None),
+        (vec!["mapped.test"], None, false, Some("mapped.test")),
+        (vec!["mapped.test"], None, true, None),
+        (vec!["a.test", "b.test"], None, false, None),
+        (vec![], Some(SniffProtocol::Quic), true, Some("seen.test")),
+        (vec!["other.test"], Some(SniffProtocol::Quic), false, None),
+        (vec![], Some(SniffProtocol::Dns), false, None),
     ] {
-        let config = if protocol.is_some() {
+        let mut config = if protocol.is_some() {
             sniffing(&["MATCH,DIRECT"])
         } else {
             config(&["MATCH,DIRECT"])
         };
+        config.routing.strict = strict;
+        config.routing.unknown_domain = strict.then(|| REJECT.into());
         let state = state(config, &names);
         let target = Target::parse_authority(ADDRESS).unwrap();
         let lookup = state.lookup_target(target).unwrap();
@@ -179,11 +182,20 @@ async fn quic_fallback_uses_only_a_known_application_host_even_when_dialing_an_i
             protocol,
             alpn: None,
         });
-        let (flow, _) = state
+        let (flow, route) = state
             .select_flow(lookup, sniffed, &mut meta, Network::Udp)
             .await
             .unwrap();
-        assert_eq!(flow.quic_host(), expected, "{names:?}, {protocol:?}");
+        if strict && protocol.is_none() {
+            // A certain rule can leave the DNS association visible for tracking.
+            assert_eq!(route.outbound_name, DIRECT);
+            assert_eq!(flow.host.as_deref(), Some("mapped.test"));
+        }
+        assert_eq!(
+            flow.quic_host(),
+            expected,
+            "{names:?}, {protocol:?}, {strict}"
+        );
     }
 }
 
