@@ -635,4 +635,39 @@ rules: ['RULE-SET,feed,REJECT', 'MATCH,DIRECT']
         update("GEOSITE,NEW\n").expect("the available database can validate new codes");
         assert_eq!(fs::read_to_string(&cache).unwrap(), "GEOSITE,NEW\n");
     }
+
+    #[test]
+    fn file_provider_updates_preserve_adaptive_quic() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile.yaml");
+        let cache = dir.path().join("rules.txt");
+        fs::write(&cache, "DOMAIN,old.example\n").unwrap();
+        fs::write(
+            &profile,
+            r#"
+mixed-port: 7890
+adaptive-quic: true
+rule-providers:
+  feed: {type: file, path: rules.txt, behavior: classical, format: text}
+rules: ['RULE-SET,feed,REJECT', 'MATCH,DIRECT']
+"#,
+        )
+        .unwrap();
+        let active = prepare_daemon_config(&profile, dir.path(), None, &|_, _| {
+            Err(ConfigError::DeferredGeoDownload("fetch-transport"))
+        })
+        .unwrap()
+        .publish()
+        .unwrap()
+        .config;
+        assert!(active.adaptive_quic);
+        fs::write(&cache, "DOMAIN,new.example\n").unwrap();
+        let update = active
+            .prepare_provider_update(&active.rules, ProviderSource::Rule, "feed", None)
+            .expect("file provider update");
+        let rebuilt = update
+            .config
+            .expect("a changed provider body rebuilds the snapshot");
+        assert!(rebuilt.adaptive_quic);
+    }
 }

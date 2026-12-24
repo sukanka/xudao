@@ -220,6 +220,8 @@ pub(crate) struct NativeGeneral {
     pub(crate) find_process_mode: Option<String>,
     #[serde(alias = "interface-name")]
     pub(crate) interface_name: Option<String>,
+    #[serde(alias = "adaptive-quic")]
+    pub(crate) adaptive_quic: Option<bool>,
     pub(crate) geoip_path: Option<PathBuf>,
     pub(crate) geosite_path: Option<PathBuf>,
     #[serde(flatten)]
@@ -1070,6 +1072,7 @@ pub(crate) fn parse_with_files(
         ebpf,
         sniffer: convert_sniffer(raw.sniffer, &mut warnings)?,
         profile,
+        adaptive_quic: raw.general.adaptive_quic.unwrap_or(false),
         max_tcp_connections: raw.general.max_tcp_connections,
         find_process_mode,
         interface_name,

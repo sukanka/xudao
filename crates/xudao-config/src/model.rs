@@ -1049,6 +1049,9 @@ pub struct Config {
     pub ipv6: bool,
     pub unified_delay: Option<bool>,
     pub tcp_concurrent: Option<bool>,
+    /// Allow QUIC stalls on a selected Hysteria2 leaf to fall back to TCP for new
+    /// flows. Explicit routes and manual selections are never overridden (ADR 0074).
+    pub adaptive_quic: bool,
     /// TCP admission override (1..=65536) before platform-specific clamping.
     /// Linux applies descriptor clamping. Android accepts 1..=1024 and maps the
     /// value to the VpnService adapter's live-flow cap.
@@ -1103,6 +1106,7 @@ impl Default for Config {
             ipv6: false,
             unified_delay: None,
             tcp_concurrent: None,
+            adaptive_quic: false,
             max_tcp_connections: None,
             find_process_mode: None,
             keep_alive_idle_secs: None,

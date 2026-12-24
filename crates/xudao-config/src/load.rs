@@ -1994,6 +1994,84 @@ fake_ip_filter_mode = 'WHITELIST'
         }
     }
 
+    #[test]
+    fn adaptive_quic_is_opt_in_and_accepts_both_toml_spellings() {
+        assert!(!Config::default().adaptive_quic);
+        for result in [parse_native(TOML_CONFIG), parse_mihomo(YAML_CONFIG)] {
+            let loaded = result.expect("omitted adaptive QUIC");
+            assert!(!loaded.config.adaptive_quic);
+            assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        }
+        for loaded in [
+            parse_native(&format!("{TOML_CONFIG}[general]\nadaptive_quic = true")),
+            parse_native(&format!("{TOML_CONFIG}[general]\nadaptive-quic = true")),
+            parse_mihomo(&format!("{YAML_CONFIG}adaptive-quic: true")),
+        ] {
+            let loaded = loaded.expect("enabled adaptive QUIC");
+            assert!(loaded.config.adaptive_quic);
+            assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        }
+        for loaded in [
+            parse_native(&format!("{TOML_CONFIG}[general]\nadaptive_quic = false")),
+            parse_native(&format!("{TOML_CONFIG}[general]\nadaptive-quic = false")),
+            parse_mihomo(&format!("{YAML_CONFIG}adaptive-quic: false")),
+        ] {
+            let loaded = loaded.expect("disabled adaptive QUIC");
+            assert!(!loaded.config.adaptive_quic);
+            assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        }
+    }
+
+    #[test]
+    fn adaptive_quic_rejects_malformed_values_in_both_formats() {
+        for key in ["adaptive_quic", "adaptive-quic"] {
+            for value in ["'true'", "1", "[]", "{}"] {
+                parse_native(&format!("{TOML_CONFIG}[general]\n{key} = {value}")).expect_err(key);
+            }
+        }
+        for value in ["'true'", "1", "[]", "{}", "null", "~", ""] {
+            parse_mihomo(&format!("{YAML_CONFIG}adaptive-quic: {value}")).expect_err(value);
+        }
+    }
+
+    #[test]
+    fn include_applies_overrides_and_reloads_adaptive_quic() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("config.toml");
+        std::fs::write(
+            directory.path().join("profile.yaml"),
+            "adaptive-quic: true\nrules: ['MATCH,DIRECT']\n",
+        )
+        .expect("write YAML");
+        let include =
+            "version = 1\ninclude = 'profile.yaml'\n[inbounds.local]\nlisten = '127.0.0.1:7890'\n";
+        std::fs::write(&path, include).expect("write TOML");
+        // Omitting the setting inherits the included value, and a reload re-reads it.
+        for _ in 0..2 {
+            assert!(
+                load_from_path(&path)
+                    .expect("inherited adaptive QUIC")
+                    .config
+                    .adaptive_quic
+            );
+        }
+        // An explicit `false`, under either TOML spelling, wins over the include.
+        for key in ["adaptive_quic", "adaptive-quic"] {
+            std::fs::write(&path, format!("{include}[general]\n{key} = false\n"))
+                .expect("write TOML");
+            let loaded = load_from_path(&path).expect("overridden adaptive QUIC");
+            assert!(!loaded.config.adaptive_quic, "{key}");
+            assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        }
+        // A malformed native value fails the composed load instead of inheriting.
+        std::fs::write(
+            &path,
+            format!("{include}[general]\nadaptive_quic = 'true'\n"),
+        )
+        .expect("write TOML");
+        assert!(load_from_path(&path).is_err());
+    }
+
     #[cfg(any(target_os = "android", target_os = "linux"))]
     #[test]
     fn private_profiles_default_ebpf_off_on_linux_hosts() {
