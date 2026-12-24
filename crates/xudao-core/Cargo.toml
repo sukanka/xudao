@@ -33,6 +33,12 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
 hickory-proto.workspace = true
+http.workspace = true
+quinn.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
 tempfile = "3"
 tokio = { workspace = true, features = ["full", "test-util"] }
