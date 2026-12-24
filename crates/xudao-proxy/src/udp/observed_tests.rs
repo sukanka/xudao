@@ -838,6 +838,34 @@ async fn failed_send_reports_an_error_but_local_size_checks_do_not() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn session_error_releases_the_outbound_but_leaves_client_channels_with_the_caller() {
+    let (inbound, mut client) = pair();
+    let (session, mut remote) = pair();
+    remote.rx.close();
+    let mut packets = InboundPackets::Plain(inbound.rx);
+    let replies = OutboundReplies::Plain(inbound.tx);
+    let observer = Observer::retiring();
+    let result = run_queued_session(
+        Box::new(session),
+        (&mut packets, &replies),
+        UDP_IDLE_TIMEOUT,
+        None,
+        Some(V1.to_vec()),
+        Some(&observer),
+        None,
+    )
+    .await;
+    assert!(matches!(result, Err(ProxyError::Rejected)));
+    assert_eq!(observer.errors.load(Ordering::Relaxed), 1);
+    assert_eq!(observer.counts(), (0, 0));
+    assert!(remote.tx.is_closed());
+    client.tx.try_send(V2.to_vec()).unwrap();
+    assert_eq!(packets.recv().await.as_deref(), Some(V2));
+    replies.send(vec![1]).await.unwrap();
+    assert_eq!(client.rx.try_recv().unwrap(), [1]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn session_send_and_receive_errors_remain_visible_after_a_reply() {
     for upload in [true, false] {
         let observer = Observer::default();

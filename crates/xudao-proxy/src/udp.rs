@@ -490,18 +490,49 @@ enum Datagram {
 /// second can signal a stall four seconds from the first send. A new Initial
 /// clears the window and pauses sampling until another reply. Relaying continues.
 pub async fn run_queued_observed<'a>(
-    mut session: Box<dyn UdpSession>,
+    session: Box<dyn UdpSession>,
     packets: impl Into<RelayPackets<'a>>,
     replies: OutboundReplies,
     idle: Duration,
     counters: Option<UdpCounters<'_>>,
-    mut first_packet: Option<Vec<u8>>,
+    first_packet: Option<Vec<u8>>,
     observer: Option<&dyn UdpObserver>,
 ) -> Result<RelayExit> {
     let RelayPackets {
         mut packets,
         initial_filter,
     } = packets.into();
+    match run_queued_session(
+        session,
+        (&mut packets, &replies),
+        idle,
+        counters,
+        first_packet,
+        observer,
+        initial_filter,
+    )
+    .await?
+    {
+        Some(idle_deadline) => Ok(RelayExit::Stalled {
+            packets,
+            replies,
+            idle_deadline,
+        }),
+        None => Ok(RelayExit::Closed),
+    }
+}
+
+/// Run one outbound while the caller retains its client channels on all exits.
+/// Only an observer-authorized stall returns a deadline for a replacement.
+pub async fn run_queued_session(
+    mut session: Box<dyn UdpSession>,
+    (packets, replies): (&mut InboundPackets, &OutboundReplies),
+    idle: Duration,
+    counters: Option<UdpCounters<'_>>,
+    mut first_packet: Option<Vec<u8>>,
+    observer: Option<&dyn UdpObserver>,
+    initial_filter: Option<&dyn QuicInitialFilter>,
+) -> Result<Option<Instant>> {
     let report_error = |error: &ProxyError| {
         if let Some(observer) = observer {
             observer.on_relay_error(error);
@@ -561,7 +592,7 @@ pub async fn run_queued_observed<'a>(
                         quic_initial_connection(&payload).is_some_and(|id| filter.discard_initial(id))
                     }) => continue,
                     Some(payload) => break Datagram::Upload(payload),
-                    None => return Ok(RelayExit::Closed),
+                    None => return Ok(None),
                 },
                 // Poll the session before declaring silence. Borrow the receive so
                 // declining retirement preserves both it and the original idle timer.
@@ -578,11 +609,7 @@ pub async fn run_queued_observed<'a>(
                         !packets.is_closed() && !replies.is_closed() && !idle_timer.is_elapsed()
                     });
                     if observation.expire(active) {
-                        return Ok(RelayExit::Stalled {
-                            packets,
-                            replies,
-                            idle_deadline: idle_timer.deadline(),
-                        });
+                        return Ok(Some(idle_timer.deadline()));
                     }
                 }
                 _ = &mut idle_timer => {
@@ -621,7 +648,7 @@ pub async fn run_queued_observed<'a>(
                             }
                             Some(result) = async { Some(delivery.as_mut().as_pin_mut()?.await) } => {
                                 if result.is_err() {
-                                    return Ok(RelayExit::Closed);
+                                    return Ok(None);
                                 }
                                 delivery.set(None);
                             }
@@ -653,13 +680,13 @@ pub async fn run_queued_observed<'a>(
                 if let Some(pending) = delivery.as_mut().as_pin_mut()
                     && pending.await.is_err()
                 {
-                    return Ok(RelayExit::Closed);
+                    return Ok(None);
                 }
             }
             Datagram::Reply(reply) => {
                 drop(recv);
                 if forward_reply(reply, &mut observation)?.await.is_err() {
-                    return Ok(RelayExit::Closed);
+                    return Ok(None);
                 }
             }
         }
