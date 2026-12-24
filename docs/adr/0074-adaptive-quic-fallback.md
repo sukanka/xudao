@@ -31,12 +31,13 @@ once if the relay reports a suspected stall after a reply or a retried Initial
 that went unanswered. Two distinct sessions for the same key within 60 seconds
 start a 60-second cooldown. After each expiry, a fresh pair within 60 seconds
 raises the cooldown to 300 seconds, then 900 seconds at most. Forget the history
-after a quiet period. A suppressed admission counts once in the statistics, not
-once per retransmitted Initial, and neither counts as a failure nor extends the
+after a quiet period. A held admission counts once in the statistics, not once
+per retransmitted Initial; an immediate refusal on a new flow sets up no guard,
+so separate attempts can count again. Neither counts as a failure nor extends the
 cooldown.
 
-During cooldown, the planner still selects that leaf, but a fresh matching
-Initial opens no new session. A new explicit-domain or fake-IP flow is refused
+While the planner still selects that leaf, a fresh matching Initial during
+cooldown opens no new session. A new explicit-domain or fake-IP flow is refused
 immediately, while a suppressed replacement attempt only discards its datagram
 and keeps the remaining deadline. A real-IP flow keeps its admitted route,
 tracker entry and client channels within the original UDP idle deadline:
@@ -46,6 +47,13 @@ connection without a usable SNI keeps its rule. Only a different connection with
 an accepted, different SNI is routed as a new flow. Never override a rule,
 introduce `DIRECT` or change a manual selection. Never migrate, end or replay an
 established flow.
+
+Retain the suppressed IDs on the bounded client across host changes, automatic
+handoffs and failed setups. Earlier hosts' IDs never follow a later route,
+including `DIRECT`, and stay blocked after expiry. Hold at most 8 exact IDs.
+Once full, the guard stops evicting and drops all Initials until expiry; after a
+host change only the most recently admitted ID passes for the rest of the flow.
+Non-Initial datagrams stay eligible and no payloads are retained.
 
 ## Consequences
 

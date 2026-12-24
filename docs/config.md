@@ -1101,12 +1101,13 @@ within 60 seconds of one another form a pair. A pair starts a 60-second cooldown
 Another pair after expiry raises the cooldown to 300 seconds, then 900 seconds at
 most. The key is logically forgotten after 15 minutes of quiet following its
 expiry or last new failure, and an isolated missed session can delay that. When
-the cache is full, eviction protects active cooldowns. Each suppressed admission
-counts once in `suppressedInitials`, not every retransmitted Initial: repeat
-Initials are dropped until the cached deadline without another count, and
-suppression never extends a cooldown.
+the cache is full, eviction protects active cooldowns. `suppressedInitials`
+counts admissions, not retransmitted Initials within a held admission. A held
+admission drops repeats until its cached deadline without another count, while
+an immediate refusal on a new flow sets up no guard, so later attempts can count
+again. Suppression never extends a cooldown.
 
-During cooldown, the planner still selects the leaf, but the engine opens no new
+While the planner still selects the leaf, during cooldown the engine opens no new
 session for a matching Initial. A new explicit-domain or fake-IP flow is refused
 immediately, while a suppressed replacement attempt discards only that datagram
 and keeps the remaining deadline. A real-IP flow keeps its admitted route,
@@ -1121,6 +1122,14 @@ overrides a rule, substitutes `DIRECT`, changes a manual selection, migrates or
 ends an established flow, or replays its payload. It cannot see HTTP progress
 inside QUIC, so a refusal does not prove the path failed. A client without TCP
 can wait or fail.
+
+The engine retains the suppressed IDs on the bounded client across host changes,
+automatic handoffs and failed setups. IDs from earlier hosts never enter a later
+route, even `DIRECT`, and stay blocked after expiry. The guard holds at most 8
+exact connection IDs. Once full, it stops evicting and drops all Initials until
+expiry; after a host change only the most recently admitted ID passes for the
+rest of the flow. Non-Initial datagrams stay eligible and no payloads are
+retained.
 
 `block_quic` drops all UDP/443 at a transparent inbound before routing.
 `adaptive_quic` affects only matching Initials for one known host and Hysteria2
@@ -2904,8 +2913,8 @@ reports `enabled`, `activeCooldowns`, `maxRemainingMs`, `quicStalls`,
 currently cooling and `maxRemainingMs` is the longest remaining cooldown, or `0`.
 `quicStalls` and `unansweredInitials` count every eligible failed session by its
 first detected reason, including during an active cooldown. `suppressedInitials`
-counts each suppressed admission once, not every retransmitted Initial, and does
-not extend cooldowns.
+counts each suppressed admission, not retransmitted Initials within a held
+admission, and does not extend cooldowns.
 These values belong to the current snapshot and reset on reload. The object
 carries no host identifiers.
 
