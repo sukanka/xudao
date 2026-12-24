@@ -216,6 +216,9 @@ impl UdpMessage {
         let packet_id = u16::from_be_bytes([msg[4], msg[5]]);
         let frag_id = msg[6];
         let frag_count = msg[7];
+        if frag_id >= frag_count {
+            return None;
+        }
         let (addr_len, n) = get_varint(&msg[8..])?;
         // Go: `lAddr == 0 || lAddr > MaxMessageLength` is invalid.
         if addr_len == 0 || addr_len > MAX_MESSAGE_LENGTH {
@@ -544,6 +547,18 @@ mod tests {
         assert_eq!(parsed.session_id, m.session_id);
         assert_eq!(parsed.addr, m.addr);
         assert_eq!(parsed.data, m.data);
+    }
+
+    #[test]
+    fn udp_message_rejects_out_of_range_fragment_ids() {
+        let m = msg(b"tail", 254, 255, 7);
+        let mut buf = vec![0; m.size()];
+        m.serialize(&mut buf).unwrap();
+        assert!(UdpMessage::parse(&buf).is_some());
+        for (id, count) in [(0, 0), (1, 1), (2, 2), (3, 2), (255, 255)] {
+            buf[6..8].copy_from_slice(&[id, count]);
+            assert!(UdpMessage::parse(&buf).is_none(), "accepted {id}/{count}");
+        }
     }
 
     #[test]
