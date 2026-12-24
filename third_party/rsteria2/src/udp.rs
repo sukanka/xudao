@@ -9,7 +9,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
         Arc, Mutex, MutexGuard, Weak,
     },
 };
@@ -28,10 +28,62 @@ use crate::{
 /// stalled reader can't grow memory without bound.
 const SESSION_CHAN_SIZE: usize = 1024;
 
+/// Aggregate UDP observations shared by the sessions that opt into this handle.
+#[derive(Debug, Default)]
+pub struct UdpStats {
+    fragmented_sends: AtomicU64,
+    pub(crate) fragments_received: AtomicU64,
+    pub(crate) reassembled: AtomicU64,
+    pub(crate) reassembly_drops: AtomicU64,
+    queue_drops: AtomicU64,
+}
+
+/// Independent counter readings. These observations cannot establish packet loss.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct UdpSnapshot {
+    /// Multi-fragment messages counted once Quinn accepts the last fragment.
+    pub fragmented_sends: u64,
+    /// Valid fragments processed by reassembly, including duplicates and late arrivals.
+    pub fragments_received: u64,
+    /// Complete messages reconstructed from multiple fragments.
+    pub reassembled: u64,
+    /// Incomplete messages discarded on expiry, eviction, orphaning or conflict.
+    pub reassembly_drops: u64,
+    /// Inbound datagrams discarded because a session queue was full.
+    pub queue_drops: u64,
+}
+
+impl UdpStats {
+    pub fn snapshot(&self) -> UdpSnapshot {
+        UdpSnapshot {
+            fragmented_sends: self.fragmented_sends.load(Ordering::Relaxed),
+            fragments_received: self.fragments_received.load(Ordering::Relaxed),
+            reassembled: self.reassembled.load(Ordering::Relaxed),
+            reassembly_drops: self.reassembly_drops.load(Ordering::Relaxed),
+            queue_drops: self.queue_drops.load(Ordering::Relaxed),
+        }
+    }
+}
+
+struct SessionDispatch {
+    tx: mpsc::Sender<UdpMessage>,
+    stats: Option<Arc<UdpStats>>,
+}
+
+impl SessionDispatch {
+    fn dispatch(&self, msg: UdpMessage) {
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(msg) {
+            if let Some(stats) = &self.stats {
+                stats.queue_drops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 /// Routes inbound UDP datagrams to per-session channels.
 pub(crate) struct UdpSessionManager {
     conn: quinn::Connection,
-    sessions: Mutex<HashMap<u32, mpsc::Sender<UdpMessage>>>,
+    sessions: Mutex<HashMap<u32, SessionDispatch>>,
     next_id: AtomicU32,
 }
 
@@ -48,12 +100,15 @@ impl UdpSessionManager {
         mgr
     }
 
-    fn sessions(&self) -> MutexGuard<'_, HashMap<u32, mpsc::Sender<UdpMessage>>> {
+    fn sessions(&self) -> MutexGuard<'_, HashMap<u32, SessionDispatch>> {
         self.sessions.lock().unwrap_or_else(|err| err.into_inner())
     }
 
     /// Open a new UDP session with a fresh Session ID.
-    pub(crate) fn new_session(self: &Arc<Self>) -> Result<UdpSession> {
+    pub(crate) fn new_session(
+        self: &Arc<Self>,
+        stats: Option<Arc<UdpStats>>,
+    ) -> Result<UdpSession> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(SESSION_CHAN_SIZE);
         {
@@ -63,27 +118,31 @@ impl UdpSessionManager {
             if let Some(reason) = self.conn.close_reason() {
                 return Err(reason.into());
             }
-            sessions.insert(id, tx);
+            sessions.insert(
+                id,
+                SessionDispatch {
+                    tx,
+                    stats: stats.clone(),
+                },
+            );
         }
         Ok(UdpSession {
             sender: UdpSender {
                 id,
                 conn: self.conn.clone(),
+                stats: stats.clone(),
             },
             rx,
-            defrag: Defragger::default(),
+            defrag: Defragger::new(stats),
             mgr: Arc::downgrade(self),
         })
     }
 
     fn dispatch(&self, msg: UdpMessage) {
         let sessions = self.sessions();
-        if let Some(tx) = sessions.get(&msg.session_id) {
-            // Non-blocking: drop the datagram if the session queue is full or
-            // its receiver is gone (Go's `default:` case in udp.go).
-            let _ = tx.try_send(msg);
+        if let Some(session) = sessions.get(&msg.session_id) {
+            session.dispatch(msg);
         }
-        // Unknown session — ignore (Go does the same).
     }
 
     fn remove(&self, id: u32) {
@@ -128,6 +187,7 @@ pub struct UdpSession {
 pub struct UdpSender {
     id: u32,
     conn: quinn::Connection,
+    stats: Option<Arc<UdpStats>>,
 }
 
 impl UdpSender {
@@ -170,6 +230,7 @@ impl UdpSender {
         if fragments.is_empty() {
             return Err(Error::Protocol("UDP message cannot be fragmented".into()));
         }
+        let fragmented = fragments.len() > 1;
         for f in fragments {
             let mut fbuf = vec![0u8; f.size()];
             f.serialize(&mut fbuf)
@@ -178,6 +239,11 @@ impl UdpSender {
                 .send_datagram_wait(Bytes::from(fbuf))
                 .await
                 .map_err(send_error)?;
+        }
+        if fragmented {
+            if let Some(stats) = &self.stats {
+                stats.fragmented_sends.fetch_add(1, Ordering::Relaxed);
+            }
         }
         Ok(())
     }
@@ -223,5 +289,44 @@ impl Drop for UdpSession {
         if let Some(mgr) = self.mgr.upgrade() {
             mgr.remove(self.id());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dispatch_counts_only_full_queue_drops() {
+        let stats = Arc::new(UdpStats::default());
+        let (tx, mut rx) = mpsc::channel(1);
+        let session = SessionDispatch {
+            tx,
+            stats: Some(stats.clone()),
+        };
+        let message = |byte| UdpMessage {
+            session_id: 1,
+            packet_id: 0,
+            frag_id: 0,
+            frag_count: 1,
+            addr: "example.com:53".into(),
+            data: vec![byte],
+        };
+        session.dispatch(message(1));
+        assert_eq!(stats.snapshot(), UdpSnapshot::default());
+        session.dispatch(message(2));
+        assert_eq!(stats.snapshot().queue_drops, 1);
+        assert_eq!(rx.try_recv().unwrap().data, [1]);
+        session.dispatch(message(3));
+        assert_eq!(rx.try_recv().unwrap().data, [3]);
+        drop(rx);
+        session.dispatch(message(4));
+        assert_eq!(
+            stats.snapshot(),
+            UdpSnapshot {
+                queue_drops: 1,
+                ..UdpSnapshot::default()
+            }
+        );
     }
 }

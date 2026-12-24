@@ -6,7 +6,7 @@ use crate::{
     error::{Error, Result},
     protocol::encode_tcp_request,
     stream::DuplexStream,
-    udp::{UdpSession, UdpSessionManager},
+    udp::{UdpSession, UdpSessionManager, UdpStats},
 };
 
 /// A connected Hysteria2 client. Cheap to share; open one proxied TCP
@@ -74,8 +74,17 @@ impl HysteriaClient {
     /// Open a new UDP relay session. Returns an error if the connection closed
     /// or the server did not advertise UDP support during authentication.
     pub fn udp(&self) -> Result<UdpSession> {
+        self.open_udp(None)
+    }
+
+    /// Open a UDP session that contributes to the supplied aggregate counters.
+    pub fn udp_with_stats(&self, stats: Arc<UdpStats>) -> Result<UdpSession> {
+        self.open_udp(Some(stats))
+    }
+
+    fn open_udp(&self, stats: Option<Arc<UdpStats>>) -> Result<UdpSession> {
         match &self.udp_sm {
-            Some(sm) => sm.new_session(),
+            Some(sm) => sm.new_session(stats),
             None => Err(Error::Protocol("UDP relay not enabled by server".into())),
         }
     }

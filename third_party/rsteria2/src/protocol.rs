@@ -2,10 +2,13 @@
 //! Mirrors the official Go implementation (core/internal/protocol).
 
 use std::collections::VecDeque;
+use std::sync::{atomic::Ordering, Arc};
 use std::time::{Duration, Instant};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use rand::Rng;
+
+use crate::udp::UdpStats;
 
 /// TCPRequest frame type id.
 pub const FRAME_TYPE_TCP_REQUEST: u64 = 0x401;
@@ -342,9 +345,17 @@ pub struct Defragger {
     pending: VecDeque<Incomplete>,
     recent: VecDeque<(u16, Instant)>,
     bytes: usize,
+    stats: Option<Arc<UdpStats>>,
 }
 
 impl Defragger {
+    pub(crate) fn new(stats: Option<Arc<UdpStats>>) -> Self {
+        Self {
+            stats,
+            ..Self::default()
+        }
+    }
+
     pub fn feed(&mut self, m: UdpMessage) -> Option<UdpMessage> {
         if m.frag_id >= m.frag_count || m.data.len() > MAX_UDP_PAYLOAD {
             return None;
@@ -358,7 +369,7 @@ impl Defragger {
         if self.pending.back_mut().is_some_and(|p| {
             (m.frag_count == 1 || p.packet_id != m.packet_id) && p.fragments.slots()[0].is_none()
         }) {
-            self.bytes -= self.pending.pop_back()?.bytes;
+            self.discard(self.pending.len() - 1)?;
         }
         let delivered = if m.frag_count == 1 {
             m
@@ -376,7 +387,7 @@ impl Defragger {
             .front()
             .is_some_and(|p| p.intervening >= EXPIRE_AFTER_DATAGRAMS)
         {
-            self.remove(0)?;
+            self.discard(0)?;
         }
         Some(delivered)
     }
@@ -387,9 +398,17 @@ impl Defragger {
         Some(packet)
     }
 
+    fn discard(&mut self, index: usize) -> Option<Incomplete> {
+        let packet = self.remove(index)?;
+        if let Some(stats) = &self.stats {
+            stats.reassembly_drops.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(packet)
+    }
+
     // Guard against late fragments after conflicts, expiry or eviction.
     fn retire(&mut self, index: usize, now: Instant) -> Option<()> {
-        let packet = self.remove(index)?;
+        let packet = self.discard(index)?;
         if self.recent.len() == MAX_RECENT_IDS {
             self.recent.pop_front();
         }
@@ -399,6 +418,9 @@ impl Defragger {
     }
 
     fn feed_fragment(&mut self, mut m: UdpMessage, now: Instant) -> Option<UdpMessage> {
+        if let Some(stats) = &self.stats {
+            stats.fragments_received.fetch_add(1, Ordering::Relaxed);
+        }
         // Expiry is lazy. Start the late-fragment guard at the original deadline
         // so an idle session can reuse IDs immediately after a long gap.
         while let Some(packet) = self.pending.front() {
@@ -480,6 +502,9 @@ impl Defragger {
         }
         m.frag_id = 0;
         m.frag_count = 1;
+        if let Some(stats) = &self.stats {
+            stats.reassembled.fetch_add(1, Ordering::Relaxed);
+        }
         Some(m)
     }
 }
@@ -487,6 +512,12 @@ impl Defragger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::UdpSnapshot;
+
+    fn observed_defragger() -> (Defragger, Arc<UdpStats>) {
+        let stats = Arc::new(UdpStats::default());
+        (Defragger::new(Some(stats.clone())), stats)
+    }
 
     fn msg(data: &[u8], frag_id: u8, frag_count: u8, packet_id: u16) -> UdpMessage {
         UdpMessage {
@@ -554,7 +585,7 @@ mod tests {
     #[test]
     fn defrag_interleaved_packets_in_either_completion_order() {
         for (first, second) in [(1, 2), (2, 1)] {
-            let mut d = Defragger::default();
+            let (mut d, stats) = observed_defragger();
             assert!(d.feed(msg(b"A", 0, 2, 1)).is_none());
             assert!(d.feed(msg(b"B", 0, 2, 2)).is_none());
             assert_eq!(d.feed(msg(b"single", 0, 1, 0)).unwrap().data, b"single");
@@ -566,7 +597,43 @@ mod tests {
             }
             assert!(d.pending.is_empty());
             assert_eq!(d.bytes, 0);
+            assert_eq!(
+                stats.snapshot(),
+                UdpSnapshot {
+                    fragments_received: 4,
+                    reassembled: 2,
+                    ..UdpSnapshot::default()
+                }
+            );
         }
+    }
+
+    #[test]
+    fn defrag_discards_both_orphans_in_a1_b1_a0_b0_order() {
+        let (mut d, stats) = observed_defragger();
+        for fragment in [
+            msg(b"A1", 1, 2, 1),
+            msg(b"B1", 1, 2, 2),
+            msg(b"A0", 0, 2, 1),
+            msg(b"B0", 0, 2, 2),
+        ] {
+            assert!(d.feed(fragment).is_none());
+        }
+        assert_eq!(d.pending.len(), 2);
+        assert_eq!(d.bytes, 4);
+        assert_eq!(
+            stats.snapshot(),
+            UdpSnapshot {
+                fragments_received: 4,
+                reassembly_drops: 2,
+                ..UdpSnapshot::default()
+            }
+        );
+        // Only the heads survived. Neither can inherit an earlier packet's tail.
+        assert_eq!(d.feed(msg(b"x", 1, 2, 1)).unwrap().data, b"A0x");
+        assert_eq!(d.feed(msg(b"y", 1, 2, 2)).unwrap().data, b"B0y");
+        assert_eq!(stats.snapshot().reassembled, 2);
+        assert_eq!(stats.snapshot().reassembly_drops, 2);
     }
 
     #[test]
@@ -582,7 +649,7 @@ mod tests {
     #[test]
     fn defrag_forgets_heads_after_four_other_datagrams() {
         for fragmented in [false, true] {
-            let mut d = Defragger::default();
+            let (mut d, stats) = observed_defragger();
             assert!(d.feed(msg(b"stale", 0, 2, 20)).is_none());
             for id in 1..=4 {
                 if fragmented {
@@ -593,6 +660,7 @@ mod tests {
                 }
             }
             assert_eq!(d.bytes, 0);
+            assert_eq!(stats.snapshot().reassembly_drops, 1);
             assert!(d.feed(msg(b"tail", 1, 2, 20)).is_none());
             assert_eq!(d.feed(msg(b"fresh", 0, 2, 20)).unwrap().data, b"freshtail");
         }
@@ -637,7 +705,7 @@ mod tests {
 
     #[test]
     fn defrag_ignores_identical_fragments_while_pending() {
-        let mut d = Defragger::default();
+        let (mut d, stats) = observed_defragger();
         for _ in 0..2 {
             assert!(d.feed(msg(b"tail", 1, 2, 7)).is_none());
             assert!(d.feed(msg(b"tail", 1, 2, 7)).is_none());
@@ -646,6 +714,9 @@ mod tests {
             assert_eq!(d.bytes, 0);
         }
         assert!(d.recent.is_empty());
+        assert_eq!(stats.snapshot().fragments_received, 6);
+        assert_eq!(stats.snapshot().reassembled, 2);
+        assert_eq!(stats.snapshot().reassembly_drops, 0);
     }
 
     #[test]
@@ -662,7 +733,7 @@ mod tests {
             msg(b"wrong count", 2, 3, 1),
             msg(b"different", 0, 2, 1),
         ] {
-            let mut d = Defragger::default();
+            let (mut d, stats) = observed_defragger();
             assert!(d.feed(head.clone()).is_none());
             assert!(d.feed(msg(b"x", 0, 2, 2)).is_none());
             assert!(d.feed(conflict).is_none());
@@ -670,6 +741,8 @@ mod tests {
             assert!(d.feed(head.clone()).is_none());
             assert_eq!(d.bytes, 1);
             assert_eq!(d.feed(msg(b"y", 1, 2, 2)).unwrap().data, b"xy");
+            assert_eq!(stats.snapshot().reassembly_drops, 1);
+            assert_eq!(stats.snapshot().reassembled, 1);
         }
     }
 
@@ -691,15 +764,16 @@ mod tests {
 
     #[test]
     fn defrag_bounds_packet_count_and_retained_payload() {
-        let mut d = Defragger::default();
+        let (mut d, stats) = observed_defragger();
         for id in 1..=MAX_INCOMPLETE as u16 + 1 {
             assert!(d.feed(msg(b"x", 0, 2, id)).is_none());
         }
         assert_eq!(d.pending.len(), MAX_INCOMPLETE);
         assert!(d.feed(msg(b"late", 1, 2, 1)).is_none());
+        assert_eq!(stats.snapshot().reassembly_drops, 1);
         assert_eq!(d.feed(msg(b"y", 1, 2, 2)).unwrap().data, b"xy");
 
-        let mut d = Defragger::default();
+        let (mut d, stats) = observed_defragger();
         let chunk = vec![0; MAX_RETAINED_BYTES / 4];
         for id in 1..=4 {
             assert!(d.feed(msg(&chunk, 0, 2, id)).is_none());
@@ -707,6 +781,7 @@ mod tests {
         assert_eq!(d.bytes, MAX_RETAINED_BYTES);
         assert!(d.feed(msg(b"x", 1, 2, 1)).is_none());
         assert_eq!(d.bytes, MAX_RETAINED_BYTES - chunk.len());
+        assert_eq!(stats.snapshot().reassembly_drops, 1);
         assert_eq!(
             d.feed(msg(b"y", 1, 2, 2)).unwrap().data.len(),
             chunk.len() + 1
@@ -715,7 +790,7 @@ mod tests {
 
     #[test]
     fn defrag_expiry_starts_at_first_arrival_and_recent_ids_are_bounded() {
-        let mut d = Defragger::default();
+        let (mut d, stats) = observed_defragger();
         let start = Instant::now();
         let later = start + REASSEMBLY_TTL / 2;
         let expiry = start + REASSEMBLY_TTL;
@@ -726,6 +801,9 @@ mod tests {
         assert!(d.feed_fragment(msg(b"X", 0, 3, 1), expiry).is_none());
         assert!(d.feed_fragment(msg(b"Y", 1, 3, 1), expiry).is_none());
         assert_eq!(d.bytes, 0);
+        assert_eq!(stats.snapshot().fragments_received, 5);
+        assert_eq!(stats.snapshot().reassembly_drops, 1);
+        assert_eq!(stats.snapshot().reassembled, 0);
         for id in 2..=MAX_RECENT_IDS as u16 + 2 {
             assert!(d.feed_fragment(msg(b"x", 0, 2, id), expiry).is_none());
             assert!(d
