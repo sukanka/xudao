@@ -223,7 +223,9 @@ domain.
 `block_quic` defaults to true for transparent inbounds and drops UDP/443 so
 browsers fall back to TCP instead of bypassing the proxy. Set it to false if
 QUIC should go direct. A Hysteria2 outbound that can use UDP/443 requires
-`block_quic = false`, whether 443 is its base port or a hop port.
+`block_quic = false`, whether 443 is its base port or a hop port. For per-host
+Hysteria2 fallback that keeps other QUIC paths open, see
+[adaptive QUIC fallback](#adaptive-quic-fallback).
 
 ### Hysteria2 port hopping
 
@@ -1073,6 +1075,49 @@ Unexpected EOF during setup, DNS errors, socket-policy errors, idle expiry,
 cancellation and queue pressure do not count. No active UDP probes run and
 HTTP health stays unchanged.
 
+### Adaptive QUIC fallback
+
+Set `adaptive_quic = true` under `[general]` in native TOML (alias
+`adaptive-quic`) or `adaptive-quic: true` at the top level in mihomo YAML. Both
+default to `false`. The setting is opt-in and applies only to new application
+flows.
+
+The normal planner, health checks and alternative selection still decide the
+route first. A new QUIC v1 or v2 client Initial on UDP/443 enters fallback only
+when the selected leaf is Hysteria2 and the routing name comes from an explicit
+domain, a fake-IP mapping, an accepted QUIC SNI, or a unique Linux DNS
+association while `[routing] strict` is false. A name known only from an Android
+DNS association or Linux strict DNS history does not qualify. Unknown or
+conflicting names do not qualify. DNS, control-plane traffic and isolated
+`xudao exec` flows are excluded. Transparent `block_quic` must be off so the
+Initial reaches the relay.
+
+The engine keeps a bounded, expiring cache per snapshot, keyed by canonical
+routing name and selected leaf, with at most 1024 keys. A replacement snapshot
+starts empty. Each eligible failed session counts once under its first detected
+reason, including during an active cooldown. The reasons are a suspected stall
+after a reply and a retried Initial that went unanswered. Two distinct sessions
+within 60 seconds of one another form a pair. A pair starts a 60-second cooldown.
+Another pair after expiry raises the cooldown to 300 seconds, then 900 seconds at
+most. The key is logically forgotten after 15 minutes of quiet following its
+expiry or last new failure, and an isolated missed session can delay that. When
+the cache is full, eviction protects active cooldowns. A suppressed Initial is
+counted separately and does not extend a cooldown.
+
+During cooldown, the engine refuses to open a new session for a matching Initial
+that the planner still routes to the same leaf. The client may see a timeout and
+can decide to switch to TCP. The engine sends no explicit ICMP rejection and
+makes no promise that the client retries. The engine never overrides a rule,
+substitutes `DIRECT`, changes a manual selection, migrates or ends an established
+flow, or replays its payload. It cannot see HTTP progress inside QUIC, so a
+refusal does not prove the path failed. A client without TCP can wait or fail.
+
+`block_quic` drops all UDP/443 at a transparent inbound before routing.
+`adaptive_quic` affects only matching Initials for one known host and Hysteria2
+leaf. It covers explicit routes as well as automatic-group selections. The
+[automatic recovery preference](#automatic-group-stability) stays independent.
+Aggregate counters appear under `quicFallback` on `/connections` (5.8).
+
 ### Automatic group stability
 
 On weak links, the periodic `url-test` refresh ranks members by the median of
@@ -1156,9 +1201,11 @@ isolated execution. The check never substitutes `DIRECT` or `REJECT`, guesses
 a domain, changes the matched rule, rewrites a stored pin, or creates or extends
 a TCP preference.
 Different rules, later probes or nested groups can still yield different exits.
-See `/connections` → `chains` for each flow's actual path. UDP/443 observation
-adds no settings. Automatic selection cannot guarantee site verification,
-risk checks or captcha outcomes. [ADR 0069](adr/0069-automatic-recovery.md)
+See `/connections` → `chains` for each flow's actual path. This automatic
+UDP/443 observation adds no settings. The opt-in
+[`adaptive_quic`](#adaptive-quic-fallback) fallback is separate. Automatic
+selection cannot guarantee site verification, risk checks or captcha outcomes.
+[ADR 0069](adr/0069-automatic-recovery.md)
 
 `/proxies` and `/providers/proxies` show the same per-node `alive`, `delay`
 (milliseconds), and `history` (up to 10 entries with `time` and `delay`). An
@@ -2487,10 +2534,12 @@ A reply does not guarantee continued reachability.
 At debug level, `[udp-quic-no-reply]` and `[udp-quic-stall]` report the known
 domain, transport, inbound type and outbound, available byte counters, and the
 retry decision. They never include payload or credentials. For an automatic
-route, the observer still updates `udpQuality` and path health. For an explicit
-proxy at UDP/443, the events are diagnostic only and do not retire the session,
-grant a retry or change the counters. Explicit `DIRECT` and isolated paths are
-excluded.
+route, the observer still updates `udpQuality` and path health. With
+[`adaptive_quic`](#adaptive-quic-fallback), a matching explicit Hysteria2 route
+can also feed the per-host fallback cache. The event still does not retire,
+migrate or replay the session. An explicit proxy at UDP/443 stays diagnostic
+only and does not grant a retry or change `udpQuality`. Explicit `DIRECT` and
+isolated paths are excluded.
 
 SOCKS-enabled inbounds (mixed or SOCKS-only) also accept `UDP ASSOCIATE`
 (command 0x03). At startup every inbound that enables `socks` binds one UDP
@@ -2837,6 +2886,26 @@ of the engine and survive reloads.
 A single session can record a reply, a stall and a relay error, so the totals
 do not count unique connections. They are independent of Linux `udpQueues`
 and cannot prove packet loss or HTTP progress inside QUIC.
+
+All `/connections` snapshots also include a top-level `quicFallback` object. It
+reports `enabled`, `activeCooldowns`, `maxRemainingMs`, `quicStalls`,
+`unansweredInitials` and `suppressedInitials`. `enabled` reflects
+[`adaptive_quic`](#adaptive-quic-fallback). `activeCooldowns` counts keys
+currently cooling and `maxRemainingMs` is the longest remaining cooldown, or `0`.
+`quicStalls` and `unansweredInitials` count every eligible failed session by its
+first detected reason, including during an active cooldown. `suppressedInitials`
+counts matching Initials refused during cooldown and does not extend cooldowns.
+These values belong to the current snapshot and reset on reload. The object
+carries no host identifiers.
+
+All `/connections` snapshots also include engine-lifetime `hysteria2Udp`
+counters. `fragmentedSends` counts multi-fragment sends once the final fragment
+is accepted. `fragmentsReceived` counts valid fragments entering reassembly,
+including duplicates. `reassembled` counts complete messages rebuilt from
+fragments. `reassemblyDrops` counts incomplete messages dropped by reassembly
+resource limits, on expiry, on conflict or as an orphaned tail. It does not
+count full inbound session queues. `queueDrops` counts inbound datagrams dropped
+because a session queue was full. `udpQuality` is unchanged.
 
 On Linux, `/connections` HTTP and WebSocket snapshots include a top-level `tcpAdmission`
 object. `limit` is the [effective TCP limit](#linux-tcp-admission). `active`

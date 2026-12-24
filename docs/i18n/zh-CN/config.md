@@ -420,8 +420,43 @@ UDP 建连时，超时、协商被拒和瞬时 I/O 或 TLS 传输错误均计为
 单纯静默、短时突发和普通单向 UDP 不会触发停滞报告。收到应答也不能保证后续可达。
 
 以上事件只在 debug 级别输出，记录已知域名、传输类型、入站类型和出站、可用字节计数以及
-重试判断，不包含载荷或凭据。自动组仍会更新 `udpQuality` 和路径健康状态。显式 UDP/443
-代理只记录事件，不会关闭会话、触发重试或改变计数。显式 `DIRECT` 和隔离路径不在观测范围内。
+重试判断，不包含载荷或凭据。自动组仍会更新 `udpQuality` 和路径健康状态。启用
+[`adaptive_quic`](../../config.md#adaptive-quic-fallback) 后，匹配的显式 Hysteria2 路由
+还会把事件写入按主机划分的回退缓存。该事件仍不会关闭、迁移或重放会话。其余显式
+UDP/443 代理只记录事件，不会触发重试或改变计数。显式 `DIRECT` 和隔离路径不在观测范围内。
+
+# 自适应 QUIC 回退
+
+[English](../../config.md#adaptive-quic-fallback) · [ADR 0074](../../adr/0074-adaptive-quic-fallback.md)
+
+在原生 TOML 的 `[general]` 下设置 `adaptive_quic = true`（别名 `adaptive-quic`），
+或在 mihomo YAML 顶层设置 `adaptive-quic: true`。两者默认均为 `false`。该设置需手动开启，
+只作用于新建的应用流。
+
+路由首先仍由常规选路、健康检查和备选选择决定。只有当选中的叶子节点为 Hysteria2，且路由名称
+来自以下任一时，UDP/443 上的新建 QUIC v1/v2 客户端 Initial 才进入回退：显式域名、
+fake-IP 映射、已接受的 QUIC SNI，或 `[routing] strict` 为 false 时唯一的 Linux DNS 关联。
+仅由 Android DNS 关联或 Linux 严格 DNS 历史得出的名称不符合条件，未知或冲突的名称也不符合条件。
+DNS、控制面流量和隔离的 `xudao exec` 流不在范围内。需要关闭透明 `block_quic`，让这些
+Initial 到达中继。
+
+引擎按快照维护一个有界且会过期的缓存，以规范化路由名称和选中叶子为键，每个快照最多
+1024 个键。替换快照从空开始。每个符合条件的失败会话只按其最先检测到的原因计一次，
+即使处于冷却期也计数。原因包括首应答后的疑似停滞，以及重传后仍无应答的 Initial。
+两个不同会话间隔小于 60 秒即构成一对。一对会话启动 60 秒冷却。冷却到期后，若再出现
+一对间隔小于 60 秒的会话，冷却依次延长到 300 秒，最高 900 秒。冷却到期或最后一次
+新失败之后保持安静 15 分钟，引擎才在逻辑上遗忘该键，一次单独失败也会推迟遗忘时间。
+缓存满时，淘汰会保护仍在生效的冷却。被抑制的 Initial 单独计数，不会延长冷却。
+
+冷却期间，若规划器仍将匹配的 Initial 路由到同一叶子，引擎拒绝为新的会话建连。客户端可能
+看到超时，并自行决定改用 TCP。引擎不会发送显式 ICMP 拒绝，也不保证客户端重试。引擎从不
+覆盖规则、改用 `DIRECT`、更改手动选择、迁移或结束已建立的流，也不重放其载荷。它无法看到
+QUIC 内部的 HTTP 进展，因此拒绝并不证明路径确实失败。不支持 TCP 的客户端只能等待或失败。
+
+`block_quic` 在透明入站丢弃全部 UDP/443。`adaptive_quic` 只影响某个已知主机和 Hysteria2
+叶子上的匹配 Initial，并且同样覆盖显式路由与自动组选出的节点。
+[自动恢复偏好](#自动组稳定性)保持独立。聚合计数见
+[仪表盘连接和内存快照](#仪表盘连接和内存快照)中 `/connections` 的 `quicFallback`。
 
 # 自动组稳定性
 
@@ -461,7 +496,7 @@ HTTP 健康检查判为失效），则检查常规 TCP 节点（含首选备用�
 该判断不适用于 TCP/53、内部 DNS、健康探测、订阅和地理数据下载或隔离执行。它不会改用
 `DIRECT` 或 `REJECT`，不会猜测域名、改变命中的规则、改写固定成员，也不会新建或延长 TCP 偏好。
 不同规则、后续探测或嵌套组仍可能产生不同出口。各流实际路径见 `/connections` 的 `chains`。
-UDP/443 观察不新增配置项。自动选择不保证网站验证、风控或验证码的结果。[ADR 0069](../../adr/0069-automatic-recovery.md)
+UDP/443 观察不新增配置项（可选的 [`adaptive_quic`](../../config.md#adaptive-quic-fallback) 回退单独配置）。自动选择不保证网站验证、风控或验证码的结果。[ADR 0069](../../adr/0069-automatic-recovery.md)
 
 # 提供者缓存路径
 
@@ -869,6 +904,20 @@ Linux 两种透明 UDP 路径以及 Android VPN 的 TCP 和 UDP 均为 `Tun`。�
 
 同一会话可先后记录应答、停滞和中继错误，因此计数之和不代表独立连接数。
 这些计数独立于 Linux 的 `udpQueues`，无法证明发生了丢包或 QUIC 内的 HTTP 传输有进展。
+
+所有 `/connections` 快照还包含顶层对象 `quicFallback`，其字段为 `enabled`、
+`activeCooldowns`、`maxRemainingMs`、`quicStalls`、`unansweredInitials` 和
+`suppressedInitials`。`enabled` 反映 [`adaptive_quic`](../../config.md#adaptive-quic-fallback)
+的取值。`activeCooldowns` 统计当前处于冷却期的键数，`maxRemainingMs` 为最长剩余冷却时间，
+无冷却时为 `0`。`quicStalls` 和 `unansweredInitials` 按每个符合条件的失败会话最先检测到的
+原因计数，冷却期内也计数。`suppressedInitials` 单独统计冷却期间被拒绝的匹配 Initial，
+不会延长冷却。这些值属于当前快照，重载后重置。该对象不包含主机标识。
+
+所有 `/connections` 快照还包含引擎生命周期内的 `hysteria2Udp` 计数器。`fragmentedSends`
+在最后一个分片被接受后统计一次多分片发送。`fragmentsReceived` 统计进入重组流程的有效分片，
+含重复分片。`reassembled` 统计由多个分片重建的完整消息。`reassemblyDrops` 统计因重组资源
+上限、过期、冲突或孤立尾部而被丢弃的不完整消息。它不统计入站会话队列已满的情况。
+`queueDrops` 统计因会话队列已满而丢弃的入站数据报。`udpQuality` 保持不变。
 
 Linux 上 `/connections` 的 HTTP 和 WebSocket 快照都包含顶层对象 `tcpAdmission`。`limit` 是
 [实际 TCP 上限](#linux-tcp-准入)。`active` 统计已占用的名额，包含尚未出现在 `connections`

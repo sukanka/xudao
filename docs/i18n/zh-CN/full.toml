@@ -42,6 +42,10 @@ version = 1
 # mode = "rule"
 ## 日志级别：trace、debug、info（默认）、warn（也可写 warning）、error。
 # log_level = "info"
+## 可选（默认 false）：对 Hysteria2 叶子节点上的已知主机，反复出现 QUIC 停滞后，
+## 引擎拒绝为新的 UDP/443 会话建连，客户端可能超时并自行改用 TCP。
+## 不会发送显式 ICMP 拒绝，也不保证重试。其他路径、显式 DIRECT 和 block_quic 不变。
+# adaptive_quic = true
 ## Linux 各监听器共用的 TCP 会话数上限，取值 1..65536，默认 8192。实际值还不能超过
 ## 文件描述符软限制的四分之一（向下取整，最低为 1）。
 # max_tcp_connections = 4096

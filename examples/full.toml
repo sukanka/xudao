@@ -42,6 +42,11 @@ version = 1
 # mode = "rule"
 ## trace, debug, info (default), warn (or warning), error.
 # log_level = "info"
+## Opt-in (default false): after repeated QUIC stalls for a known host on a
+## Hysteria2 leaf, refuse to open new UDP/443 sessions so the client may time
+## out and decide to switch to TCP. No ICMP rejection or retry is sent.
+## Other paths, explicit DIRECT and block_quic are unchanged.
+# adaptive_quic = true
 ## Linux: shared TCP session limit, 1..65536, default 8192. Also capped at
 ## one quarter of the soft file descriptor limit (rounded down, minimum 1).
 # max_tcp_connections = 4096
