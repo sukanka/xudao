@@ -6,7 +6,8 @@ The VLESS ClientHello tables adapt uTLS `v1.9.0-alpha.1` (BSD-3-Clause). The Vis
 
 The vendored source also carries these Hysteria2 datagram fixes.
 
-- `protocol.rs` reassembles interleaved UDP fragments with limited per-session state and rejects conflicting metadata, oversized payloads, and fragment counts that cannot be encoded.
+- `protocol.rs` reassembles interleaved UDP fragments with limited per-session state and rejects conflicting metadata, oversized payloads, and fragment counts that cannot be encoded. Malformed indices and zero counts are rejected before dispatch and do not increment reassembly drops. Expiry is checked before packet IDs are released.
+- `udp.rs`, `protocol.rs`, `client.rs`, and `lib.rs` add optional per-session aggregate counters for fragmented sends, fragments received, reassembly, reassembly drops, and session-queue drops. A shared QUIC connection can carry independent counters per dialer.
 - `udp.rs` and `client.rs` release UDP sessions when the QUIC connection closes, report the close reason after queued replies are delivered, report datagrams that cannot be split, and preserve transport errors on send.
 - `udp.rs` makes `UdpSession::send` asynchronous so whole datagrams and fragments wait for Quinn send-buffer space without evicting earlier datagrams. xudao applies its existing UDP send timeout to the entire operation.
 - `udp.rs` and `lib.rs` expose `UdpSender` so the relay can receive replies while a send waits for capacity on the same session. The original `UdpSession` owns reply registration and fragment reassembly.
