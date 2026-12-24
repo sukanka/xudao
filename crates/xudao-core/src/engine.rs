@@ -4390,17 +4390,35 @@ impl EngineState {
                 tracked: tracked.as_ref(),
             };
             let next = client.relay(&route, target, self, Some(relay_meta)).await;
-            drop(tracked);
-            match next {
-                Ok(Some(udp_relay::Next::Retry(next))) => client = next,
-                Ok(Some(udp_relay::Next::NewHost(next, admission))) => {
+            let error = match next {
+                Ok(Some(udp_relay::Next::Retry)) => {
+                    // A retry can lack the admitting SNI. Only repeat the group choice.
+                    if let Some(replacement) = retry
+                        .as_mut()
+                        .and_then(|retry| retry.resolve(target.port, route.udp))
+                    {
+                        route = replacement;
+                        continue;
+                    }
+                    ProxyError::Rejected
+                }
+                Ok(Some(udp_relay::Next::NewHost(admission, deadline))) => {
                     let (lookup, sniffed) = *admission;
-                    (admitted, route) = self
-                        .select_flow(lookup, Some(sniffed), &mut meta, Network::Udp)
-                        .await?;
-                    retry = udp_relay::RetryRoute::capture(self, &route);
-                    client = next;
-                    continue;
+                    let selection = tokio::select! {
+                        biased;
+                        _ = udp_relay::client_closed(&client.replies, tracked.as_ref()) => return Ok(()),
+                        _ = tokio::time::sleep_until(deadline) => return Err(udp_relay::idle_error()),
+                        result = self.select_flow(lookup, Some(sniffed), &mut meta, Network::Udp) => result,
+                    };
+                    match selection {
+                        Ok((flow, selected)) => {
+                            admitted = flow;
+                            route = selected;
+                            retry = udp_relay::RetryRoute::capture(self, &route);
+                            continue;
+                        }
+                        Err(error) => error,
+                    }
                 }
                 Ok(None) => {
                     tracing::debug!(
@@ -4415,17 +4433,14 @@ impl EngineState {
                         target = %TcpTarget(target),
                         outbound = %udp_relay::log_outbound(route.outbound_name),
                         error = %udp_relay::LogError(&error),
-                        "UDP flow closed with error"
+                        "UDP relay failed"
                     );
-                    return Err(error);
+                    error
                 }
-            }
-            // A retry can lack the SNI that admitted this flow. Only repeat the
-            // group choice, never target mapping, sniffing or rule evaluation.
-            route = retry
-                .as_mut()
-                .and_then(|retry| retry.resolve(target.port, route.udp))
-                .ok_or(ProxyError::Rejected)?;
+            };
+            return client
+                .finish_error(error, admission_deadline, tracked.as_ref())
+                .await;
         }
     }
 }

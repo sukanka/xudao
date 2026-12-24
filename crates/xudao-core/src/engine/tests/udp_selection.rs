@@ -1160,7 +1160,7 @@ async fn socks_udp_setup_eof_keeps_the_proxy_for_application_and_dns() {
     let target = Target::parse_authority("127.0.0.1:443").unwrap();
     let (_tx, packets) = mpsc::channel(1);
     let (replies, _rx) = mpsc::channel(1);
-    let client = udp_relay::Client {
+    let mut client = udp_relay::Client {
         packets: udp::InboundPackets::Plain(packets),
         suppressed: None,
         replies: udp::OutboundReplies::Plain(replies),
