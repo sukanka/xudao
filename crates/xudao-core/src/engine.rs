@@ -333,6 +333,7 @@ pub(crate) struct SharedState {
     tracker: Arc<Tracker>,
     health: Arc<HealthState>,
     udp_epoch: Instant,
+    hysteria2_udp: Arc<xudao_proxy::Hysteria2UdpStats>,
     /// One limit shared by group and provider health checks.
     health_probes: Arc<Semaphore>,
     domain_map: Arc<DomainMap>,
@@ -359,6 +360,7 @@ impl SharedState {
             tracker: Arc::new(Tracker::new(MAX_TRACKED_CONNECTIONS)),
             health: Arc::new(HealthState::new()),
             udp_epoch: Instant::now(),
+            hysteria2_udp: Arc::default(),
             health_probes: Arc::new(Semaphore::new(MAX_CONCURRENT_HEALTH_PROBES)),
             domain_map: Arc::new(DomainMap::new()),
             socket_workers: Arc::new(Semaphore::new(SOCKET_WORKERS)),
@@ -2323,6 +2325,7 @@ impl EngineState {
             })),
         )
         .with_socket_policy(sockets.clone())
+        .with_hysteria2_udp_stats(Arc::clone(&shared.hysteria2_udp))
         .with_tcp_options(tcp_options_for(&config));
         #[cfg(target_os = "linux")]
         let dialer = if shared.isolated_exec {
@@ -3966,6 +3969,11 @@ impl Engine {
                 enfile: 0,
             },
         }
+    }
+
+    /// Hysteria2 UDP observations from all sessions, including those opened before reload.
+    pub fn hysteria2_udp_snapshot(&self) -> xudao_proxy::Hysteria2UdpSnapshot {
+        self.shared.hysteria2_udp.snapshot()
     }
 
     /// Transparent UDP queue reservations and cumulative drops across reloads.

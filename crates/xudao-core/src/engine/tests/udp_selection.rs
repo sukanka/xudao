@@ -1641,6 +1641,22 @@ fn lazy_groups_honor_provider_overrides_and_failure_thresholds() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn hysteria2_dialers_share_engine_counters_across_reload() {
+    let config = config("  - {name: auto, type: fallback, proxies: [hy], lazy: true}");
+    let engine = Arc::new(Engine::new(config.clone()).unwrap());
+    let mut server = server_without_listeners(&engine);
+    let stats = &engine.shared.hysteria2_udp;
+    let old = engine.current();
+    server.reload(config).unwrap();
+    for state in [old, engine.current()] {
+        let before = Arc::strong_count(stats);
+        let _dialer = state.dialer.clone();
+        assert_eq!(Arc::strong_count(stats), before + 1);
+    }
+    assert_eq!(engine.hysteria2_udp_snapshot(), Default::default());
+}
+
+#[tokio::test(start_paused = true)]
 async fn reload_copies_only_unchanged_leaves_and_isolates_late_observations() {
     let mut config = config(
         "  - {name: auto, type: fallback, proxies: [a, b], lazy: true}
