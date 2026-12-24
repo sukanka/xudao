@@ -91,6 +91,7 @@ impl<'a> RetryRoute<'a> {
 /// Admission can retain a sniffed host even when the tracker is at capacity.
 #[derive(Default)]
 pub(super) struct RelayMeta<'a> {
+    pub(super) fallback: Option<quic_fallback::Session<'a>>,
     pub(super) host: Option<&'a str>,
     pub(super) inbound_type: InboundType,
     pub(super) tracked: Option<&'a TrackedConnection>,
@@ -108,7 +109,9 @@ struct QuicDiagnostics<'a> {
 
 impl<'a> QuicDiagnostics<'a> {
     fn new(route: &'a Route<'a>, target: &'a Target, meta: &'a RelayMeta<'a>) -> Option<Self> {
-        if target.port != 443 || !tracing::event_enabled!(tracing::Level::DEBUG) {
+        if target.port != 443
+            || (meta.fallback.is_none() && !tracing::event_enabled!(tracing::Level::DEBUG))
+        {
             return None;
         }
         // Use only the protocol label. The outbound itself contains credentials.
@@ -177,6 +180,9 @@ impl udp::UdpObserver for QuicDiagnostics<'_> {
             .udp
             .as_ref()
             .is_some_and(udp::UdpObserver::on_unanswered_initials);
+        if let Some(session) = &self.meta.fallback {
+            session.report(quic_fallback::Failure::UnansweredInitials);
+        }
         self.report("[udp-quic-no-reply] unanswered QUIC Initials", retry);
         retry
     }
@@ -184,6 +190,9 @@ impl udp::UdpObserver for QuicDiagnostics<'_> {
     fn on_quic_stall(&self) {
         if let Some(feedback) = &self.route.udp {
             feedback.on_quic_stall();
+        }
+        if let Some(session) = &self.meta.fallback {
+            session.report(quic_fallback::Failure::Stall);
         }
         self.report("[udp-quic-stall] suspected QUIC stall after a reply", false);
     }
@@ -223,15 +232,21 @@ pub(super) struct Client {
 
 impl Client {
     pub(super) async fn relay(
-        self,
+        mut self,
         route: &Route<'_>,
         target: &Target,
         state: &EngineState,
         meta: Option<RelayMeta<'_>>,
     ) -> xudao_proxy::Result<Option<Self>> {
-        let meta = meta.unwrap_or_default();
+        let mut meta = meta.unwrap_or_default();
         let tracked = meta.tracked;
         let relay = async {
+            if let Some(session) = meta.fallback.take() {
+                let Some(packet) = self.read_first().await? else {
+                    return Ok(None);
+                };
+                meta.fallback = session.admit(packet)?;
+            }
             #[cfg(target_os = "linux")]
             let path = state
                 .shared
@@ -359,23 +374,38 @@ impl Client {
         }
     }
 
+    /// Sniffing or a retry may already own the next datagram. Keep it for the
+    /// relay and never restart the idle budget between outbound attempts.
+    async fn read_first(&mut self) -> xudao_proxy::Result<Option<&[u8]>> {
+        let deadline = self
+            .retry_deadline
+            .unwrap_or_else(|| Instant::now() + udp::UDP_IDLE_TIMEOUT);
+        self.first_packet = tokio::select! {
+            biased;
+            _ = self.replies.closed() => return Ok(None),
+            _ = tokio::time::sleep_until(deadline) => return Err(idle_error()),
+            packet = async {
+                match self.first_packet.take() {
+                    Some(packet) => Some(packet),
+                    None => self.packets.recv().await,
+                }
+            } => packet,
+        };
+        Ok(self.first_packet.as_deref())
+    }
+
     async fn wait_for_retry(
-        mut packets: udp::InboundPackets,
+        packets: udp::InboundPackets,
         replies: udp::OutboundReplies,
         idle_deadline: Instant,
     ) -> xudao_proxy::Result<Option<Self>> {
-        let packet = tokio::select! {
-            biased;
-            _ = replies.closed() => return Ok(None),
-            _ = tokio::time::sleep_until(idle_deadline) => return Err(idle_error()),
-            packet = packets.recv() => packet,
-        };
-        Ok(packet.map(|packet| Self {
+        let mut client = Self {
             packets,
             replies,
-            first_packet: Some(packet),
+            first_packet: None,
             retry_deadline: Some(idle_deadline),
-        }))
+        };
+        Ok(client.read_first().await?.is_some().then_some(client))
     }
 }
 
@@ -426,6 +456,185 @@ mod tests {
         fn exit(&self, _: &Id) {}
     }
 
+    const INITIAL: &[u8] =
+        include_bytes!("../../../../tests/fixtures/quic/rfc9001-client-initial.bin");
+
+    fn adaptive_engine() -> Engine {
+        let config = xudao_config::parse_mihomo(
+            "mixed-port: 7890
+adaptive-quic: true
+proxies:
+  - {name: Hy, type: hysteria2, server: 127.0.0.1, port: 1, password: test}
+  - {name: backup, type: hysteria2, server: 127.0.0.1, port: 2, password: test}
+proxy-groups:
+  - {name: manual, type: select, proxies: [Hy, backup]}
+  - {name: auto, type: fallback, proxies: [backup, Hy]}
+rules: ['MATCH,manual']",
+        )
+        .unwrap()
+        .config;
+        Engine::new(config).unwrap()
+    }
+
+    fn video_flow() -> UdpFlow {
+        let client = "127.0.0.1:12345".parse().unwrap();
+        UdpFlow {
+            client,
+            target: Target::parse_authority("video.test:443").unwrap(),
+            meta: ConnectionMeta {
+                inbound: "local".into(),
+                inbound_port: 7890,
+                source: client,
+                client_remote: None,
+                process: None,
+            },
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn explicit_fallback_works_without_debug_or_sniffing_and_keeps_udp_quality_neutral() {
+        let _guard = tracing::subscriber::set_default(tracing::subscriber::NoSubscriber::new());
+        let engine = adaptive_engine();
+        let state = engine.current();
+        let flow = state.lookup_target(video_flow().target).unwrap().flow;
+        let before = engine.tracker().udp_quality_snapshot();
+        for name in ["hy", "manual"] {
+            let route = state.resolve_udp_route(name, None, 443).unwrap();
+            assert_eq!(route.outbound_name, "Hy");
+            let meta = RelayMeta {
+                fallback: state
+                    .quic_session(&route, &flow)
+                    .unwrap()
+                    .admit(INITIAL)
+                    .unwrap(),
+                ..RelayMeta::default()
+            };
+            let observer = QuicDiagnostics::new(&route, &flow.target, &meta).unwrap();
+            if name == "hy" {
+                assert!(!observer.on_unanswered_initials());
+            }
+            observer.on_reply();
+            observer.on_quic_stall();
+            observer.on_relay_error(&ProxyError::Io(io::ErrorKind::BrokenPipe.into()));
+        }
+        let (tx, packets) = mpsc::channel(1);
+        let (replies, _rx) = mpsc::channel(1);
+        tx.try_send(INITIAL.to_vec()).unwrap();
+        assert!(matches!(
+            engine.handle_udp(video_flow(), packets, replies).await,
+            Err(ProxyError::Rejected)
+        ));
+        assert_eq!(
+            engine.quic_fallback_snapshot(),
+            QuicFallbackSnapshot {
+                enabled: true,
+                active_cooldowns: 1,
+                max_remaining_ms: 60_000,
+                quic_stalls: 1,
+                unanswered_initials: 1,
+                suppressed_initials: 1,
+            }
+        );
+        assert_eq!(engine.tracker().udp_quality_snapshot(), before);
+        assert_eq!(engine.tracker().totals(), (0, 0));
+        assert!(engine.tracker().snapshot().connections.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn automatic_retry_uses_the_planned_backup_and_preserves_the_pin() {
+        let engine = adaptive_engine();
+        engine.select_group("auto", "Hy").unwrap();
+        let state = engine.current();
+        let flow = state.lookup_target(video_flow().target).unwrap().flow;
+        let choose = || state.resolve_udp_route("auto", None, 443).unwrap();
+        for route in [choose(), choose()] {
+            assert_eq!(route.outbound_name, "Hy");
+            let mut retry = RetryRoute::capture(&state, &route).unwrap();
+            let meta = RelayMeta {
+                fallback: state
+                    .quic_session(&route, &flow)
+                    .unwrap()
+                    .admit(INITIAL)
+                    .unwrap(),
+                ..RelayMeta::default()
+            };
+            let observer = QuicDiagnostics::new(&route, &flow.target, &meta).unwrap();
+            assert!(observer.on_unanswered_initials());
+            let replacement = retry.resolve(443, route.udp).unwrap();
+            assert_eq!(replacement.outbound_name, "backup");
+            assert!(
+                state
+                    .quic_session(&replacement, &flow)
+                    .unwrap()
+                    .admit(INITIAL)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        assert_eq!(
+            engine.tracker().udp_quality_snapshot().unanswered_initials,
+            2
+        );
+        assert_eq!(engine.quic_fallback_snapshot().unanswered_initials, 2);
+        assert_eq!(choose().outbound_name, "backup");
+        time::advance(Duration::from_secs(30)).await;
+        let recovered = choose();
+        assert_eq!(recovered.outbound_name, "Hy");
+        assert!(matches!(
+            state
+                .quic_session(&recovered, &flow)
+                .unwrap()
+                .admit(INITIAL),
+            Err(ProxyError::Rejected)
+        ));
+        assert_eq!(engine.group_fixed("auto").as_deref(), Some("Hy"));
+        assert_eq!(
+            state
+                .dns_route("auto", "video.test", 443, Network::Udp)
+                .unwrap()
+                .0,
+            "Hy"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_read_reuses_buffered_data_and_observes_api_closure() {
+        let (tx, packets) = mpsc::channel(1);
+        let (replies, _rx) = mpsc::channel(1);
+        let mut client = Client {
+            packets: udp::InboundPackets::Plain(packets),
+            replies: udp::OutboundReplies::Plain(replies),
+            first_packet: Some(INITIAL.to_vec()),
+            retry_deadline: None,
+        };
+        tx.try_send(vec![1]).unwrap();
+        assert_eq!(client.read_first().await.unwrap(), Some(INITIAL));
+        assert_eq!(client.first_packet.take().unwrap(), INITIAL);
+        assert_eq!(client.packets.recv().await, Some(vec![1]));
+        client.first_packet = Some(INITIAL.to_vec());
+        client.retry_deadline = Some(Instant::now());
+        assert!(matches!(
+            client.read_first().await,
+            Err(ProxyError::Timeout(_))
+        ));
+
+        let engine = adaptive_engine();
+        let started = Instant::now();
+        let (tx, packets) = mpsc::channel(1);
+        let (replies, _rx) = mpsc::channel(1);
+        let relay = engine.handle_udp(video_flow(), packets, replies);
+        let close = async {
+            tokio::task::yield_now().await;
+            let id = engine.tracker().snapshot().connections[0].id;
+            assert!(engine.tracker().close(id));
+        };
+        let (result, ()) = tokio::join!(relay, close);
+        result.unwrap();
+        assert!(tx.is_closed());
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(engine.quic_fallback_snapshot().suppressed_initials, 0);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn explicit_quic_diagnostics_never_retry_or_record_health() {
         let config = xudao_config::parse_mihomo(
@@ -442,7 +651,7 @@ rules: ['MATCH,hy']",
         let meta = RelayMeta {
             host: Some("video.test"),
             inbound_type: InboundType::Tun,
-            tracked: None,
+            ..RelayMeta::default()
         };
         let before = state.shared.tracker.udp_quality_snapshot();
         assert!(route.udp.is_none());
@@ -637,8 +846,6 @@ rules: ['MATCH,DIRECT']",
 
     #[tokio::test]
     async fn api_close_while_waiting_for_retry_releases_charged_ingress() {
-        const INITIAL: &[u8] =
-            include_bytes!("../../../../tests/fixtures/quic/rfc9001-client-initial.bin");
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = xudao_config::parse_mihomo(&format!(
             "mixed-port: 7890

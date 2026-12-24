@@ -12,7 +12,7 @@ pub mod tracker;
 
 #[cfg(target_os = "linux")]
 pub use engine::profile::{ProfileStore, ProfileWriter};
-pub use engine::{CoreError, Engine, RunningServer};
+pub use engine::{CoreError, Engine, QuicFallbackSnapshot, RunningServer};
 pub use provider_refresh::ReloadNotifier;
 pub use xudao_config::ProviderSource;
 

@@ -150,6 +150,44 @@ async fn definite_no_match_cannot_be_replaced_by_a_policy_or_missing_name() {
 }
 
 #[tokio::test]
+async fn quic_fallback_uses_only_a_known_application_host_even_when_dialing_an_ip() {
+    for (names, protocol, expected) in [
+        (vec![], None, None),
+        (vec!["mapped.test"], None, Some("mapped.test")),
+        (vec!["a.test", "b.test"], None, None),
+        (vec![], Some(SniffProtocol::Quic), Some("seen.test")),
+        (vec!["other.test"], Some(SniffProtocol::Quic), None),
+        (vec![], Some(SniffProtocol::Dns), None),
+    ] {
+        let config = if protocol.is_some() {
+            sniffing(&["MATCH,DIRECT"])
+        } else {
+            config(&["MATCH,DIRECT"])
+        };
+        let state = state(config, &names);
+        let target = Target::parse_authority(ADDRESS).unwrap();
+        let lookup = state.lookup_target(target).unwrap();
+        let mut meta = ConnectionMeta {
+            inbound: "test".into(),
+            inbound_port: 7890,
+            source: "192.0.2.2:1234".parse().unwrap(),
+            client_remote: None,
+            process: None,
+        };
+        let sniffed = protocol.map(|protocol| Sniffed {
+            domain: "seen.test".into(),
+            protocol,
+            alpn: None,
+        });
+        let (flow, _) = state
+            .select_flow(lookup, sniffed, &mut meta, Network::Udp)
+            .await
+            .unwrap();
+        assert_eq!(flow.quic_host(), expected, "{names:?}, {protocol:?}");
+    }
+}
+
+#[tokio::test]
 async fn missing_domain_requires_an_uncertain_policy_for_fallback() {
     for (first, outbound, reason) in [
         ("DOMAIN,a.test,DIRECT", REJECT, "UnknownDomain"),

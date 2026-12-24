@@ -79,9 +79,12 @@ mod process_tests;
 pub mod profile;
 #[cfg(target_os = "linux")]
 mod quality;
+mod quic_fallback;
 mod tcp;
 mod udp_relay;
 mod udp_route;
+
+pub use quic_fallback::QuicFallbackSnapshot;
 
 /// Shared by socket verification and optional executable lookup during flow setup.
 const PROCESS_RESOLVE_TIMEOUT: Duration = Duration::from_millis(250);
@@ -200,6 +203,7 @@ pub(crate) struct EngineState {
     process_resolver: Arc<dyn ProcessResolver>,
     process_resolution: FindProcessMode,
     sniffer: Option<SnifferSettings>,
+    quic_fallback: Option<quic_fallback::Fallback>,
     dialer: Dialer,
     dns_dialer: Arc<EngineDnsDialer>,
     shared: Arc<SharedState>,
@@ -2343,6 +2347,7 @@ impl EngineState {
             "engine configured"
         );
         let mut state = Self {
+            quic_fallback: config.adaptive_quic.then(quic_fallback::Fallback::default),
             config: Arc::new(config),
             rules,
             suspended_rules,
@@ -3971,6 +3976,16 @@ impl Engine {
         }
     }
 
+    /// Adaptive QUIC fallback evidence resets when a new routing snapshot is published.
+    pub fn quic_fallback_snapshot(&self) -> QuicFallbackSnapshot {
+        self.state
+            .load()
+            .quic_fallback
+            .as_ref()
+            .map(quic_fallback::Fallback::snapshot)
+            .unwrap_or_default()
+    }
+
     /// Hysteria2 UDP observations from all sessions, including those opened before reload.
     pub fn hysteria2_udp_snapshot(&self) -> xudao_proxy::Hysteria2UdpSnapshot {
         self.shared.hysteria2_udp.snapshot()
@@ -4363,6 +4378,7 @@ impl EngineState {
             );
 
             let relay_meta = udp_relay::RelayMeta {
+                fallback: self.quic_session(&route, &admitted),
                 host: admitted.host.as_deref(),
                 inbound_type,
                 tracked: tracked.as_ref(),

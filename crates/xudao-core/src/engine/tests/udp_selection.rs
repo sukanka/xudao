@@ -1641,6 +1641,79 @@ fn lazy_groups_honor_provider_overrides_and_failure_thresholds() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn adaptive_quic_is_opt_in_and_late_reports_stay_on_the_retired_snapshot() {
+    const INITIAL: &[u8] =
+        include_bytes!("../../../../../tests/fixtures/quic/rfc9001-client-initial.bin");
+    let mut config = config("  - {name: auto, type: select, proxies: [hy]}");
+    let engine = Arc::new(Engine::new(config.clone()).unwrap());
+    let mut server = server_without_listeners(&engine);
+    let disabled = engine.current();
+    let flow = disabled
+        .lookup_target(Target::parse_authority("video.test:443").unwrap())
+        .unwrap()
+        .flow;
+    assert_eq!(
+        engine.quic_fallback_snapshot(),
+        QuicFallbackSnapshot::default()
+    );
+    assert!(
+        disabled
+            .quic_session(&route(&disabled, "hy"), &flow)
+            .is_none()
+    );
+
+    config.adaptive_quic = true;
+    server.reload(config.clone()).unwrap();
+    let old = engine.current();
+    assert!(old.quic_session(&route(&old, "tuic"), &flow).is_none());
+    for address in ["video.test:53", "video.test:8443", "127.0.0.1:443"] {
+        let excluded = old
+            .lookup_target(Target::parse_authority(address).unwrap())
+            .unwrap()
+            .flow;
+        let selected = old
+            .resolve_udp_route("hy", None, excluded.target.port)
+            .unwrap();
+        assert!(old.quic_session(&selected, &excluded).is_none());
+    }
+    let open = || {
+        old.quic_session(&route(&old, "auto"), &flow)
+            .unwrap()
+            .admit(INITIAL)
+            .unwrap()
+            .unwrap()
+    };
+    let late = open();
+    open().report(quic_fallback::Failure::Stall);
+    open().report(quic_fallback::Failure::Stall);
+    assert_eq!(engine.quic_fallback_snapshot().active_cooldowns, 1);
+    server.reload(config.clone()).unwrap();
+    late.report(quic_fallback::Failure::UnansweredInitials);
+    assert_eq!(
+        engine.quic_fallback_snapshot(),
+        QuicFallbackSnapshot {
+            enabled: true,
+            ..Default::default()
+        }
+    );
+
+    let isolated = Engine::with_shared(
+        config,
+        Arc::new(SharedState {
+            isolated_exec: true,
+            ..SharedState::new()
+        }),
+    )
+    .unwrap()
+    .current();
+    assert!(
+        isolated
+            .quic_session(&route(&isolated, "hy"), &flow)
+            .is_none()
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn hysteria2_dialers_share_engine_counters_across_reload() {
     let config = config("  - {name: auto, type: fallback, proxies: [hy], lazy: true}");
     let engine = Arc::new(Engine::new(config.clone()).unwrap());

@@ -344,6 +344,16 @@ fn sniff_metadata(found: &Sniffed, dns: &DomainCandidates) -> DomainMetadata {
 }
 
 impl FlowTarget {
+    pub(super) fn quic_host(&self) -> Option<&str> {
+        #[cfg(target_os = "linux")]
+        if self.domain.status != DomainStatus::Known
+            || self.domain.source == DomainSource::DnsQuestion
+        {
+            return None;
+        }
+        self.host.as_deref()
+    }
+
     pub(super) fn track(
         &mut self,
         tracker: &Arc<Tracker>,
