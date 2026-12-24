@@ -1126,10 +1126,15 @@ can wait or fail.
 The engine retains the suppressed IDs on the bounded client across host changes,
 automatic handoffs and failed setups. IDs from earlier hosts never enter a later
 route, even `DIRECT`, and stay blocked after expiry. The guard holds at most 8
-exact connection IDs. Once full, it stops evicting and drops all Initials until
-expiry; after a host change only the most recently admitted ID passes for the
-rest of the flow. Non-Initial datagrams stay eligible and no payloads are
-retained.
+exact connection IDs; a further distinct ID overflows it, which stops evicting
+and drops all Initials until expiry. Only that overflow makes a later host change
+pass just the most recently admitted ID for the rest of the flow. Non-Initial
+datagrams stay eligible and no payloads are retained.
+
+If a guarded tuple cannot continue after a terminal failure, the engine releases
+the outbound and discards every datagram on it until closure or the remaining
+original admission deadline, with an earlier retry deadline winning. Nothing is
+replayed.
 
 `block_quic` drops all UDP/443 at a transparent inbound before routing.
 `adaptive_quic` affects only matching Initials for one known host and Hysteria2

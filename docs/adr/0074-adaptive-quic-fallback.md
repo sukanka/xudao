@@ -50,10 +50,15 @@ established flow.
 
 Retain the suppressed IDs on the bounded client across host changes, automatic
 handoffs and failed setups. Earlier hosts' IDs never follow a later route,
-including `DIRECT`, and stay blocked after expiry. Hold at most 8 exact IDs.
-Once full, the guard stops evicting and drops all Initials until expiry; after a
-host change only the most recently admitted ID passes for the rest of the flow.
-Non-Initial datagrams stay eligible and no payloads are retained.
+including `DIRECT`, and stay blocked after expiry. Hold at most 8 exact IDs; a
+further distinct ID overflows the guard, which stops evicting and drops all
+Initials until expiry. Only that overflow makes a later host change allow just
+the most recently admitted ID for the rest of the flow. Non-Initial datagrams
+stay eligible and no payloads are retained.
+
+If a guarded tuple cannot continue after a terminal failure, release the outbound
+and discard every datagram on it until closure or the remaining original
+admission deadline, where an earlier retry deadline wins. Never replay.
 
 ## Consequences
 
