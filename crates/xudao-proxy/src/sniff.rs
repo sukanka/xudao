@@ -21,6 +21,11 @@ mod quic;
 pub use quic::parse_quic_initial;
 pub(crate) use quic::{QuicInitialId, quic_initial_id};
 
+/// Recognize a QUIC v1 or v2 client Initial header without decrypting the payload.
+pub fn is_quic_initial(datagram: &[u8]) -> bool {
+    quic_initial_id(datagram).is_some()
+}
+
 /// Maximum bytes inspected for a TLS ClientHello.
 pub const MAX_TLS_SNIFF: usize = 16 * 1024;
 /// Maximum bytes inspected for an HTTP request head.
