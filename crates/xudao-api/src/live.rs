@@ -256,10 +256,27 @@ impl Snapshot {
                     download_total,
                 } = state.engine.tracker().snapshot();
                 let quality = state.engine.tracker().udp_quality_snapshot();
+                let quic_fallback = state.engine.quic_fallback_snapshot();
+                let hysteria2_udp = state.engine.hysteria2_udp_snapshot();
                 Ok(SnapshotBody::Connections(Box::new(ConnectionsSnapshot {
                     connections: Connections(connections),
                     download_total,
+                    hysteria2_udp: Hysteria2UdpJson {
+                        fragmented_sends: hysteria2_udp.fragmented_sends,
+                        fragments_received: hysteria2_udp.fragments_received,
+                        reassembled: hysteria2_udp.reassembled,
+                        reassembly_drops: hysteria2_udp.reassembly_drops,
+                        queue_drops: hysteria2_udp.queue_drops,
+                    },
                     memory: rss.unwrap_or(0),
+                    quic_fallback: QuicFallbackJson {
+                        enabled: quic_fallback.enabled,
+                        active_cooldowns: quic_fallback.active_cooldowns,
+                        max_remaining_ms: quic_fallback.max_remaining_ms,
+                        quic_stalls: quic_fallback.quic_stalls,
+                        unanswered_initials: quic_fallback.unanswered_initials,
+                        suppressed_initials: quic_fallback.suppressed_initials,
+                    },
                     #[cfg(target_os = "linux")]
                     tcp_admission: {
                         let admission = state.engine.tcp_admission_snapshot();
@@ -324,7 +341,9 @@ enum SnapshotBody {
 struct ConnectionsSnapshot {
     connections: Connections,
     download_total: u64,
+    hysteria2_udp: Hysteria2UdpJson,
     memory: u64,
+    quic_fallback: QuicFallbackJson,
     #[cfg(target_os = "linux")]
     tcp_admission: TcpAdmissionJson,
     udp_quality: UdpQualityJson,
@@ -448,6 +467,27 @@ struct UdpQualityJson {
     relay_failures: u64,
     setup_failures: u64,
     unanswered_initials: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QuicFallbackJson {
+    enabled: bool,
+    active_cooldowns: u64,
+    max_remaining_ms: u64,
+    quic_stalls: u64,
+    unanswered_initials: u64,
+    suppressed_initials: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Hysteria2UdpJson {
+    fragmented_sends: u64,
+    fragments_received: u64,
+    reassembled: u64,
+    reassembly_drops: u64,
+    queue_drops: u64,
 }
 
 #[cfg(target_os = "linux")]

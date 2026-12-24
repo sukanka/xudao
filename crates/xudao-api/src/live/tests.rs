@@ -107,6 +107,27 @@ async fn connections_websocket_streams_live_snapshots() {
             "relayFailures": 0,
         })
     );
+    assert_eq!(
+        empty["quicFallback"],
+        json!({
+            "enabled": false,
+            "activeCooldowns": 0,
+            "maxRemainingMs": 0,
+            "quicStalls": 0,
+            "unansweredInitials": 0,
+            "suppressedInitials": 0,
+        })
+    );
+    assert_eq!(
+        empty["hysteria2Udp"],
+        json!({
+            "fragmentedSends": 0,
+            "fragmentsReceived": 0,
+            "reassembled": 0,
+            "reassemblyDrops": 0,
+            "queueDrops": 0,
+        })
+    );
     #[cfg(target_os = "linux")]
     {
         assert_eq!(empty["tcpAdmission"]["active"], 0);
@@ -202,6 +223,8 @@ async fn connections_websocket_streams_live_snapshots() {
     assert_eq!(updated.get("udpQueues"), empty.get("udpQueues"));
     assert_eq!(http.get("udpQueues"), empty.get("udpQueues"));
     assert_eq!(http["udpQuality"], empty["udpQuality"]);
+    assert_eq!(http["quicFallback"], empty["quicFallback"]);
+    assert_eq!(http["hysteria2Udp"], empty["hysteria2Udp"]);
     #[cfg(any(target_os = "linux", target_os = "android"))]
     assert!(http["memory"].as_u64().expect("RSS") > 0);
     let close = request(
@@ -228,6 +251,42 @@ async fn connections_websocket_streams_live_snapshots() {
     .expect("connection removal timeout");
     assert_eq!(gone["uploadTotal"], 101);
     assert_eq!(gone["downloadTotal"], 202);
+}
+
+#[tokio::test]
+async fn connections_reports_adaptive_quic_enabled_over_http_and_websocket() {
+    let config = Config {
+        adaptive_quic: true,
+        ..dashboard_config()
+    };
+    let engine = Arc::new(Engine::new(config).expect("engine"));
+    let server = start_controller(engine, None).await;
+    let address = server.address();
+
+    let mut stream = open_websocket(address, "/connections?interval=250", "").await;
+    let event = read_snapshot(&mut stream).await;
+    assert_eq!(event["quicFallback"]["enabled"], true);
+    assert_eq!(
+        event["hysteria2Udp"],
+        json!({
+            "fragmentedSends": 0,
+            "fragmentsReceived": 0,
+            "reassembled": 0,
+            "reassemblyDrops": 0,
+            "queueDrops": 0,
+        })
+    );
+
+    let http = request(
+        address,
+        "GET /connections HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(http.starts_with("HTTP/1.1 200"), "{http}");
+    let http: Value = serde_json::from_str(response_body(&http)).expect("HTTP snapshot");
+    assert_eq!(http["quicFallback"], event["quicFallback"]);
+    assert_eq!(http["quicFallback"]["enabled"], true);
+    assert_eq!(http["hysteria2Udp"], event["hysteria2Udp"]);
 }
 
 #[cfg(target_os = "linux")]
@@ -752,7 +811,13 @@ async fn connections_snapshot_serializes_protocol_field_order_types_and_escapes(
         .expect("connections snapshot");
     let raw = serde_json::to_string(&snapshot).expect("serialize snapshot");
 
-    let mut top = vec!["connections", "downloadTotal", "memory"];
+    let mut top = vec![
+        "connections",
+        "downloadTotal",
+        "hysteria2Udp",
+        "memory",
+        "quicFallback",
+    ];
     #[cfg(target_os = "linux")]
     top.push("tcpAdmission");
     top.push("udpQuality");
