@@ -147,21 +147,6 @@ pub trait QuicInitialFilter: Sync {
     fn discard_initial(&self, id: QuicInitialConnection) -> bool;
 }
 
-/// A stalled relay returns the queue. The caller keeps its filter across retries.
-pub struct RelayPackets<'a> {
-    pub packets: InboundPackets,
-    pub initial_filter: Option<&'a dyn QuicInitialFilter>,
-}
-
-impl From<InboundPackets> for RelayPackets<'_> {
-    fn from(packets: InboundPackets) -> Self {
-        Self {
-            packets,
-            initial_filter: None,
-        }
-    }
-}
-
 /// Return path from the session to the per-flow reply queue.
 pub enum OutboundReplies {
     Plain(mpsc::Sender<Vec<u8>>),
@@ -489,19 +474,15 @@ enum Datagram {
 /// After a reply, three sends spaced at least 200 ms apart over at least one
 /// second can signal a stall four seconds from the first send. A new Initial
 /// clears the window and pauses sampling until another reply. Relaying continues.
-pub async fn run_queued_observed<'a>(
+pub async fn run_queued_observed(
     session: Box<dyn UdpSession>,
-    packets: impl Into<RelayPackets<'a>>,
+    mut packets: InboundPackets,
     replies: OutboundReplies,
     idle: Duration,
     counters: Option<UdpCounters<'_>>,
     first_packet: Option<Vec<u8>>,
     observer: Option<&dyn UdpObserver>,
 ) -> Result<RelayExit> {
-    let RelayPackets {
-        mut packets,
-        initial_filter,
-    } = packets.into();
     match run_queued_session(
         session,
         (&mut packets, &replies),
@@ -509,7 +490,7 @@ pub async fn run_queued_observed<'a>(
         counters,
         first_packet,
         observer,
-        initial_filter,
+        None,
     )
     .await?
     {

@@ -322,13 +322,11 @@ async fn discarded_initials_leave_idle_and_retirement_deadlines_unchanged() {
         let (session, mut remote) = pair();
         let upload = AtomicU64::new(0);
         let download = AtomicU64::new(0);
-        let mut relay = std::pin::pin!(run_queued_observed(
+        let mut packets = InboundPackets::Charged(rx);
+        let replies = OutboundReplies::Plain(replies);
+        let mut relay = std::pin::pin!(run_queued_session(
             Box::new(session),
-            RelayPackets {
-                packets: InboundPackets::Charged(rx),
-                initial_filter: Some(&discard),
-            },
-            OutboundReplies::Plain(replies),
+            (&mut packets, &replies),
             UDP_IDLE_TIMEOUT,
             Some(UdpCounters {
                 upload: &upload,
@@ -336,6 +334,7 @@ async fn discarded_initials_leave_idle_and_retirement_deadlines_unchanged() {
             }),
             Some(V2.to_vec()),
             Some(&observer),
+            Some(&discard),
         ));
         let start = Instant::now();
         assert!(poll_once(relay.as_mut()).is_pending());
@@ -355,14 +354,11 @@ async fn discarded_initials_leave_idle_and_retirement_deadlines_unchanged() {
         assert!(remote.rx.is_empty());
         assert_eq!(queues.snapshot().ingress.charged_bytes, 0);
         if retire {
-            let RelayExit::Stalled {
-                idle_deadline: deadline,
-                ..
-            } = relay.await.unwrap()
-            else {
-                panic!("a discarded ID must not reset the Initial retry window")
-            };
-            assert_eq!(deadline, idle_deadline);
+            assert_eq!(
+                relay.await.unwrap(),
+                Some(idle_deadline),
+                "a discarded ID must not reset the Initial retry window"
+            );
             assert_eq!(start.elapsed(), INITIAL_REPLY_TIMEOUT);
             assert_eq!(observer.counts(), (1, 0));
             assert_eq!(upload.load(Ordering::Relaxed), 2 * V1.len() as u64);
