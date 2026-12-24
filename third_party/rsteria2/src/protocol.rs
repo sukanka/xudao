@@ -363,6 +363,26 @@ impl Defragger {
         if m.frag_count == 1 && self.pending.is_empty() {
             return Some(m);
         }
+        self.feed_at(m, Instant::now())
+    }
+
+    fn feed_at(&mut self, m: UdpMessage, now: Instant) -> Option<UdpMessage> {
+        // Expire before orphan and delivery-count eviction can release an ID.
+        // Start quarantine at the original deadline so long-idle IDs can be reused.
+        while let Some(packet) = self.pending.front() {
+            if packet.expires > now {
+                break;
+            }
+            self.retire(0, packet.expires)?;
+        }
+        while self
+            .recent
+            .front()
+            .is_some_and(|&(_, expiry)| expiry <= now)
+        {
+            self.recent.pop_front();
+        }
+
         // Only the newest entry can lack fragment zero. Allow contiguous reverse
         // order, but never carry an orphan tail across a different packet. A
         // colliding head and tail with no intervening packet remain ambiguous.
@@ -374,7 +394,7 @@ impl Defragger {
         let delivered = if m.frag_count == 1 {
             m
         } else {
-            self.feed_fragment(m, Instant::now())?
+            self.feed_fragment(m, now)?
         };
 
         // At high packet rates an ID may recur well before the TTL. Age only
@@ -421,22 +441,6 @@ impl Defragger {
         if let Some(stats) = &self.stats {
             stats.fragments_received.fetch_add(1, Ordering::Relaxed);
         }
-        // Expiry is lazy. Start the late-fragment guard at the original deadline
-        // so an idle session can reuse IDs immediately after a long gap.
-        while let Some(packet) = self.pending.front() {
-            if packet.expires > now {
-                break;
-            }
-            self.retire(0, packet.expires)?;
-        }
-        while self
-            .recent
-            .front()
-            .is_some_and(|&(_, expiry)| expiry <= now)
-        {
-            self.recent.pop_front();
-        }
-
         let id = m.packet_id;
         let part = usize::from(m.frag_id);
         let total = usize::from(m.frag_count);
@@ -667,6 +671,50 @@ mod tests {
     }
 
     #[test]
+    fn defrag_quarantines_expired_heads_before_four_whole_datagrams() {
+        let (mut d, stats) = observed_defragger();
+        let start = Instant::now();
+        let late = start + REASSEMBLY_TTL + Duration::from_millis(1);
+        assert!(d.feed_at(msg(b"old", 0, 2, 7), start).is_none());
+        for _ in 0..4 {
+            let whole = d.feed_at(msg(b"whole", 0, 1, 0), late).unwrap();
+            assert_eq!(whole.data, b"whole");
+        }
+        assert!(d.feed_at(msg(b" old tail", 1, 2, 7), late).is_none());
+        let mixed = d.feed_at(msg(b"new", 0, 2, 7), late);
+        assert!(mixed.is_none(), "mixed packet: {mixed:?}");
+        assert_eq!(d.bytes, 0);
+        assert_eq!(
+            stats.snapshot(),
+            UdpSnapshot {
+                fragments_received: 3,
+                reassembly_drops: 1,
+                ..UdpSnapshot::default()
+            }
+        );
+
+        // The guard starts at the original deadline, even on lazy expiry.
+        let reuse = start + REASSEMBLY_TTL * 2;
+        assert!(d.feed_at(msg(b"new", 0, 2, 7), reuse).is_none());
+        let out = d.feed_at(msg(b" tail", 1, 2, 7), reuse).unwrap();
+        assert_eq!(out.data, b"new tail");
+    }
+
+    #[test]
+    fn defrag_quarantines_expired_orphans_before_another_fragment() {
+        let (mut d, stats) = observed_defragger();
+        let start = Instant::now();
+        let expiry = start + REASSEMBLY_TTL;
+        assert!(d.feed_at(msg(b"old tail", 1, 2, 7), start).is_none());
+        assert!(d.feed_at(msg(b"B", 0, 2, 8), expiry).is_none());
+        assert!(d.feed_at(msg(b"late", 0, 2, 7), expiry).is_none());
+        assert!(d.feed_at(msg(b"new tail", 1, 2, 7), expiry).is_none());
+        assert_eq!(d.feed_at(msg(b"!", 1, 2, 8), expiry).unwrap().data, b"B!");
+        assert_eq!(stats.snapshot().reassembly_drops, 1);
+        assert_eq!(stats.snapshot().reassembled, 1);
+    }
+
+    #[test]
     fn defrag_keeps_four_interleaved_packets_until_completion() {
         let mut d = Defragger::default();
         for id in 1..=4 {
@@ -794,30 +842,25 @@ mod tests {
         let start = Instant::now();
         let later = start + REASSEMBLY_TTL / 2;
         let expiry = start + REASSEMBLY_TTL;
-        assert!(d.feed_fragment(msg(b"a", 0, 3, 1), start).is_none());
-        assert!(d.feed_fragment(msg(b"b", 1, 3, 1), later).is_none());
-        assert!(d.feed_fragment(msg(b"c", 2, 3, 1), expiry).is_none());
+        assert!(d.feed_at(msg(b"a", 0, 3, 1), start).is_none());
+        assert!(d.feed_at(msg(b"b", 1, 3, 1), later).is_none());
+        assert!(d.feed_at(msg(b"c", 2, 3, 1), expiry).is_none());
         // The delayed tail must not seed a new packet with a reused ID.
-        assert!(d.feed_fragment(msg(b"X", 0, 3, 1), expiry).is_none());
-        assert!(d.feed_fragment(msg(b"Y", 1, 3, 1), expiry).is_none());
+        assert!(d.feed_at(msg(b"X", 0, 3, 1), expiry).is_none());
+        assert!(d.feed_at(msg(b"Y", 1, 3, 1), expiry).is_none());
         assert_eq!(d.bytes, 0);
         assert_eq!(stats.snapshot().fragments_received, 5);
         assert_eq!(stats.snapshot().reassembly_drops, 1);
         assert_eq!(stats.snapshot().reassembled, 0);
         for id in 2..=MAX_RECENT_IDS as u16 + 2 {
-            assert!(d.feed_fragment(msg(b"x", 0, 2, id), expiry).is_none());
-            assert!(d
-                .feed_fragment(msg(b"conflict", 0, 2, id), expiry)
-                .is_none());
+            assert!(d.feed_at(msg(b"x", 0, 2, id), expiry).is_none());
+            assert!(d.feed_at(msg(b"conflict", 0, 2, id), expiry).is_none());
         }
         assert_eq!(d.recent.len(), MAX_RECENT_IDS);
         let reuse = expiry + REASSEMBLY_TTL;
-        assert!(d.feed_fragment(msg(b"y", 1, 2, 3), reuse).is_none());
+        assert!(d.feed_at(msg(b"y", 1, 2, 3), reuse).is_none());
         assert!(d.recent.is_empty());
-        assert_eq!(
-            d.feed_fragment(msg(b"x", 0, 2, 3), reuse).unwrap().data,
-            b"xy"
-        );
+        assert_eq!(d.feed_at(msg(b"x", 0, 2, 3), reuse).unwrap().data, b"xy");
         assert_eq!(d.bytes, 0);
     }
 
@@ -826,9 +869,9 @@ mod tests {
         let mut d = Defragger::default();
         let start = Instant::now();
         let reuse = start + REASSEMBLY_TTL * 2;
-        assert!(d.feed_fragment(msg(b"old", 0, 2, 7), start).is_none());
-        assert!(d.feed_fragment(msg(b"new", 0, 2, 7), reuse).is_none());
-        let out = d.feed_fragment(msg(b" tail", 1, 2, 7), reuse).unwrap();
+        assert!(d.feed_at(msg(b"old", 0, 2, 7), start).is_none());
+        assert!(d.feed_at(msg(b"new", 0, 2, 7), reuse).is_none());
+        let out = d.feed_at(msg(b" tail", 1, 2, 7), reuse).unwrap();
         assert_eq!(out.data, b"new tail");
     }
 
