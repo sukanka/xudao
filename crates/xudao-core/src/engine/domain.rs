@@ -119,6 +119,29 @@ impl EngineState {
         sniffer.protocols_for_port(lookup.flow.target.port, network)
     }
 
+    /// A different QUIC connection can reuse a suppressed real-IP tuple. Only
+    /// an accepted SNI for a different host warrants a fresh rule decision.
+    pub(super) fn new_quic_host(
+        &self,
+        target: &Target,
+        host: &str,
+        packet: &[u8],
+    ) -> Option<(Lookup, Sniffed)> {
+        let sniffer = self.sniffer.as_ref()?;
+        let protocols = sniffer.protocols_for_port(target.port, Network::Udp)?;
+        let found = sniff::sniff_udp(packet, &protocols)?;
+        if found.protocol != SniffProtocol::Quic
+            || found.domain == host
+            || sniffer.is_skipped(&found.domain)
+        {
+            return None;
+        }
+        // Only consult fresh DNS evidence for a candidate new admission.
+        let lookup = self.lookup_target(target.clone()).ok()?;
+        self.sniff_protocols(&lookup, Network::Udp)?;
+        Some((lookup, found))
+    }
+
     pub(super) async fn sniff_tcp(
         &self,
         lookup: &Lookup,

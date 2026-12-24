@@ -189,20 +189,30 @@ pub(super) enum Failure {
 }
 
 impl Session<'_> {
+    pub(super) fn host(&self) -> &str {
+        &self.key.host
+    }
+
     pub(super) fn admit(self, datagram: &[u8]) -> xudao_proxy::Result<Option<Self>> {
         if !sniff::is_quic_initial(datagram) {
             return Ok(None);
         }
-        let mut cache = self.fallback.cache();
-        if cache
-            .paths
-            .get(&self.key)
-            .is_some_and(|history| Instant::now() < history.cooldown_until)
-        {
-            cache.counters.suppressed_initials += 1;
+        if self.suppress_until().is_some() {
             return Err(ProxyError::Rejected);
         }
         Ok(Some(self))
+    }
+
+    /// Charge a suppression once at admission. The client can discard retries
+    /// with the same connection IDs until this deadline without taking the lock.
+    pub(super) fn suppress_until(&self) -> Option<Instant> {
+        let mut cache = self.fallback.cache();
+        let until = cache.paths.get(&self.key)?.cooldown_until;
+        if Instant::now() >= until {
+            return None;
+        }
+        cache.counters.suppressed_initials += 1;
+        Some(until)
     }
 
     pub(super) fn report(&self, failure: Failure) {

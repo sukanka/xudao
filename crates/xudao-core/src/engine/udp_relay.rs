@@ -92,6 +92,7 @@ impl<'a> RetryRoute<'a> {
 #[derive(Default)]
 pub(super) struct RelayMeta<'a> {
     pub(super) fallback: Option<quic_fallback::Session<'a>>,
+    pub(super) admission_deadline: Option<Instant>,
     pub(super) host: Option<&'a str>,
     pub(super) inbound_type: InboundType,
     pub(super) tracked: Option<&'a TrackedConnection>,
@@ -230,6 +231,21 @@ pub(super) struct Client {
     pub(super) retry_deadline: Option<Instant>,
 }
 
+type NewHost = Box<(domain::Lookup, sniff::Sniffed)>;
+
+pub(super) enum Next {
+    Retry(Client),
+    NewHost(Client, NewHost),
+}
+
+enum Admission<'a> {
+    Relay {
+        fallback: Option<quic_fallback::Session<'a>>,
+        setup_deadline: Option<Instant>,
+    },
+    NewHost(NewHost),
+}
+
 impl Client {
     pub(super) async fn relay(
         mut self,
@@ -237,18 +253,40 @@ impl Client {
         target: &Target,
         state: &EngineState,
         meta: Option<RelayMeta<'_>>,
-    ) -> xudao_proxy::Result<Option<Self>> {
+    ) -> xudao_proxy::Result<Option<Next>> {
         let mut meta = meta.unwrap_or_default();
         let tracked = meta.tracked;
         let relay = async {
+            let mut setup_deadline = self.retry_deadline;
             if let Some(session) = meta.fallback.take() {
-                let Some(packet) = self.read_first().await? else {
+                let fresh_real_ip = self.retry_deadline.is_none() && target.ip().is_some();
+                let deadline = self
+                    .retry_deadline
+                    .or(meta.admission_deadline)
+                    .unwrap_or_else(|| Instant::now() + udp::UDP_IDLE_TIMEOUT);
+                let Some(packet) = self.read_first(deadline).await? else {
                     return Ok(None);
                 };
-                meta.fallback = match session.admit(packet) {
-                    Ok(session) => session,
-                    Err(error) => return self.failed_attempt(error).await,
-                };
+                if fresh_real_ip {
+                    match self.admit_real_ip(state, target, session, deadline).await? {
+                        None => return Ok(None),
+                        Some(Admission::NewHost(host)) => {
+                            return Ok(Some(Next::NewHost(self, host)));
+                        }
+                        Some(Admission::Relay {
+                            fallback,
+                            setup_deadline: limit,
+                        }) => {
+                            meta.fallback = fallback;
+                            setup_deadline = limit;
+                        }
+                    }
+                } else {
+                    meta.fallback = match session.admit(packet) {
+                        Ok(session) => session,
+                        Err(error) => return self.failed_attempt(error).await,
+                    };
+                }
             }
             #[cfg(target_os = "linux")]
             let path = state
@@ -258,7 +296,7 @@ impl Client {
             // One allocation per setup keeps the large dial future off the relay
             // state machine; it is dropped as soon as setup settles or cancels.
             let setup = setup_outbound(Box::pin(route.outbound.connect_udp(target, &state.dialer)));
-            let result = match self.retry_deadline {
+            let result = match setup_deadline {
                 #[cfg(target_os = "linux")]
                 None if path.is_some() => tokio::select! {
                     biased;
@@ -372,12 +410,56 @@ impl Client {
         }
     }
 
+    /// Dropping a real-IP handler would let a bare retransmission lose its
+    /// routing name and match a different rule. Keep only the IDs and expiry
+    /// while waiting on the original channels, before any outbound exists.
+    async fn admit_real_ip<'a>(
+        &mut self,
+        state: &EngineState,
+        target: &Target,
+        session: quic_fallback::Session<'a>,
+        deadline: Instant,
+    ) -> xudao_proxy::Result<Option<Admission<'a>>> {
+        let mut held = None;
+        let mut closed = std::pin::pin!(self.replies.closed());
+        let mut idle = std::pin::pin!(tokio::time::sleep_until(deadline));
+        while let Some(packet) = self.first_packet.as_deref() {
+            let setup_deadline = held.is_some().then_some(deadline);
+            let Some(id) = sniff::quic_initial_connection(packet) else {
+                return Ok(Some(Admission::Relay {
+                    fallback: None,
+                    setup_deadline,
+                }));
+            };
+            if let Some((original, _)) = held
+                && id != original
+                && let Some(host) = state.new_quic_host(target, session.host(), packet)
+            {
+                return Ok(Some(Admission::NewHost(Box::new(host))));
+            }
+            if held.is_none_or(|(_, until)| Instant::now() >= until) {
+                let Some(until) = session.suppress_until() else {
+                    return Ok(Some(Admission::Relay {
+                        fallback: Some(session),
+                        setup_deadline,
+                    }));
+                };
+                held = Some((id, until));
+            }
+            drop(self.first_packet.take());
+            self.first_packet = tokio::select! {
+                biased;
+                _ = &mut closed => return Ok(None),
+                _ = &mut idle => return Err(idle_error()),
+                packet = self.packets.recv() => packet,
+            };
+        }
+        Ok(None)
+    }
+
     /// Sniffing or a retry may already own the next datagram. Keep it for the
     /// relay and never restart the idle budget between outbound attempts.
-    async fn read_first(&mut self) -> xudao_proxy::Result<Option<&[u8]>> {
-        let deadline = self
-            .retry_deadline
-            .unwrap_or_else(|| Instant::now() + udp::UDP_IDLE_TIMEOUT);
+    async fn read_first(&mut self, deadline: Instant) -> xudao_proxy::Result<Option<&[u8]>> {
         self.first_packet = tokio::select! {
             biased;
             _ = self.replies.closed() => return Ok(None),
@@ -392,7 +474,7 @@ impl Client {
         Ok(self.first_packet.as_deref())
     }
 
-    async fn failed_attempt(self, error: ProxyError) -> xudao_proxy::Result<Option<Self>> {
+    async fn failed_attempt(self, error: ProxyError) -> xudao_proxy::Result<Option<Next>> {
         let Some(deadline) = self.retry_deadline else {
             return Err(error);
         };
@@ -406,14 +488,18 @@ impl Client {
         packets: udp::InboundPackets,
         replies: udp::OutboundReplies,
         idle_deadline: Instant,
-    ) -> xudao_proxy::Result<Option<Self>> {
+    ) -> xudao_proxy::Result<Option<Next>> {
         let mut client = Self {
             packets,
             replies,
             first_packet: None,
             retry_deadline: Some(idle_deadline),
         };
-        Ok(client.read_first().await?.is_some().then_some(client))
+        Ok(client
+            .read_first(idle_deadline)
+            .await?
+            .is_some()
+            .then_some(Next::Retry(client)))
     }
 }
 
@@ -467,8 +553,8 @@ mod tests {
     const INITIAL: &[u8] =
         include_bytes!("../../../../tests/fixtures/quic/rfc9001-client-initial.bin");
 
-    fn adaptive_engine() -> Engine {
-        let config = xudao_config::parse_mihomo(
+    fn adaptive_config() -> Config {
+        xudao_config::parse_mihomo(
             "mixed-port: 7890
 adaptive-quic: true
 proxies:
@@ -480,8 +566,11 @@ proxy-groups:
 rules: ['MATCH,manual']",
         )
         .unwrap()
-        .config;
-        Engine::new(config).unwrap()
+        .config
+    }
+
+    fn adaptive_engine() -> Engine {
+        Engine::new(adaptive_config()).unwrap()
     }
 
     fn video_flow() -> UdpFlow {
@@ -616,13 +705,18 @@ rules: ['MATCH,manual']",
             retry_deadline: None,
         };
         tx.try_send(vec![1]).unwrap();
-        assert_eq!(client.read_first().await.unwrap(), Some(INITIAL));
+        assert_eq!(
+            client
+                .read_first(Instant::now() + udp::UDP_IDLE_TIMEOUT)
+                .await
+                .unwrap(),
+            Some(INITIAL)
+        );
         assert_eq!(client.first_packet.take().unwrap(), INITIAL);
         assert_eq!(client.packets.recv().await, Some(vec![1]));
         client.first_packet = Some(INITIAL.to_vec());
-        client.retry_deadline = Some(Instant::now());
         assert!(matches!(
-            client.read_first().await,
+            client.read_first(Instant::now()).await,
             Err(ProxyError::Timeout(_))
         ));
 
@@ -821,9 +915,9 @@ rules: ['MATCH,DIRECT']",
         }
     }
 
-    fn cool_backup(state: &EngineState) -> domain::FlowTarget {
+    fn cool_backup(state: &EngineState, host: &str) -> domain::FlowTarget {
         let flow = state
-            .lookup_target(Target::parse_authority("example.com:443").unwrap())
+            .lookup_target(Target::new(TargetHost::Domain(host.into()), 443).unwrap())
             .unwrap()
             .flow;
         let backup = state.resolve_udp_route("backup", None, 443).unwrap();
@@ -839,11 +933,211 @@ rules: ['MATCH,DIRECT']",
         flow
     }
 
+    fn real_ip_config(sniff: bool) -> Config {
+        let mut config = adaptive_config();
+        config.rules = ["DOMAIN,example.com,backup", "MATCH,DIRECT"]
+            .map(|rule| Rule::parse_mihomo(rule).unwrap())
+            .to_vec();
+        config.sniffer.enable = sniff;
+        config.sniffer.parse_pure_ip = true;
+        config.sniffer.protocols.insert(
+            xudao_config::SnifferProtocol::Quic,
+            vec![xudao_config::PortRange::new(443, 443).unwrap()],
+        );
+        config
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn real_ip_suppression_pins_the_route_through_bare_retries_until_cancel_or_idle() {
+        use std::task::{Context, Poll, Waker};
+
+        for sniff in [true, false] {
+            let engine = Arc::new(Engine::new(real_ip_config(sniff)).unwrap());
+            cool_backup(&engine.current(), "example.com");
+            let mut flow = video_flow();
+            flow.target = Target::parse_authority("127.0.0.1:443").unwrap();
+            if !sniff {
+                engine
+                    .shared
+                    .domain_map
+                    .insert(flow.target.ip().unwrap(), "example.com", 60);
+            }
+            let handler = Arc::clone(&engine).queued_udp().unwrap();
+            let queues = handler.queues();
+            let (tx, packets) = mpsc::channel(1);
+            let (replies, mut rx) = mpsc::channel(1);
+            let mut relay = std::pin::pin!(handler.handle_queued_udp(
+                flow,
+                udp::InboundPackets::Charged(packets),
+                udp::OutboundReplies::Charged(replies, Arc::clone(&queues)),
+                InboundType::Tun,
+            ));
+            let start = Instant::now();
+            let quality = engine.tracker().udp_quality_snapshot();
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(relay.as_mut().poll(&mut cx).is_pending());
+            time::advance(Duration::from_secs(1)).await;
+            tx.try_send(queues.try_ingress(INITIAL).unwrap()).unwrap();
+            assert!(relay.as_mut().poll(&mut cx).is_pending());
+            let id = engine.tracker().snapshot().connections[0].id;
+            let mut bare = INITIAL.to_vec();
+            bare[600] ^= 1;
+            assert!(sniff::is_quic_initial(&bare));
+            assert!(sniff::parse_quic_initial(&bare).is_none());
+            // Losing the unique DNS association must not change this admission.
+            engine
+                .shared
+                .domain_map
+                .insert(Ipv4Addr::LOCALHOST.into(), "other.test", 60);
+            for gap in [2, 56] {
+                time::advance(Duration::from_secs(gap)).await;
+                tx.try_send(queues.try_ingress(&bare).unwrap()).unwrap();
+                assert!(relay.as_mut().poll(&mut cx).is_pending());
+                let tracked = engine.tracker().snapshot();
+                assert_eq!(tracked.connections.len(), 1);
+                let record = &tracked.connections[0];
+                assert_eq!(record.id, id);
+                assert_eq!(record.host.as_deref(), Some("example.com"));
+                assert_eq!(record.rule.as_deref(), Some("Domain,example.com"));
+                assert_eq!(record.outbound, "backup");
+                assert_eq!(queues.snapshot().ingress.charged_bytes, 0);
+                assert_eq!(engine.quic_fallback_snapshot().suppressed_initials, 1);
+                assert_eq!(engine.tracker().totals(), (0, 0));
+            }
+            assert_eq!(engine.quic_fallback_snapshot().max_remaining_ms, 1_000);
+            assert_eq!(engine.tracker().udp_quality_snapshot(), quality);
+            if sniff {
+                assert!(engine.tracker().close(id));
+                tx.try_send(queues.try_ingress(&bare).unwrap()).unwrap();
+                assert!(matches!(relay.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+            } else {
+                assert!(matches!(relay.await, Err(ProxyError::Timeout(_))));
+                assert_eq!(start.elapsed(), udp::UDP_IDLE_TIMEOUT);
+            }
+            assert!(tx.is_closed());
+            assert!(rx.recv().await.is_none());
+            assert_eq!(queues.snapshot().ingress.charged_bytes, 0);
+            assert!(engine.tracker().snapshot().connections.is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn held_admission_forwards_only_ordinary_data_or_a_new_initial_after_expiry() {
+        let engine = Engine::new(real_ip_config(true)).unwrap();
+        let state = engine.current();
+        let flow = cool_backup(&state, "example.com");
+        let route = state.resolve_udp_route("backup", None, 443).unwrap();
+        let target = Target::parse_authority("127.0.0.1:443").unwrap();
+        time::advance(Duration::from_secs(30)).await;
+        let mut bare = INITIAL.to_vec();
+        bare[600] ^= 1;
+        for (payload, wait) in [(vec![0x40; 1200], 0), (bare, 30)] {
+            let (tx, packets) = mpsc::channel(1);
+            let (replies, _rx) = mpsc::channel(1);
+            let mut client = Client {
+                packets: udp::InboundPackets::Plain(packets),
+                replies: udp::OutboundReplies::Plain(replies),
+                first_packet: Some(INITIAL.to_vec()),
+                retry_deadline: None,
+            };
+            let deadline = Instant::now() + udp::UDP_IDLE_TIMEOUT;
+            let session = state.quic_session(&route, &flow).unwrap();
+            let admit = client.admit_real_ip(&state, &target, session, deadline);
+            let send = async {
+                time::advance(Duration::from_secs(wait)).await;
+                tx.try_send(payload.clone()).unwrap();
+            };
+            let (result, ()) = tokio::join!(biased; admit, send);
+            let Some(Admission::Relay {
+                fallback,
+                setup_deadline,
+            }) = result.unwrap()
+            else {
+                panic!("the admitted route must keep the next usable packet")
+            };
+            assert_eq!(setup_deadline, Some(deadline));
+            assert_eq!(fallback.is_some(), wait != 0);
+            assert_eq!(client.first_packet, Some(payload));
+        }
+        assert_eq!(engine.quic_fallback_snapshot().suppressed_initials, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_different_connection_with_accepted_new_sni_can_change_the_rule() {
+        let mut config = real_ip_config(true);
+        config.rules = [
+            "DOMAIN,other.test,backup",
+            "DOMAIN,example.com,REJECT",
+            "MATCH,DIRECT",
+        ]
+        .map(|rule| Rule::parse_mihomo(rule).unwrap())
+        .to_vec();
+        let engine = Engine::new(config).unwrap();
+        cool_backup(&engine.current(), "other.test");
+        let mut flow = video_flow();
+        flow.target = Target::parse_authority("127.0.0.1:443").unwrap();
+        engine
+            .shared
+            .domain_map
+            .insert(Ipv4Addr::LOCALHOST.into(), "other.test", 60);
+        let (tx, packets) = mpsc::channel(1);
+        let (replies, _rx) = mpsc::channel(1);
+        let mut original = INITIAL.to_vec();
+        original[6] ^= 1;
+        assert!(sniff::parse_quic_initial(&original).is_none());
+        assert!(
+            sniff::quic_initial_connection(&original) != sniff::quic_initial_connection(INITIAL)
+        );
+        tx.try_send(original).unwrap();
+        let mut relay = std::pin::pin!(engine.handle_udp(flow, packets, replies));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(relay.as_mut().poll(&mut cx).is_pending());
+        let first = engine.tracker().snapshot().connections[0].id;
+        let mut bare = INITIAL.to_vec();
+        bare[600] ^= 1;
+        tx.try_send(bare).unwrap();
+        assert!(relay.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(engine.tracker().snapshot().connections[0].id, first);
+        engine
+            .shared
+            .domain_map
+            .insert(Ipv4Addr::LOCALHOST.into(), "example.com", 60);
+        tx.try_send(INITIAL.to_vec()).unwrap();
+        assert!(matches!(relay.await, Err(ProxyError::Rejected)));
+        assert_eq!(engine.quic_fallback_snapshot().suppressed_initials, 1);
+        assert_eq!(engine.tracker().totals(), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cooled_fake_ip_still_rejects_immediately() {
+        let mut config = real_ip_config(true);
+        config.dns.enable = true;
+        config.dns.mode = ConfigDnsMode::FakeIp;
+        config.dns.fake_ip_range = Some("198.18.0.0/24".parse().unwrap());
+        let engine = Engine::new(config).unwrap();
+        let state = engine.current();
+        cool_backup(&state, "example.com");
+        let ip = state.resolver.fake_ip_for("example.com").unwrap();
+        let mut flow = video_flow();
+        flow.target = Target::new(TargetHost::Ip(ip), 443).unwrap();
+        let (tx, packets) = mpsc::channel(1);
+        let (replies, _rx) = mpsc::channel(1);
+        tx.try_send(INITIAL.to_vec()).unwrap();
+        let started = Instant::now();
+        assert!(matches!(
+            engine.handle_udp(flow, packets, replies).await,
+            Err(ProxyError::Rejected)
+        ));
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(engine.quic_fallback_snapshot().suppressed_initials, 1);
+        assert!(tx.is_closed());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn suppressed_replacement_discards_only_its_packet_and_keeps_the_idle_deadline() {
         let engine = adaptive_engine();
         let state = engine.current();
-        let flow = cool_backup(&state);
+        let flow = cool_backup(&state, "example.com");
         let route = state.resolve_udp_route("backup", None, 443).unwrap();
         let meta = || {
             Some(RelayMeta {
@@ -863,11 +1157,13 @@ rules: ['MATCH,DIRECT']",
         let mut retry = INITIAL.to_vec();
         retry[600] ^= 1;
         tx.try_send(retry.clone()).unwrap();
-        let next = client
+        let Some(Next::Retry(next)) = client
             .relay(&route, &flow.target, &state, meta())
             .await
             .unwrap()
-            .unwrap();
+        else {
+            panic!("expected a replacement retry")
+        };
         assert_eq!(next.first_packet.as_ref(), Some(&retry));
         assert_eq!(next.retry_deadline, Some(deadline));
         time::advance(Duration::from_secs(2)).await;
@@ -900,7 +1196,9 @@ rules: ['MATCH,DIRECT']",
                 assert!(matches!(result, Err(ProxyError::Rejected)));
                 continue;
             }
-            let next = result.unwrap().unwrap();
+            let Some(Next::Retry(next)) = result.unwrap() else {
+                panic!("expected a replacement retry")
+            };
             assert_eq!(next.first_packet.as_deref(), Some([2].as_slice()));
             time::advance(Duration::from_secs(2)).await;
             let result = next.relay(&route, &target, &state, None).await;
@@ -974,7 +1272,7 @@ rules: ['DOMAIN,example.com,outer', 'MATCH,DIRECT']", listener.local_addr().unwr
             peer.read_to_end(&mut Vec::new()).await.unwrap();
             let id = engine.tracker().snapshot().connections[0].id;
             if adaptive {
-                cool_backup(&engine.current());
+                cool_backup(&engine.current(), "example.com");
                 let quality = engine.tracker().udp_quality_snapshot();
                 for count in 1..=2 {
                     let mut retry = INITIAL.to_vec();

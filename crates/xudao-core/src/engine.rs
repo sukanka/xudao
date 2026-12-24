@@ -4330,6 +4330,10 @@ impl EngineState {
         inbound_type: InboundType,
     ) -> xudao_proxy::Result<()> {
         let lookup = self.lookup_target(flow.target)?;
+        let admission_deadline = (self.quic_fallback.is_some()
+            && lookup.flow.target.port == 443
+            && lookup.flow.target.ip().is_some())
+        .then(|| Instant::now() + udp::UDP_IDLE_TIMEOUT);
         let (sniffed, first_packet) =
             if let Some(protocols) = self.sniff_protocols(&lookup, Network::Udp) {
                 let idle = udp::UDP_IDLE_TIMEOUT;
@@ -4379,6 +4383,7 @@ impl EngineState {
 
             let relay_meta = udp_relay::RelayMeta {
                 fallback: self.quic_session(&route, &admitted),
+                admission_deadline,
                 host: admitted.host.as_deref(),
                 inbound_type,
                 tracked: tracked.as_ref(),
@@ -4386,7 +4391,16 @@ impl EngineState {
             let next = client.relay(&route, target, self, Some(relay_meta)).await;
             drop(tracked);
             match next {
-                Ok(Some(next)) => client = next,
+                Ok(Some(udp_relay::Next::Retry(next))) => client = next,
+                Ok(Some(udp_relay::Next::NewHost(next, admission))) => {
+                    let (lookup, sniffed) = *admission;
+                    (admitted, route) = self
+                        .select_flow(lookup, Some(sniffed), &mut meta, Network::Udp)
+                        .await?;
+                    retry = udp_relay::RetryRoute::capture(self, &route);
+                    client = next;
+                    continue;
+                }
                 Ok(None) => {
                     tracing::debug!(
                         target = %TcpTarget(target),
