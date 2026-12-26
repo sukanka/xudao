@@ -9,11 +9,12 @@ xudao（隧道）是一款用 Rust 编写的透明代理，面向 Linux 和 Andr
 
 **项目仍处于早期开发阶段。** Linux 版支持 HTTP 和 SOCKS5 入站、TCP 和 UDP 透明代理、
 fake-IP DNS、规则分流和可选的 eBPF 加速。出站协议包括 Shadowsocks、Trojan、VLESS、
-VMess AEAD、Hysteria2 和 TUIC v5。Android 通过免 root 的 `VpnService` 运行；
-原生 Compose 客户端界面已实现。CI 仅在 API 24 和 API 34 x86_64 模拟器上运行
-范围很窄的真实 APK/界面/VpnService 流量冒烟和插桩门禁；更广泛的模拟器、真机、
-arm64、16 KB 页面、电池和吞吐量验证仍在进行中，见
-[Android 应用](docs/i18n/zh-CN/android-app.md)。
+VMess AEAD、Hysteria2 和 TUIC v5。
+
+[Android 应用](docs/i18n/zh-CN/android-app.md)要求 **Android 14（API 34）或更高版本**。
+原生 Compose 客户端使用 `VpnService`，无需 root，也没有额外的内核版本要求。
+CI 仅在 API 34 x86_64 模拟器上运行流量冒烟测试和插桩测试。其他模拟器、真机、arm64 运行、
+16 KB 页面系统上的原生库加载、电池消耗和吞吐量仍待验证。
 
 [安装指南](docs/i18n/zh-CN/install.md) · [选择配置](#选择配置) · [从 mihomo 迁移](#从-mihomo-快速迁移并启用-ebpf) · [构建与运行](docs/i18n/zh-CN/cli.md) · [功能与限制](docs/i18n/zh-CN/features.md)
 

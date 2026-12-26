@@ -1937,9 +1937,10 @@ and [ADR 0056](adr/0056-deferred-managed-geo.md).
 
 Native TOML spells `PROCESS-NAME`, `PROCESS-PATH`, and `UID` as
 `type = "process-name"`, `type = "process-path"`, and `type = "uid"`. Linux
-can supply all three fields for local sockets (see 5.6). The Android VPN UDP
-dispatcher can supply a UID on API 29+. A condition with a missing field
-evaluates false and the flow continues. [Android UID lookup](android-owner-uid.md)
+can supply all three fields for local sockets (see 5.6). The Android VPN can
+supply only the UID for eligible local TCP connections and UDP flows. A
+condition with a missing field evaluates false and the flow continues.
+[Android UID lookup](android-owner-uid.md)
 
 ### Rule providers
 
@@ -2205,8 +2206,8 @@ Known deviations from mihomo in this package:
   `udp: true` is set on a TCP-only HTTP CONNECT node.
 - Both frontends support `UID`/`PROCESS-*` rules and Linux `find-process-mode`.
   Forwarded traffic, containers in a separate network namespace, and SOCKS UDP
-  lack an attributable local socket tuple. Android API 29+ can supply a UID for
-  admitted local VPN UDP handler flows. [Android UID lookup](android-owner-uid.md)
+  lack an attributable local socket tuple. The Android VPN can supply a UID
+  for eligible local TCP connections and UDP flows. [Android UID lookup](android-owner-uid.md)
 - `check` rejects unexpanded geo routing rules. A cold Linux `run` can defer a
   failed managed download and skip dependent rules only with `dns.strict` off.
   Strict DNS requires [local data or a matching cache](#automatic-acquisition-on-linux).
@@ -2823,12 +2824,13 @@ The packaged service can identify a local login user's executable through a
 capability-free observer. Availability depends on the original socket tuple,
 namespace, procfs permissions and the search budget. [Linux process attribution](linux-process.md)
 
-On Android API 29+, the VPN service registers UID lookup for its assigned
-interface addresses. The forwarder queries `getConnectionOwnerUid` with the
-original socket tuple once per eligible TCP connection or UDP handler flow.
-A missing UID leaves the flow on its ordinary route. [Android UID lookup](android-owner-uid.md) · [VPN service library](android-service.md)
+On Android 14 (API 34) and later, the VPN service registers UID lookup for
+its assigned interface addresses. The forwarder queries `getConnectionOwnerUid`
+once per eligible TCP connection or UDP flow using the original socket tuple.
+Only the UID is available. If lookup fails, UID conditions do not match and
+ordinary routing continues. [Android UID lookup](android-owner-uid.md) · [VPN service library](android-service.md) · [Chinese](i18n/zh-CN/config.md#android-vpn-应用-uid)
 
-Translation status: the `zh-CN` update for this section is pending.
+The full Simplified Chinese translation of the Linux guidance is pending.
 
 ### 5.7 In-process reload
 

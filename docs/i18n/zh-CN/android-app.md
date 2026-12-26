@@ -1,16 +1,13 @@
 # Android 应用
 
-[Android VPN 服务库](../../android-service.md) · [私有配置](../../android-private-config.md) · [ADR 0067](../../adr/0067-android-client.md)
+[Android VPN 服务库](../../android-service.md) · [私有配置](android-private-config.md) · [ADR 0067](../../adr/0067-android-client.md) · [ADR 0077](../../adr/0077-android-14-minimum.md)
 
-**状态：客户端界面已实现，除范围很窄的 CI 门禁外，验证尚未完成。** Compose 客户端及其配置、订阅、
-监控和设置流程已经实现。CI 仅在 API 24 和 API 34 x86_64 模拟器上运行真实
-APK/界面/VpnService 流量冒烟和可选的转发插桩；更广泛的模拟器、真机、arm64、16 KB 页面、
-电池和吞吐量验证仍在进行中。API 24 模拟器运行不等同于 minSdk 真机资格。
-以下构建命令与当前 Gradle 配置一致。
+**最低要求为 Android 14（API 34）。** Android 13（API 33）及更早版本的设备无法安装此 APK，
+也无法从旧版升级到此版本。应用使用 `VpnService`，无需 root，也没有额外的内核版本要求。
 
-原生客户端采用 Kotlin Jetpack Compose 和 Material 3（包名 `io.xudao.android`，
-`minSdk` 24），后端是 `:vpn` 库和内嵌的 Rust 引擎。客户端只使用一个进程内、有界的 JNI
-桥接：没有 HTTP 控制器、本地控制端口、WebSocket 或 WebView。应用进程始终不以 root 身份运行。
+原生客户端采用 Kotlin Jetpack Compose 和 Material 3（包名 `io.xudao.android`），
+后端是 `:vpn` 库和内嵌的 Rust 引擎。客户端通过应用进程内的单个有界 JNI 接口提供配置、订阅、
+监控和设置功能。应用不使用 HTTP 控制器、本地控制端口、WebSocket 或 WebView。
 
 ## 客户端布局
 
@@ -59,7 +56,7 @@ VPN 在前台运行期间，只有仪表盘和代理页会定期读取代理组�
 配置保存在应用不参与备份的私有目录中，以 `0600` 权限原子写入，大小上限为 4 MiB，
 并按扩展名选择 YAML（`.yaml`、`.yml`）或 TOML（`.toml`）。每份配置在安装前都会验证；
 验证失败时不会替换或应用它。加载器会拒绝符号链接和不安全路径。
-[私有配置](../../android-private-config.md)
+[私有配置](android-private-config.md)
 
 应用通过 HTTPS 请求订阅，使用 `User-Agent: clashmeta`。订阅须直接返回**原始配置文件**，
 不接受 Base64 编码的节点列表、分享链接或 HTML 页面。
@@ -139,22 +136,23 @@ Android 会继承默认网络的 DNS；在配置中启用 DNS 后，客户端使
   快捷设置磁贴、HTTP 控制 API、WebView 或遥测。
 - 不按数据包或域名逐条记录日志，界面不显示原始连接和 DNS 载荷数据。
 - 超过 4 MiB 的配置、不支持的功能和非 HTTPS 订阅都会失败关闭。
-- 客户端界面已实现。CI 仅在 API 24 和 API 34 x86_64 上执行真实流量冒烟和服务插桩；
-  更广泛的模拟器、真机、arm64、16 KB 页面、电池和吞吐量验证仍未完成。
+- [CI](#持续集成) 仅在 API 34 x86_64 模拟器上运行冒烟测试和插桩测试。其他模拟器镜像、真机、
+  arm64 运行、16 KB 页面系统上的原生库加载、电池消耗和吞吐量仍待验证。
 
 ## 构建
 
 需要 JDK 17、Gradle 8.13、Android Gradle Plugin 8.11.1、Kotlin 2.2.21、
 SDK platform 36、Build Tools 35.0.0，以及 NDK r27 或更高版本和 `cargo-ndk`。
-在仓库根目录执行。
+`:app` 和 `:vpn` 均使用 `minSdk = 34`、`compileSdk = 36`，应用使用 `targetSdk = 36`。
+构建 JNI 库时指定 `--platform 34`，与最低支持版本一致。以下命令均在仓库根目录执行。
 
 ### 调试版
 
 调试版使用 `jniLibs` 目录，并且只声明其中存在 `libxudao_android.so` 的 ABI。
-在 API 24 的 arm64 设备或模拟器上：
+以下示例为 arm64 设备或模拟器构建调试版。
 
 ```sh
-cargo ndk --platform 24 -t arm64-v8a -o target/android/jniLibs \
+cargo ndk --platform 34 -t arm64-v8a -o target/android/jniLibs \
   build --locked -p xudao-android --features jni
 gradle -p android -PxudaoJniDir="$PWD/target/android/jniLibs" :app:assembleDebug
 ```
@@ -171,7 +169,7 @@ gradle -p android -PxudaoJniDir="$PWD/target/android/jniLibs" :app:assembleDebug
 ```sh
 set -eu
 bundle=$(mktemp -d)
-cargo ndk --platform 24 -t arm64-v8a -t armeabi-v7a -t x86_64 \
+cargo ndk --platform 34 -t arm64-v8a -t armeabi-v7a -t x86_64 \
   -o "$bundle/jniLibs" build --locked --release -p xudao-android --features jni
 export LLVM_READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
 crates/xudao-android/verify-load-alignment.sh "$bundle"/jniLibs/*/libxudao_android.so
@@ -196,27 +194,23 @@ Gradle 单元测试在宿主机 JVM 上运行：
 gradle -p android --max-workers=1 :app:testDebugUnitTest
 ```
 
-设备插桩测试需要手动开启，并使用一台专用的免 root 设备；参见
-[设备插桩测试](../../android-service.md#device-instrumentation)。CI 会在 API 24（支持的最低级别）
-和 API 34 x86_64 模拟器上运行真实流量冒烟和同一测试，向插桩目标应用授予 VPN app-op，
-并仅在 API 28 及以上（该 app-op 存在）授予后台前台服务 app-op；这只是范围很窄的冒烟门禁，
-不代表设备或 minSdk 真机资格，也不覆盖 arm64、16 KB 页面系统、电池消耗或吞吐量。
+可选的[设备插桩测试](../../android-service.md#device-instrumentation)需要一台运行 Android 14
+或更高版本的专用免 root 设备。
 
 ## 持续集成
 
-GitHub Actions 工作流 `.github/workflows/android.yml` 会在与 Android 相关的推送、拉取请求和手动触发时运行。
-其 host-jni 任务执行格式检查、clippy、Rust 测试和宿主 JNI 测试。APK 任务构建 API 24 的三个 ABI，
-校验 16 KB ELF 与 ZIP 对齐以及打包后的库，并上传
-`xudao-android-debug` 制品，包含 `xudao-debug.apk`、`xudao-debug.apk.sha256` 和
-`xudao-vpn-debug-androidTest.apk` 插桩 APK（保留 7 天）。
-依赖它的 smoke 任务会校验校验和，并在 API 24 和 API 34 x86_64、SELinux enforcing 模拟器矩阵中
-复用同一 `xudao-android-debug` 制品。API 24 使用适用于旧系统镜像的 `swiftshader_indirect` GPU 模式，
-API 34 保留 `swiftshader`。两个矩阵任务都通过 `--api` 校验预期级别并运行
-`.github/scripts/android_smoke.py`；脚本会拒绝实际 API/ABI 不匹配、非模拟器或 SELinux 非 enforcing 的设备。
-每个任务上传 `android-smoke-screenshots-api<api>`（保留 7 天，脚本失败时也上传）。
-另有独立的 instrumentation 任务，同样仅覆盖 API 24 和 API 34 x86_64：它安装调试应用和测试 APK，
-向插桩目标应用授予 VPN app-op，并仅在 API 28 及以上授予后台前台服务 app-op，然后运行
-`.github/scripts/android_instrumentation.sh`。这些门禁不覆盖其他 API 级别、ABI、真机、arm64、
-16 KB 页面系统、电池消耗或吞吐量；API 24 模拟器通过也不等同于 minSdk 真机资格。
+[Android 工作流](../../../.github/workflows/android.yml)会在与 Android 相关的推送、拉取请求和手动触发时运行。
+宿主 JNI 任务执行格式检查、Clippy、Rust 测试和宿主 JNI 测试。APK 任务为三个 ABI 构建 API 34 原生库，
+运行 Kotlin/JVM 测试，校验调试版 APK 的最低 SDK（34）、目标 SDK（36）、签名、原生库和许可文件，
+并检查 ELF 段和 APK 内 ZIP 条目的 16 KB 对齐。`xudao-android-debug` 制品保留 7 天，包含
+`xudao-debug.apk`、`xudao-debug.apk.sha256` 和 `xudao-vpn-debug-androidTest.apk`。
+
+以下两项任务复用同一制品，仅接受 SELinux 处于 Enforcing 模式的 API 34 x86_64 模拟器。
+目标不符合要求时，任务会在安装前停止。
+
+- [冒烟测试](../../../.github/scripts/android_smoke.py)核对校验和，测试应用界面和 `VpnService` 流量，
+  测试截图保留 7 天。
+- [插桩测试](../../../.github/scripts/android_instrumentation.sh)安装调试版和测试 APK，向插桩目标应用
+  授予 `ACTIVATE_VPN` 和 `START_FOREGROUND`，再运行服务转发测试。
 
 调试版 APK 使用临时调试签名密钥，不能用于分发。本文不声明 CI 已通过。

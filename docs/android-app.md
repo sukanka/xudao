@@ -1,21 +1,15 @@
 # Android app
 
-[Android VPN service library](android-service.md) · [Private configuration](android-private-config.md) · [ADR 0067](adr/0067-android-client.md)
+[Android VPN service library](android-service.md) · [Private configuration](android-private-config.md) · [ADR 0067](adr/0067-android-client.md) · [ADR 0077](adr/0077-android-14-minimum.md)
 
-**Status: client UI implemented; qualification pending beyond narrow CI
-gates.** The Compose client and its profile, subscription, monitoring and
-settings flows are implemented. CI runs real APK/UI/VpnService traffic smoke
-and the opt-in forwarding fixture on API 24 and API 34 x86_64 emulators only;
-broader emulator, real-device, arm64, 16 KB page, battery and throughput
-qualification is still pending. An API 24 emulator run is not a real-device
-minSdk qualification. The build commands below match the current Gradle
-configuration.
+**Android 14 (API 34) or later is required.** Devices running Android 13
+(API 33) or earlier cannot install or upgrade to this APK. The app uses
+`VpnService` without root or an additional kernel version requirement.
 
-The native client is a Kotlin Jetpack Compose Material 3 application
-(`io.xudao.android`, `minSdk` 24) backed by the `:vpn` library and the embedded
-Rust engine. It uses one in-process, bounded JNI bridge only: there is no HTTP
-controller, local control port, WebSocket or WebView. The app process never
-runs as root.
+The Kotlin Jetpack Compose Material 3 client (`io.xudao.android`) uses the
+`:vpn` library and the embedded Rust engine. It supports profiles, subscriptions,
+monitoring and settings through one bounded JNI bridge within the app process.
+There is no HTTP controller, local control port, WebSocket or WebView.
 
 ## Client layout
 
@@ -185,24 +179,25 @@ to routing every app.
 - No per-packet or per-domain logging. The UI hides raw connection and DNS payloads.
 - Profiles over 4 MiB, unsupported features and non-HTTPS subscriptions fail
   closed.
-- The client UI is implemented. CI exercises real traffic smoke and the
-  service fixture on API 24 and API 34 x86_64 only; broader emulator,
-  real-device, arm64, 16 KB page, battery and throughput qualification is
-  still pending.
+- [CI](#continuous-integration) runs smoke and instrumentation tests only on
+  the API 34 x86_64 emulator. Other emulator images, physical devices, arm64
+  execution, 16 KB page loading, battery use and throughput still need validation.
 
 ## Build
 
 Use JDK 17, Gradle 8.13, Android Gradle Plugin 8.11.1, Kotlin 2.2.21, SDK
-platform 36 and Build Tools 35.0.0, plus NDK r27 or newer and `cargo-ndk`. Run
-from the repository root.
+platform 36 and Build Tools 35.0.0, plus NDK r27 or newer and `cargo-ndk`.
+Both `:app` and `:vpn` use `minSdk = 34` and `compileSdk = 36`. The app uses
+`targetSdk = 36`. Build the JNI libraries with `--platform 34` to match the
+minimum Android version. Run the commands from the repository root.
 
 ### Debug
 
 The debug build consumes a `jniLibs` tree and advertises only ABIs that contain
-`libxudao_android.so`. For an arm64 device or emulator at API 24:
+`libxudao_android.so`. This example targets an arm64 device or emulator.
 
 ```sh
-cargo ndk --platform 24 -t arm64-v8a -o target/android/jniLibs \
+cargo ndk --platform 34 -t arm64-v8a -o target/android/jniLibs \
   build --locked -p xudao-android --features jni
 gradle -p android -PxudaoJniDir="$PWD/target/android/jniLibs" :app:assembleDebug
 ```
@@ -222,7 +217,7 @@ refuses to assemble without `-PxudaoNativeBundle`.
 ```sh
 set -eu
 bundle=$(mktemp -d)
-cargo ndk --platform 24 -t arm64-v8a -t armeabi-v7a -t x86_64 \
+cargo ndk --platform 34 -t arm64-v8a -t armeabi-v7a -t x86_64 \
   -o "$bundle/jniLibs" build --locked --release -p xudao-android --features jni
 export LLVM_READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
 crates/xudao-android/verify-load-alignment.sh "$bundle"/jniLibs/*/libxudao_android.so
@@ -249,38 +244,29 @@ The Gradle unit tests run on the host JVM:
 gradle -p android --max-workers=1 :app:testDebugUnitTest
 ```
 
-Device instrumentation is opt-in and requires a dedicated unrooted device; see
-[device instrumentation](android-service.md#device-instrumentation). CI runs
-real traffic smoke and the same fixture on API 24 (the minimum supported level)
-and API 34 x86_64 emulators, granting the VPN app-op to the instrumentation
-target application and the background foreground-service app-op only from API
-28, where that app-op exists. That is a narrow smoke gate, not device or minSdk
-real-device qualification, and does not cover arm64, 16 KB page systems,
-battery use or throughput.
+For optional [device instrumentation](android-service.md#device-instrumentation),
+use a dedicated unrooted device running Android 14 or later.
 
 ## Continuous integration
 
-The GitHub Actions workflow `.github/workflows/android.yml` runs for
-Android-related pushes and pull requests and on manual dispatch. Its host-JNI
-job runs formatting, clippy, the Rust tests and the host JNI fixture. The APK
-job builds the three API 24 ABIs, verifies 16 KB ELF and ZIP alignment and the
-packaged libraries, and uploads the `xudao-android-debug` artifact containing
-`xudao-debug.apk`, `xudao-debug.apk.sha256` and the
-`xudao-vpn-debug-androidTest.apk` instrumentation APK (7 days). A dependent
-smoke job verifies the checksum and runs the same `xudao-android-debug`
-artifact on an API 24 and API 34 x86_64, SELinux enforcing emulator matrix.
-API 24 uses the older system image's `swiftshader_indirect` GPU mode; API 34
-keeps `swiftshader`. Both smoke jobs pass `--api` and run
-`.github/scripts/android_smoke.py`, which refuses an actual API/ABI mismatch, a
-non-emulator or non-enforcing SELinux. Each job uploads
-`android-smoke-screenshots-api<api>` (7 days, even when the script fails). A
-separate instrumentation job also runs on API 24 and API 34 x86_64 only: it
-installs the debug app and test APK, grants the VPN app-op to the
-instrumentation target application, adds the background foreground-service
-app-op only from API 28, and runs `.github/scripts/android_instrumentation.sh`.
-Passing these gates does not cover other API levels, ABIs, real devices, arm64,
-16 KB page systems, battery use or throughput, and an API 24 emulator run is
-not a real-device minSdk qualification.
+The [Android workflow](../.github/workflows/android.yml) runs for Android-related
+pushes and pull requests and on manual dispatch. The host JNI job checks
+formatting and runs Clippy, Rust tests and the host JNI fixture. The APK job builds all
+three native libraries for API 34 and runs the Kotlin/JVM tests. It checks the
+debug APK's minimum SDK (34), target SDK (36), signature, libraries and licenses,
+plus 16 KB ELF segment and APK ZIP alignment. CI retains the `xudao-android-debug`
+artifact for seven days. It contains `xudao-debug.apk`, `xudao-debug.apk.sha256`
+and `xudao-vpn-debug-androidTest.apk`.
+
+Both emulator jobs reuse this artifact. They require an API 34 x86_64 emulator
+with SELinux enforcing and reject other targets before installation.
+
+- The [smoke job](../.github/scripts/android_smoke.py) verifies the checksum and
+  exercises the app UI and `VpnService` traffic. It retains available screenshots
+  for seven days.
+- The [instrumentation job](../.github/scripts/android_instrumentation.sh)
+  installs the debug and test APKs, grants `ACTIVATE_VPN` and `START_FOREGROUND`
+  to the instrumentation target and runs the service forwarding test.
 
 Debug APKs use temporary debug signing keys, not distribution keys. This guide
 does not claim that a CI run has passed.

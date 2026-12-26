@@ -35,10 +35,11 @@ Linux requires **6.18 or newer**; older kernels are unsupported and untested.
 
 ### 2.2 Android
 
-- Unrooted devices use `VpnService`; this path has no kernel-version gate beyond
-  what Android itself requires.
-- The Android client uses `minSdk` 24. Guard newer APIs with
-  `Build.VERSION.SDK_INT`. Do not raise `minSdk` merely to simplify code.
+- The app and VPN library require **Android 14 (API 34) or later**. Both use
+  `minSdk = 34` and `compileSdk = 36`. The app uses `targetSdk = 36`. Guard
+  APIs introduced after API 34 with `Build.VERSION.SDK_INT`.
+  [ADR 0077](adr/0077-android-14-minimum.md)
+- Unrooted devices use `VpnService` without an additional kernel version requirement.
 - Rooted devices use eBPF as the primary datapath. GKI 6.1 is the baseline for the
   eBPF variant; validate BTF and SELinux policy on real devices.
 - Build a separate eBPF object/profile for GKI 6.1 when modern Linux features
@@ -48,6 +49,8 @@ Linux requires **6.18 or newer**; older kernels are unsupported and untested.
 - Native libraries must be 16 KB page compatible for Android 15+.
 - `io_uring` is not used on Android by default because availability and SELinux
   policy vary.
+
+Simplified Chinese translation of the Android policy is pending.
 
 ## 3. Layers
 
@@ -199,9 +202,9 @@ nonblocking TUN to the JNI owner after registering socket protection and optiona
 UID lookup. One Rust worker forwards TCP, UDP and DNS using an app-private
 profile. With DNS enabled, protected TCP and UDP sockets carry port 53 traffic to
 the embedded loopback listener. Reload, stats and terminal events belong to one
-service generation. CI covers API 24 and API 34 x86_64 emulator instrumentation.
-Broader Android emulator/device qualification, including real-device 16 KB
-loading plus battery and throughput measurements, remains pending.
+service generation. CI runs traffic smoke and service instrumentation tests only
+on the API 34 x86_64 emulator. Broader emulator coverage, physical devices,
+arm64 execution, 16 KB page loading, battery use and throughput remain unverified.
 [Packet forwarder](android-forwarder.md) · [Private VPN configuration](android-private-config.md) · [TCP adapter](android-tcp.md) · [Service library](android-service.md) · [TUN ownership](android-native.md) · [UDP and DNS](android-udp.md) · [Socket protection](android-socket-protection.md)
 
 ```mermaid
@@ -217,8 +220,9 @@ flowchart LR
 2. Rust runs the userspace TCP/IP stack over the fd, terminates TCP and relays UDP,
    and forwards payloads to the proxy core.
 3. Per-app routing uses `addAllowedApplication` / `addDisallowedApplication`.
-   On API 29+, the TCP and UDP adapters can attach the local socket owner's UID to
-   an admitted handler flow. [Android UID lookup](android-owner-uid.md)
+   On all supported Android versions, the TCP and UDP adapters can attach the
+   local socket owner's UID to an eligible flow. If lookup fails, ordinary
+   routing continues. [Android UID lookup](android-owner-uid.md)
 4. DNS is captured through the VPN DNS configuration and/or fake-IP; every upstream
    socket is protected.
 5. The service runs in the foreground with an ongoing notification. Its manifest
@@ -393,7 +397,7 @@ compare kernel plans with userspace first match.
   flows through `NETLINK_SOCK_DIAG`. An evaluated process condition or `always`
   requests a bounded executable lookup. The packaged service uses an unprivileged
   login-user observer for cross-UID lookup. Forwarded flows continue with empty
-  process fields. On Android API 29+, the native adapters can look up the UID of
+  process fields. On Android, the native adapters can look up the UID of
   an established TCP connection or an admitted UDP flow using the original
   local VPN tuple. eBPF process attribution remains pending. For the forwarded
   eBPF fast path and Linux process matching, see
@@ -462,7 +466,7 @@ platform code contained.
 
 Plans are directional and may change. Current implementation status is
 summarized in `README.md`. Linux supports local process and UID attribution,
-and the Android TCP and UDP adapters can supply a UID on API 29+.
+and the Android TCP and UDP adapters can supply a local socket owner's UID.
 [Linux attribution](adr/0008-process-metadata.md) · [Android UID lookup](android-owner-uid.md)
 
 Linux per-command isolation takes priority over expanding the eBPF rule set.
@@ -473,9 +477,9 @@ fixture. An opt-in eBPF UDP socket datapath delivers captured UDP without a TUN
 (ADR 0048). TC redirect, the full rule subset, flow/NAT state, Android GKI 6.1
 device and root-helper support, and forwarding CPU qualification remain.
 The unrooted Android `VpnService` path and native Compose client are implemented.
-CI covers a narrow API 24/API 34 x86_64 emulator gate. Broader Android
-emulator/device qualification, including real-device 16 KB loading, battery, and
-throughput measurements, remains pending.
+CI runs smoke and instrumentation tests on the API 34 x86_64 emulator only.
+Broader Android emulator and device testing, including 16 KB page loading,
+battery use and throughput measurements, remains pending.
 [ADR 0012](adr/0012-ebpf-proxied-redirect.md) · [ADR 0027](adr/0027-ebpf-port-rules.md) · [ADR 0039](adr/0039-local-output-tcp-direct.md)
 
 ### Phase 0 — Bootstrap
@@ -498,7 +502,7 @@ for bring-up. The production netstack choice remains open.
 
 Current status: LAN and local traffic are transparently proxied on a supported
 Linux kernel, and Android proxies device traffic without root. The Linux netns
-e2e suite and API 24/API 34 x86_64 instrumentation cover their respective
+e2e suite and API 34 x86_64 emulator tests cover their respective
 integration scopes.
 
 ### Phase 2 — Protocol and configuration parity

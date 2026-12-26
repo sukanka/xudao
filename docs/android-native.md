@@ -163,14 +163,16 @@ host with `/dev/net/tun`, user and network namespaces, `unshare`, `ip`, and
 cargo test --locked -p xudao-android --test tun_netns --test udp_netns --test tcp_netns -- --ignored --nocapture --test-threads=1
 ```
 
-The following build uses the Android NDK r27 or newer, `cargo-ndk`, and Rust
-standard libraries for the three target ABIs. With rustup and a Linux x86-64
-NDK host toolchain, run it from the workspace root. Set
-`ANDROID_NDK_HOME` to the installed NDK directory first.
+Build the JNI libraries for Android 14 (API 34), the minimum supported by both
+the app and VPN library. [ADR 0077](adr/0077-android-14-minimum.md)
+Use Android NDK r27 or newer, `cargo-ndk` and Rust standard libraries for the
+three target ABIs. With rustup and a Linux x86-64 NDK host toolchain, run the
+commands from the workspace root. Set `ANDROID_NDK_HOME` to the installed NDK
+directory first.
 
 ```sh
 rustup target add aarch64-linux-android x86_64-linux-android armv7-linux-androideabi
-cargo ndk --platform 24 -t arm64-v8a -t x86_64 -t armeabi-v7a \
+cargo ndk --platform 34 -t arm64-v8a -t x86_64 -t armeabi-v7a \
   -o target/android-jni build --locked -p xudao-android --release --features jni
 export LLVM_READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
 crates/xudao-android/verify-load-alignment.sh \
@@ -218,6 +220,9 @@ file-offset/virtual-address congruence. APK entry alignment and loading on
 
 ## Integrated native library
 
+**Historical API 24 verification.** These results predate the Android 14 minimum.
+For current builds, follow [Build and verify](#build-and-verify).
+
 The earlier UDP dispatcher, descriptor bridge, socket protector and owner UID bridge
 were verified together before service management was added. Both `cargo check` and `cargo build --release` passed with
 NDK r27d at API 24 and `--features jni -Zbuild-std` for arm64-v8a, armeabi-v7a
@@ -225,9 +230,9 @@ and x86_64. Each library exported both VM hooks and all six native methods
 declared in the release AAR, including `nativeInstallOwnerUid`. All four
 `PT_LOAD` segments in each library passed the 16 KB alignment check.
 
-The service release adds five JNI methods for preflight, start, reload, stop
-and stats. The API 24 `jni,ssh` release AAR contains three NDK-linked libraries.
-Each exports both VM hooks and eleven native methods. Their SHA-256 hashes match
+The service release added five JNI methods for preflight, start, reload, stop
+and stats. The API 24 `jni,ssh` release AAR contained three NDK-linked libraries.
+Each exported both VM hooks and eleven native methods. Their SHA-256 hashes matched
 the ELF files checked for 16 KB alignment. A Linux JVM ran the packaged Kotlin
 engine through startup, profile reload and shutdown using the host JNI library.
 APK entry alignment, platform callbacks and forwarding on 4 KB and 16 KB Android
