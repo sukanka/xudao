@@ -3869,15 +3869,64 @@ impl EngineState {
         Ok(())
     }
 
-    fn group_now(&self, name: &str) -> Option<String> {
+    fn preview_choice<'a>(
+        &'a self,
+        name: &str,
+        selected: &'a Selections,
+    ) -> Option<(&'a str, &'a ProxyGroup, MemberChoice<'a>)> {
         let (canonical, group) = self.find_group(name)?;
+        let choice =
+            self.choose_member_resolved(canonical, group, RoutePurpose::Preview, selected)?;
+        Some((canonical, group, choice))
+    }
+
+    fn group_now(&self, name: &str) -> Option<String> {
         let selected = self.group_selection.load();
-        let member = self.choose_member(canonical, group, RoutePurpose::Preview, &selected)?;
+        let (canonical, group, choice) = self.preview_choice(name, &selected)?;
+        let member = choice.into_member();
         Some(
             self.udp_alternative(canonical, group, &selected, 1, &member)
                 .cloned()
                 .unwrap_or(member),
         )
+    }
+
+    /// Control-API preview: the configured member spelling plus the public
+    /// health record of a resolved secondary leaf. Ordinary selections keep
+    /// the existing health-entry and group-delay fallback.
+    fn group_preview(&self, name: &str) -> Option<(String, u32, Option<MemberHealth>)> {
+        let selected = self.group_selection.load();
+        let Some((canonical, group, choice)) = self.preview_choice(name, &selected) else {
+            return Some((
+                String::new(),
+                self.preview_fallback_delay(name, &selected),
+                None,
+            ));
+        };
+        match choice {
+            MemberChoice::Member(member) => {
+                let now = self
+                    .udp_alternative(canonical, group, &selected, 1, &member)
+                    .cloned()
+                    .unwrap_or(member);
+                let health = self.health_entry(&now);
+                let delay = health
+                    .as_ref()
+                    .and_then(|entry| entry.delay)
+                    .unwrap_or_else(|| self.preview_fallback_delay(name, &selected));
+                Some((now, delay, health))
+            }
+            MemberChoice::Secondary { member, leaf, .. } => {
+                let health = self.shared.health.get(leaf);
+                let delay = health.as_ref().and_then(|entry| entry.delay).unwrap_or(0);
+                Some((member.to_owned(), delay, health))
+            }
+        }
+    }
+
+    fn preview_fallback_delay(&self, name: &str, selected: &Selections) -> u32 {
+        self.member_delay(name, 0, self.activate_health(name), selected)
+            .unwrap_or(0)
     }
 
     fn activate_health(&self, name: &str) -> HealthView<'_> {
@@ -4428,6 +4477,11 @@ impl Engine {
 
     pub fn group_now(&self, name: &str) -> Option<String> {
         self.current().group_now(name)
+    }
+
+    /// Current preview with the public health record of a resolved secondary leaf.
+    pub fn group_preview(&self, name: &str) -> Option<(String, u32, Option<MemberHealth>)> {
+        self.current().group_preview(name)
     }
 
     /// Explicit preference in the group's configured spelling, independent of health.
