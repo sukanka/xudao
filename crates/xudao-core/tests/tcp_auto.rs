@@ -6,13 +6,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::task::JoinHandle;
 use tokio::time;
-use xudao_config::parse_mihomo;
+use xudao_config::{Config, parse_mihomo};
 use xudao_core::Engine;
 use xudao_proxy::{ConnectionMeta, InboundType, ProxyError, Target, TrafficHandler};
 
 const WAIT: Duration = Duration::from_secs(3);
 
-async fn fixture(kind: &str) -> (Arc<Engine>, TcpSocket, TcpListener) {
+async fn fixture_config(kind: &str) -> (Config, TcpSocket, TcpListener) {
     // Keep the port reserved even when the test needs a refused TCP connection.
     let primary = TcpSocket::new_v4().unwrap();
     primary.bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -33,6 +33,11 @@ rules: ['DOMAIN,origin.test,outer', 'MATCH,REJECT']
     ))
     .unwrap()
     .config;
+    (config, primary, backup)
+}
+
+async fn fixture(kind: &str) -> (Arc<Engine>, TcpSocket, TcpListener) {
+    let (config, primary, backup) = fixture_config(kind).await;
     let engine = Arc::new(Engine::new(config).unwrap());
     engine.health().record("primary", Some(10));
     engine.health().record("backup", Some(50));
@@ -156,6 +161,72 @@ async fn stalled_url_test_retries_once_and_reuses_the_backup() {
     })
     .await
     .expect("backup round trips timed out");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn refused_url_test_primary_retries_the_steady_backup_and_confirms_on_first_byte() {
+    use xudao_config::Outbound;
+
+    time::timeout(WAIT, async {
+        let (mut config, primary, backup) = fixture_config("url-test").await;
+        let noisy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let Outbound::Http(mut proxy) = config.outbounds["backup"].clone() else {
+            panic!("expected an HTTP backup");
+        };
+        proxy.port = noisy.local_addr().unwrap().port();
+        config
+            .outbounds
+            .insert("noisy".into(), Outbound::Http(proxy));
+        let group = config.groups.get_mut("auto").unwrap();
+        group.members.insert(1, "noisy".into());
+        let engine = Arc::new(Engine::new(config).unwrap());
+        engine.health().record("primary", Some(10));
+        engine.health().set_selected("auto", "primary");
+        for delay in [800, 800, 5] {
+            engine.health().record("noisy", Some(delay));
+            engine.health().record("backup", Some(120));
+        }
+        assert_eq!(engine.group_now("auto").as_deref(), Some("primary"));
+
+        let exchange = async |payload: &[u8], before_reply: &str| {
+            let (mut client, task) = flow(&engine).await;
+            client.write_all(payload).await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut peer = tokio::select! {
+                biased;
+                _ = noisy.accept() => panic!("one fast probe displaced the steady backup"),
+                peer = http_connect(&backup) => peer,
+            };
+            peer.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+            let mut received = Vec::new();
+            peer.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, payload);
+            assert_eq!(engine.group_now("auto").as_deref(), Some(before_reply));
+            peer.write_u8(b'o').await.unwrap();
+            assert_eq!(client.read_u8().await.unwrap(), b'o');
+            assert_eq!(engine.group_now("auto").as_deref(), Some("backup"));
+            peer.write_u8(b'k').await.unwrap();
+            assert_eq!(client.read_u8().await.unwrap(), b'k');
+            check_backup_route(&engine, &client, payload.len());
+            drop(peer);
+            task.await.unwrap().unwrap();
+            assert!(engine.tracker().snapshot().connections.is_empty());
+        };
+
+        exchange(b"first", "primary").await;
+        // Make an accidental second attempt on the primary observable.
+        let primary = primary.listen(1).unwrap();
+        tokio::select! {
+            biased;
+            _ = primary.accept() => panic!("redialed the refused primary"),
+            () = exchange(b"again", "backup") => {}
+        }
+        assert_eq!(engine.health().selected("auto").as_deref(), Some("primary"));
+        assert_eq!(engine.tracker().totals(), (10, 4));
+    })
+    .await
+    .expect("steady backup round trips timed out");
 }
 
 #[tokio::test]
