@@ -2401,7 +2401,9 @@ impl EngineState {
             shared,
         };
         state.build_health_checks()?;
-        state.cache_direct_selectors();
+        if state.ordinary_daemon() {
+            state.cache_direct_selectors();
+        }
         let state = Arc::new(state);
         // Attach the DNS dialer to its own snapshot so DNS upstream proxying
         // keeps using the routes this resolver was built with.
@@ -2602,6 +2604,47 @@ enum RoutePurpose {
     NestedApplication,
     Infrastructure,
     Preview,
+}
+
+/// One automatic-group decision. `Secondary` carries the verified URL-test and
+/// its pinned leaf so the current walk cannot elect a different member later.
+enum MemberChoice<'a> {
+    Member(String),
+    Secondary {
+        /// Configured spelling of the URL-test for preview and the API.
+        member: String,
+        url_test: &'a str,
+        leaf: &'a str,
+        outbound: &'a ProxyOutbound,
+    },
+}
+
+impl MemberChoice<'_> {
+    fn into_member(self) -> String {
+        match self {
+            Self::Member(member) | Self::Secondary { member, .. } => member,
+        }
+    }
+}
+
+/// Fixed facts for an adjacent `Selector`, pinned `URL-test` pair.
+struct NestedFallback<'a> {
+    selector: &'a str,
+    selector_group: &'a ProxyGroup,
+    url_test: &'a str,
+    url_test_group: &'a ProxyGroup,
+    pinned: &'a str,
+    pinned_outbound: &'a ProxyOutbound,
+    selected_leaf: &'a str,
+}
+
+/// Statuses observed while the existing Selector aggregate pass looks for a
+/// healthy member. Missing entries are supplemented before the decision.
+#[derive(Default)]
+struct SelectorScan {
+    alive: bool,
+    selected_leaf: Option<(u32, Option<u32>)>,
+    pinned: Option<(u32, Option<u32>)>,
 }
 
 impl EngineState {
@@ -2921,8 +2964,26 @@ impl EngineState {
             return Some(outbound);
         }
         let (canonical, group) = self.find_group(name)?;
-        let member = self.choose_member(canonical, group, purpose, selected)?;
+        let choice = self.choose_member_resolved(canonical, group, purpose, selected)?;
         on_group(canonical);
+        let member = match choice {
+            MemberChoice::Member(member) => member,
+            MemberChoice::Secondary {
+                url_test,
+                leaf,
+                outbound,
+                ..
+            } => {
+                // The original walk reached this leaf through two more levels.
+                if depth + 2 > 16 {
+                    return None;
+                }
+                on_group(url_test);
+                self.activate_group(url_test);
+                self.activate_provider_node(leaf);
+                return Some((leaf, outbound));
+            }
+        };
         let (member, purpose) = if purpose == RoutePurpose::Application
             && group.kind != GroupKind::Select
         {
@@ -2944,10 +3005,21 @@ impl EngineState {
         purpose: RoutePurpose,
         selected: &Selections,
     ) -> Option<String> {
+        self.choose_member_resolved(canonical, group, purpose, selected)
+            .map(MemberChoice::into_member)
+    }
+
+    fn choose_member_resolved<'a>(
+        &'a self,
+        canonical: &str,
+        group: &'a ProxyGroup,
+        purpose: RoutePurpose,
+        selected: &Selections,
+    ) -> Option<MemberChoice<'a>> {
         let first = group.members.first()?;
         self.activate_group(canonical);
         if let Some(member) = self.live_preference(canonical, group, selected) {
-            return Some(member.clone());
+            return Some(MemberChoice::Member(member.clone()));
         }
         let health = self.group_health_view(canonical, group);
         let backup = match purpose {
@@ -2964,15 +3036,18 @@ impl EngineState {
                 && self.member_alive(member, 0, health, preferred_path)
         };
         if let Some(member) = backup.filter(|member| alive(member)) {
-            return Some(member.clone());
+            return Some(MemberChoice::Member(member.clone()));
         }
         match group.kind {
-            GroupKind::Select => selected.member(canonical, group).cloned(),
+            GroupKind::Select => selected
+                .member(canonical, group)
+                .cloned()
+                .map(MemberChoice::Member),
             GroupKind::UrlTest => {
                 if let Some(member) = self.shared.health.selected_for(canonical, &group.members)
                     && alive(member)
                 {
-                    return Some(member.clone());
+                    return Some(MemberChoice::Member(member.clone()));
                 }
                 // A fresh ordinary daemon flow has no stored pin, confirmed
                 // backup or live saved winner here, so rank the provisional
@@ -3007,18 +3082,49 @@ impl EngineState {
                         best = Some((member, delay));
                     }
                 }
-                Some(best.map_or_else(|| first.clone(), |(member, _)| member.clone()))
+                Some(MemberChoice::Member(
+                    best.map_or_else(|| first.clone(), |(member, _)| member.clone()),
+                ))
             }
             GroupKind::Fallback => {
-                let picked = group.members.iter().position(|member| alive(member));
-                if let Some(picked) = picked
-                    && let Some(secondary) = self.fallback_nested_secondary(
-                        canonical, group, picked, purpose, health, selected,
-                    )
-                {
-                    return Some(secondary);
+                // The nested second choice needs an unpinned fallback with no
+                // confirmed preference. Everything else keeps the old order.
+                let nested = matches!(purpose, RoutePurpose::Application | RoutePurpose::Preview)
+                    && self.ordinary_daemon()
+                    && dead_pin.is_none()
+                    && backup.is_none();
+                let mut picked = None;
+                let mut secondary = None;
+                if nested {
+                    for (index, member) in group.members.iter().enumerate() {
+                        let candidate = group.members.get(index + 1).and_then(|next| {
+                            self.nested_fallback(selected, member, next)
+                                .map(|facts| (index, next, facts))
+                        });
+                        if let Some((index, next, facts)) = candidate {
+                            let scan = self.scan_selector(&facts, health);
+                            if scan.alive {
+                                picked = Some(index);
+                                secondary = self.finish_nested(facts, scan, next, selected, health);
+                                break;
+                            }
+                            continue;
+                        }
+                        if alive(member) {
+                            picked = Some(index);
+                            break;
+                        }
+                    }
+                } else {
+                    picked = group.members.iter().position(|member| alive(member));
                 }
-                Some(picked.map_or_else(|| first.clone(), |picked| group.members[picked].clone()))
+                if let Some(choice) = secondary {
+                    return Some(choice);
+                }
+                Some(MemberChoice::Member(picked.map_or_else(
+                    || first.clone(),
+                    |picked| group.members[picked].clone(),
+                )))
             }
             GroupKind::LoadBalance => {
                 let alive: Vec<&String> = group
@@ -3035,48 +3141,53 @@ impl EngineState {
                 let index = self.balance_index(canonical, Rotation::Shared, advance);
                 members
                     .get(index % members.len())
-                    .map(|member| (*member).clone())
+                    .map(|member| MemberChoice::Member((*member).clone()))
             }
         }
     }
 
-    /// In configured order, an unpinned Fallback would pick its first healthy
-    /// member. When that member is a Selector, its reported health is only the
-    /// aggregate of its leaves, so the flow can follow a failed selected leaf
-    /// while a healthy sibling keeps the Selector alive. If a directly pinned
-    /// URL-test follows that Selector, its pinned proxy is the configured
-    /// second choice once the selected leaf reaches this Fallback's own failure
-    /// threshold and that proxy has a current success in both health scopes.
-    /// Only the ordinary application route and its preview qualify; the
-    /// configured chain and both inner selections stay unchanged.
-    fn fallback_nested_secondary(
-        &self,
-        canonical: &str,
-        group: &ProxyGroup,
-        picked: usize,
-        purpose: RoutePurpose,
-        health: HealthView<'_>,
-        selected: &Selections,
-    ) -> Option<String> {
-        if !matches!(purpose, RoutePurpose::Application | RoutePurpose::Preview)
-            || !self.ordinary_daemon()
-            || selected.preference(canonical, group).is_some()
-        {
-            return None;
+    /// Resolve a configured group reference without `find_group`'s linear
+    /// fallback for unknown spellings.
+    fn configured_group<'a>(&'a self, name: &str) -> Option<(&'a str, &'a ProxyGroup)> {
+        if let Some((canonical, group)) = self.groups.get_key_value(name) {
+            return Some((canonical.as_str(), group));
         }
-        let selector = &group.members[picked];
-        let (selector, selector_group) = self.find_group(selector)?;
-        let url_test = group.members.get(picked + 1)?;
-        let (url_test, url_test_group) = self.find_group(url_test)?;
+        let canonical = self.member_aliases.get(name)?;
+        self.groups
+            .get_key_value(canonical)
+            .map(|(canonical, group)| (canonical.as_str(), group))
+    }
+
+    /// In configured order, an unpinned Fallback would pick its first healthy
+    /// member. When that member is a pure proxy Selector, its reported health
+    /// is only the aggregate of its leaves, so the flow can follow a failed
+    /// selected leaf while a healthy sibling keeps the Selector alive. If a
+    /// directly pinned pure proxy URL-test follows immediately, its pinned
+    /// proxy is the configured second choice once the selected leaf reaches
+    /// this Fallback's own failure threshold and that proxy has a current
+    /// success in both health scopes. Only the ordinary application route and
+    /// its preview qualify; unused siblings, mixed shapes and a stale
+    /// generation keep the original member.
+    fn nested_fallback<'a>(
+        &'a self,
+        selected: &Selections,
+        selector_name: &str,
+        url_test_name: &str,
+    ) -> Option<NestedFallback<'a>> {
+        let (selector, selector_group) = self.configured_group(selector_name)?;
         if selector_group.kind != GroupKind::Select
-            || url_test_group.kind != GroupKind::UrlTest
             || !self.direct_selectors.contains(selector)
             || self.implicit_global_member(selector, selected).is_some()
         {
             return None;
         }
-        let url_test_health = self.group_health_view(url_test, url_test_group);
-        if !url_test_health.group.is_some_and(|plan| plan.scoped_backup) {
+        let (url_test, url_test_group) = self.configured_group(url_test_name)?;
+        if url_test_group.kind != GroupKind::UrlTest
+            || !self
+                .group_health
+                .get(url_test)
+                .is_some_and(|plan| plan.scoped_backup)
+        {
             return None;
         }
         let pinned = selected.fixed(url_test)?;
@@ -3089,32 +3200,111 @@ impl EngineState {
         if matches!(
             selected_outbound,
             ProxyOutbound::Direct | ProxyOutbound::Reject
-        ) || selected_leaf.eq_ignore_ascii_case(pinned)
+        ) || selected_leaf == pinned
         {
             return None;
         }
-        let observations = self.outbound_observations(selected_leaf, health);
-        if observations.status(selected_leaf).0 < health.max_failed_times {
+        // Identical definitions share one physical endpoint. Provider leaves
+        // have no entry here, so only compare when both are configured.
+        if let (Some(selected), Some(pinned_config)) = (
+            self.config.outbounds.get(selected_leaf),
+            self.config.outbounds.get(pinned),
+        ) && selected == pinned_config
+        {
             return None;
         }
-        let fallback_observations = self.outbound_observations(pinned, health);
-        let url_test_observations = self.outbound_observations(pinned, url_test_health);
-        let (failures, delay) = fallback_observations.status(pinned);
+        Some(NestedFallback {
+            selector,
+            selector_group,
+            url_test,
+            url_test_group,
+            pinned,
+            pinned_outbound,
+            selected_leaf,
+        })
+    }
+
+    /// The existing aggregate pass, plus the selected and pinned leaf statuses
+    /// it happens to read. Missing entries are supplemented by the caller.
+    fn scan_selector(&self, nested: &NestedFallback<'_>, health: HealthView<'_>) -> SelectorScan {
+        self.activate_group(nested.selector);
+        let mut scan = SelectorScan::default();
+        for member in &nested.selector_group.members {
+            let Some((canonical, _)) = self.find_outbound(member) else {
+                continue;
+            };
+            let observations = self.outbound_observations(canonical, health);
+            let status = observations.status(canonical);
+            if canonical == nested.selected_leaf {
+                scan.selected_leaf = Some(status);
+            }
+            if canonical == nested.pinned {
+                scan.pinned = Some(status);
+            }
+            if status.0 < health.max_failed_times {
+                scan.alive = true;
+                break;
+            }
+        }
+        scan
+    }
+
+    /// Commit the verified URL-test and its pinned leaf as one decision.
+    fn finish_nested<'a>(
+        &'a self,
+        nested: NestedFallback<'a>,
+        scan: SelectorScan,
+        member: &str,
+        selected: &Selections,
+        health: HealthView<'_>,
+    ) -> Option<MemberChoice<'a>> {
+        let selected_status = match scan.selected_leaf {
+            Some(status) => status,
+            None => self
+                .outbound_observations(nested.selected_leaf, health)
+                .status(nested.selected_leaf),
+        };
+        if selected_status.0 < health.max_failed_times {
+            return None;
+        }
+        let fallback_observations = self.outbound_observations(nested.pinned, health);
+        let (failures, delay) = match scan.pinned {
+            Some(status) => status,
+            None => fallback_observations.status(nested.pinned),
+        };
         if delay.is_none() || failures >= health.max_failed_times {
             return None;
         }
+        let url_test_health = self.group_health_view(nested.url_test, nested.url_test_group);
+        let url_test_observations = self.outbound_observations(nested.pinned, url_test_health);
         // Both scopes may share one store; keep that read and check both limits.
         if std::ptr::eq(fallback_observations, url_test_observations) {
             if failures >= url_test_health.max_failed_times {
                 return None;
             }
         } else {
-            let (failures, delay) = url_test_observations.status(pinned);
+            let (failures, delay) = url_test_observations.status(nested.pinned);
             if delay.is_none() || failures >= url_test_health.max_failed_times {
                 return None;
             }
         }
-        Some(group.members[picked + 1].clone())
+        // A retired generation or a changed selection must keep the old member.
+        if !self.secondary_generation_current(selected) {
+            return None;
+        }
+        Some(MemberChoice::Secondary {
+            member: member.to_owned(),
+            url_test: nested.url_test,
+            leaf: nested.pinned,
+            outbound: nested.pinned_outbound,
+        })
+    }
+
+    fn secondary_generation_current(&self, selected: &Selections) -> bool {
+        let Ok(active) = self.generation_active.try_read() else {
+            return false;
+        };
+        *active && self.group_selection.load().revision == selected.revision
     }
 
     fn balance_index(&self, canonical: &str, rotation: Rotation, advance: bool) -> usize {
