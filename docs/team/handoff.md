@@ -2,10 +2,10 @@
 
 ## Current checkpoint · 2026-12-26
 
-Linux `v0.2.9` (`e89eb9c`, Arch `0.2.9-1`) is published, installed and serving.
-The release is Latest with nine assets, and the candidate CI, Android and Linux
-cross-build workflows and the master Release, Android and Linux cross-build
-workflows passed. Keep the [board](board.toml) and handoff local.
+Linux `v0.2.10` (`470642b`, Arch `0.2.10-1`) is published, installed and serving.
+The release is Latest with nine assets, and the candidate CI, Linux and Android
+workflows and the master Release, Linux and Android workflows passed. Keep the
+[board](board.toml) and handoff local.
 
 ### Android 14 minimum
 
@@ -305,6 +305,97 @@ The early window showed 2 and 10 changes, and this warm window shows 0 and 1
 like the warm `v0.2.8` window. A 20-second cadence can miss short round trips,
 so the data cannot prove that the protection engaged, that the release caused
 a selection difference, or that the public IP or browsing experience improved.
+
+## Startup model and provisional ranking
+
+XUD-113 reconciled the installed early observations with the selection model.
+Each of the 159 histories matched a unique provider sequence, and the
+corrected replay showed four provider sources refreshing in batches that
+trigger two legitimate health promotions. The early model counts 11 VMess,
+1 VLESS and 19 Hysteria2, and both segment timings remain compatible. The model
+cannot prove the trigger moment, historical exit identity or site benefit, and
+the startup policy is unchanged.
+
+XUD-114 reproduced a short-lived switch on `v0.2.9` in a controlled local
+group. A saved member reached its two-failure threshold, and while the fourth
+probe was pending a new flow and the preview chose the faster latest member.
+Both chose the better median member when the round completed about 4.6 s later,
+with one delivery each and no retry. XUD-120 then aligned the provisional
+ranking with the completed-probe short median for eligible ordinary Linux
+URLTest application TCP, preview and the corresponding UDP/443 HTTP reference,
+and XUD-130 keeps the winner borrowed and copies its name once. Raw history,
+UDP-specific ordering, manual choices, confirmed backups, ordinary promotions
+and startup policy are unchanged.
+
+In XUD-126 on `v0.2.9`, the application UDP/443 path chose C while a probe was
+pending and B after the round finished. The original per-probe delays were only
+partially retained. XUD-131 repeated the check independently on `cf628b4` with
+three new associations and saw A to B to B. The first health failure kept A,
+the second reached the threshold while the pending member was still waiting and
+selected B directly, and B remained after the round completed, with C's latest
+raw 3 ms still visible. Local rejection of every datagram proves routing only.
+XUD-131 used the same optimized program as XUD-132, though the two experiments
+are not a same-input replay.
+
+XUD-132 replayed the TCP side on the final artifact. After one failure, only
+the group preview was checked and showed A, and no application TCP flow was
+sent at that point. After the second failure, the preview and two new TCP flows
+chose B, one before the slow probe finished and one after, and both returned
+HTTP 200 in 5.1 and 4.0 ms with one delivery each and no retry. XUD-133 passed
+the exact-tree gates and XUD-125 accepted `cf628b4` and approved version
+preparation only. The author's temporary
+experiments and debug printing were reverted before the checks and commit,
+nothing remains, and they are not acceptance evidence.
+
+## v0.2.10 release and upgrade
+
+XUD-127 prepared `470642b` as a version-only change over `cf628b4`. Four
+metadata files move to 0.2.10, Arch `0.2.10-1` and Android 0.2.10 with version
+code 9, with no dependency change. XUD-128 passed formatting, Clippy and locked
+tests with 1,775 distinct Rust passes, zero failures, 45 ignored, 39 Python
+checks and the existing packaging and eBPF shell checks. After the candidate
+CI, Linux and Android checks passed, the integrator published v0.2.10 at
+`470642b`. All three master workflows ultimately succeeded, all nine assets were
+verified and local master incorporated the product at `4886485`.
+
+XUD-134 upgraded only the local Arch package from `0.2.9-1` to `0.2.10-1` with
+one transaction and one requested restart after digest and rollback
+verification. Configuration, manual and fixed selections, both capture paths
+and dual-stack routes were preserved, and no rollback was needed.
+
+## Observations after v0.2.10
+
+### Selection windows
+
+XUD-137 collected one early and one steady passive window on `v0.2.10`. Each
+used 31 rounds at 20-second intervals over about 600 s. The early window began
+141 seconds after restart. Its shape-matched unpinned 36-member browsing
+candidate changed once, and there were 6 changes in total across the 11 URLTest
+groups, against 2 and 10 in the earlier `v0.2.9` early window. An analysis index
+error left its UDP deltas and dwell segments unknown, and they are not recorded
+as zero.
+
+The steady window began 13 minutes 40 seconds after restart. The browsing
+candidate stayed on the same Hysteria2 member, with no A then B then A in the
+global sampling, and its group changed 0 times while there were 3 changes in
+total across the 11 groups, against 0 and 1 in the warm `v0.2.9` window. Pin and
+membership did not change. Two changes coincided with the original member
+failing twice and one with a faster candidate appearing, and the cause cannot be
+proven. `firstReplies` rose by 35, `quicStalls` and `setupFailures` each rose by
+3, and `relayFailures` and `unansweredInitials` showed no delta. A setup failure
+precedes session establishment. A QUIC stall follows a first reply, which may
+predate the window. These are distinct events, but multiple attempts or sessions
+may belong to one user activity. The two increases cannot be added to count
+failed requests or pages, or attributed to a site or release.
+A 20-second cadence has blind spots, and one window cannot prove long-term
+behavior or the actual public IP.
+
+### Browser retest
+
+XUD-138 ran one standard headless retest visit per site with a fresh temporary
+profile. Both stopped at verification gates with no ordinary content, and each
+window observed only one protocol path. The retest cannot establish node
+identity, cross-protocol consistency or a browsing benefit.
 
 ## Other roadmap items
 
