@@ -245,6 +245,21 @@ impl HealthState {
         resolve_selected(selection, members).and_then(|index| members.get(index))
     }
 
+    /// The saved automatic winner through its recorded index and original
+    /// name. Contention, a missing index and a name mismatch are rejected;
+    /// this never falls back to a linear search.
+    pub(crate) fn selected_indexed<'a>(
+        &self,
+        group: &str,
+        members: &'a [String],
+    ) -> Option<(usize, &'a String)> {
+        let selected = self.selected.try_read().ok()?;
+        let selection = selected.get(group)?;
+        let index = selection.index?;
+        let member = members.get(index)?;
+        (member.as_str() == selection.name.as_str()).then_some((index, member))
+    }
+
     /// Carry forward group-specific observations for surviving probe targets.
     pub(crate) fn inherit_entries(&self, previous: &Self, keep: impl Fn(&str) -> bool) {
         let entries = read_lock(&previous.entries);

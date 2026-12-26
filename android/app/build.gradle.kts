@@ -23,8 +23,8 @@ android {
         applicationId = "io.xudao.android"
         minSdk = 34
         targetSdk = 36
-        versionCode = 11
-        versionName = "0.2.12"
+        versionCode = 12
+        versionName = "0.2.13"
     }
 
     // AndroidX also ships native code. Only advertise ABIs with a matching engine.

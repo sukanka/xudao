@@ -291,6 +291,18 @@ impl EngineState {
         self.shared.udp_epoch.elapsed().as_millis() as i64
     }
 
+    /// Read-only check for the condition that lets application UDP alignment
+    /// prefer another leaf. The planner is not run and no UDP state is modified.
+    pub(super) fn udp_alignment_conflict(&self, name: &str) -> bool {
+        self.find_runtime(name).is_some_and(|(_, leaf)| {
+            !matches!(leaf.proxy, ProxyOutbound::Direct | ProxyOutbound::Reject)
+                && leaf
+                    .udp
+                    .as_ref()
+                    .is_some_and(|health| health.repeatedly_failing(self.udp_now()))
+        })
+    }
+
     /// Check the actual application UDP winner without activating probes, taking
     /// a rotation, or publishing a preference that could outlive the cooldown.
     pub(super) fn udp_alternative<'a>(
