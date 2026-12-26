@@ -1,0 +1,90 @@
+version = 1
+
+# Each owner names the responsible role. Status is one of proposed, ready,
+# in_progress, blocked or done. A blocked task can describe its blocker in `blocker`.
+
+[[tasks]]
+id = "XUD-001"
+title = "Prioritize the next xudao iteration"
+owner = "pm"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Compare open needs, recommend a small first delivery and define its acceptance criteria."
+result = "Ranked Android runtime qualification ahead of arm64 benchmarks and a Quick Settings tile. Flagged screenshots and force-stop on rejected targets for offline testing."
+
+[[tasks]]
+id = "XUD-002"
+title = "Review Android qualification boundaries"
+owner = "architect"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Identify current CI coverage, missing device evidence and any required design changes."
+result = "CI checks three ABIs at build time and runs API 24/34 x86_64 emulators without measuring page size. Read-only preflight needs no service or JNI change. Signed APK checks on 16 KB and 4 KB systems remain open."
+
+[[tasks]]
+id = "XUD-003"
+title = "Identify a testable gap in Android instrumentation"
+owner = "dev"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Trace checks before installation and identify a change testable with fake adb."
+result = "android_instrumentation.sh checks emulator identity and a numeric SDK. CI checks the expected API and ABI. Proposed an opt-in API 35/36 arm64 check for 16384-byte pages and enforcing SELinux before installation."
+
+[[tasks]]
+id = "XUD-004"
+title = "Establish an Android host test baseline"
+owner = "qa"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Run the offline smoke unit tests and check the ELF verifier against positive and negative samples."
+result = "All 10 tests passed. The verifier accepted a 16 KB aligned AArch64 sample and rejected both a 4 KB aligned sample and an object without PT_LOAD segments."
+
+[[tasks]]
+id = "XUD-005"
+title = "Review kickoff findings and scope the next work"
+owner = "lead"
+status = "done"
+depends_on = ["XUD-001", "XUD-002", "XUD-003", "XUD-004"]
+write_scopes = []
+acceptance = "Review the four reports and separate implementation from independent verification."
+result = "Confirmed role responsibilities and proposed a focused smoke script fix followed by independent QA. No product change was scheduled."
+
+[[tasks]]
+id = "XUD-006"
+title = "Reproduce actions after Android preflight rejection"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-001", "XUD-004"]
+write_scopes = []
+acceptance = "Simulate an API mismatch in android_smoke.main and record exit status and attempted actions offline."
+result = "With API 34 expected and 35 reported, main returned 1 and skipped installation but attempted one screenshot and one force-stop. All effects were mocked."
+
+[[tasks]]
+id = "XUD-007"
+title = "Keep Android smoke preflight read-only on rejection"
+owner = "dev"
+status = "proposed"
+depends_on = ["XUD-005", "XUD-006"]
+write_scopes = [".github/scripts/android_smoke.py", ".github/scripts/test_android_smoke.py"]
+acceptance = """\
+Test main offline with fake adb and a stub HTTP server. Reject API, ABI, emulator identity \
+or SELinux mismatches with a nonzero exit and no install, density change, screenshot or \
+force-stop. Preserve API 24/34 x86_64 success and cleanup for the app installed by the run. \
+Submit the commit for independent QA."""
+
+[[tasks]]
+id = "XUD-008"
+title = "Verify Android preflight rejection and normal cleanup"
+owner = "qa"
+status = "proposed"
+depends_on = ["XUD-007"]
+write_scopes = []
+acceptance = """\
+In a fresh worktree at the XUD-007 commit, run python3 -B -m unittest discover -s .github/scripts -p 'test_android_*.py'. \
+Independently simulate two emulators with API 34 expected. For API 35, verify nonzero exit, \
+read-only checks and zero screenshots. For API 34, verify final force-stop after a successful install. \
+Report the commit, test results and observed calls to the lead before integration."""
