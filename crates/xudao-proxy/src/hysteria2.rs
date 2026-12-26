@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use rsteria2::{Config, DuplexStream, HysteriaClient};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::OnceCell;
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::BoxedStream;
 use crate::dialer::Dialer;
@@ -22,6 +22,8 @@ use crate::udp::{UdpSender, UdpSession};
 
 const TCP_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 const UDP_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+// A suspicious flow re-reads the cached session at most once per second.
+const SESSION_TICK: Duration = Duration::from_secs(1);
 
 fn check_socket_policy(dialer: &Dialer) -> Result<()> {
     if dialer.permits(xudao_common::net::SocketPath::Hysteria2) {
@@ -53,6 +55,8 @@ struct ClientCache {
 struct ClientSlot {
     dialer: Dialer,
     result: OnceCell<std::result::Result<HysteriaClient, ConnectFailure>>,
+    // One earlier fast-open submission on this connection, if any.
+    last_submission: Mutex<Option<Submission>>,
 }
 
 impl ClientSlot {
@@ -63,6 +67,45 @@ impl ClientSlot {
             Some(Err(_)) => false,
         }
     }
+
+    fn submission(&self) -> Option<Submission> {
+        *self
+            .last_submission
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+/// Pre-open counters for one application submission on the cached session.
+///
+/// The handle is opaque and only meaningful for the outbound that produced it.
+/// It never owns, opens or replaces a session, and is dropped with its flow.
+pub struct Hysteria2Session {
+    slot: Arc<ClientSlot>,
+    udp_tx: u64,
+    udp_rx: u64,
+    stream: u64,
+    ping: u64,
+    immediate_ack: u64,
+    mtu_probes: u64,
+}
+
+// Counters are framed work, not bytes that reached the peer. `udp_rx` counts
+// datagrams before authentication, so any inbound progress vetoes a silence.
+#[derive(Clone, Copy)]
+struct Submission {
+    started: Instant,
+    udp_tx: u64,
+    udp_rx: u64,
+    stream: u64,
+}
+
+enum Observation {
+    /// Inbound progress, another slot, a closed session or counters that moved
+    /// backwards: the silence is no longer trustworthy.
+    Progress,
+    /// The same open slot with no inbound datagram since the snapshot.
+    Silent { framed: bool },
 }
 
 #[derive(Default)]
@@ -224,6 +267,139 @@ impl Hysteria2Outbound {
         .await
         .map_err(|_| ProxyError::Timeout("hysteria2: UDP session timed out".to_string()))?
     }
+
+    /// Sample the cached authenticated session before opening an application
+    /// stream. Returns `None` for a cold handshake, an unusable slot or another
+    /// dialer context, so the ordinary setup path stays untouched. Never creates
+    /// a slot, opens a stream or sends application data.
+    pub fn session(&self, dialer: &Dialer) -> Option<Hysteria2Session> {
+        let slot = self.shared.cached(dialer)?;
+        let stats = slot.result.get()?.as_ref().ok()?.connection().stats();
+        Some(Hysteria2Session {
+            slot,
+            udp_tx: stats.udp_tx.datagrams,
+            udp_rx: stats.udp_rx.datagrams,
+            stream: stats.frame_tx.stream,
+            ping: stats.frame_tx.ping,
+            immediate_ack: stats.frame_tx.immediate_ack,
+            mtu_probes: stats.path.sent_plpmtud_probes,
+        })
+    }
+
+    /// Whether this submission follows a same-session submission that stayed
+    /// without inbound progress for at least `minimum`.
+    ///
+    /// The earlier submission must already have queued both a STREAM frame and a
+    /// datagram while receiving none. A cold, replaced or closed slot never
+    /// qualifies, and counters that moved backwards are rejected.
+    pub fn silent_since(
+        &self,
+        session: &Hysteria2Session,
+        now: Instant,
+        minimum: Duration,
+    ) -> bool {
+        if !self.shared.is_current(&session.slot) || !session.slot.reusable() {
+            return false;
+        }
+        let Some(previous) = session.slot.submission() else {
+            return false;
+        };
+        now.saturating_duration_since(previous.started) >= minimum
+            && session.udp_rx == previous.udp_rx
+            && session.udp_tx > previous.udp_tx
+            && session.stream > previous.stream
+    }
+
+    /// Remember a successful fast-open submission for later flows on the same
+    /// slot. A cold handshake, a failed open and an internal replacement are
+    /// ignored. Only new inbound data starts a new sequence, so concurrent
+    /// submissions keep the earliest silence origin.
+    pub fn note_submission(&self, session: &Hysteria2Session) {
+        if !self.shared.is_current(&session.slot) || !session.slot.reusable() {
+            return;
+        }
+        let mut previous = session
+            .slot
+            .last_submission
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if previous.is_some_and(|previous| previous.udp_rx >= session.udp_rx) {
+            return;
+        }
+        *previous = Some(Submission {
+            started: Instant::now(),
+            udp_tx: session.udp_tx,
+            udp_rx: session.udp_rx,
+            stream: session.stream,
+        });
+    }
+
+    /// Hold a later flow off this session for the remaining stall window.
+    ///
+    /// Re-reads the same slot at most once per second. Returns `None` as soon as
+    /// it shows inbound progress, closes or is replaced, and `Some(framed)` when
+    /// the window elapses, where `framed` reports queued framing moves. The
+    /// caller's pending setup is never polled here.
+    pub async fn hold_silent(&self, session: &Hysteria2Session, until: Instant) -> Option<bool> {
+        let mut framed = false;
+        loop {
+            let now = Instant::now();
+            if now >= until {
+                return Some(framed);
+            }
+            sleep_until((now + SESSION_TICK).min(until)).await;
+            let expired = Instant::now() >= until;
+            match self.observe(session) {
+                // An untrustworthy final read rejects the whole window.
+                Observation::Progress if expired => return Some(false),
+                Observation::Progress => return None,
+                Observation::Silent { framed: current } => framed = current,
+            }
+        }
+    }
+
+    /// One bounded re-read of the same session. Any inbound datagram or
+    /// untrustworthy counter releases the flow.
+    fn observe(&self, session: &Hysteria2Session) -> Observation {
+        let Some(slot) = self
+            .shared
+            .current()
+            .filter(|slot| Arc::ptr_eq(slot, &session.slot))
+        else {
+            return Observation::Progress;
+        };
+        if !slot.reusable() {
+            return Observation::Progress;
+        }
+        let Some(client) = slot.result.get().and_then(|result| result.as_ref().ok()) else {
+            return Observation::Progress;
+        };
+        let stats = client.connection().stats();
+        if stats.udp_rx.datagrams != session.udp_rx {
+            return Observation::Progress;
+        }
+        // Counter movement backwards is not evidence of continuing framing.
+        let (Some(udp_tx), Some(stream), Some(ping), Some(ack), Some(mtu)) = (
+            stats.udp_tx.datagrams.checked_sub(session.udp_tx),
+            stats.frame_tx.stream.checked_sub(session.stream),
+            stats.frame_tx.ping.checked_sub(session.ping),
+            stats
+                .frame_tx
+                .immediate_ack
+                .checked_sub(session.immediate_ack),
+            stats
+                .path
+                .sent_plpmtud_probes
+                .checked_sub(session.mtu_probes),
+        ) else {
+            return Observation::Progress;
+        };
+        // Path MTU probes are PING packets, so ignore their share of PING and
+        // IMMEDIATE_ACK frames and count only transport-initiated framing.
+        Observation::Silent {
+            framed: udp_tx > 0 && (stream > 0 || ping > mtu || ack > mtu),
+        }
+    }
 }
 
 impl SharedClient {
@@ -257,10 +433,30 @@ impl SharedClient {
             let slot = Arc::new(ClientSlot {
                 dialer: dialer.clone(),
                 result: OnceCell::new(),
+                last_submission: Mutex::new(None),
             });
             cache.slots.push(Arc::downgrade(&slot));
             slot
         })
+    }
+
+    fn current(&self) -> Option<Arc<ClientSlot>> {
+        self.cache().current.as_ref().map(Arc::clone)
+    }
+
+    fn is_current(&self, slot: &Arc<ClientSlot>) -> bool {
+        self.current()
+            .is_some_and(|current| Arc::ptr_eq(&current, slot))
+    }
+
+    /// The cached slot usable by this dialer, whether or not it authenticated.
+    fn cached(&self, dialer: &Dialer) -> Option<Arc<ClientSlot>> {
+        let cache = self.cache();
+        let slot = cache
+            .current
+            .as_ref()
+            .filter(|slot| slot.dialer.shares_context(dialer) && slot.reusable())?;
+        Some(Arc::clone(slot))
     }
 
     async fn client<'a>(&self, slot: &'a Arc<ClientSlot>) -> Result<&'a HysteriaClient> {

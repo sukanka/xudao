@@ -217,6 +217,19 @@ impl<'a> Retry<'a> {
         })
     }
 
+    /// The ordinary ordered backup, only when it also has a current successful
+    /// measurement. Deferring a live primary needs a measured healthy exit.
+    fn measured_backup(&self, primary: &str) -> Option<Backup<'a>> {
+        let backup = self.backup(primary)?;
+        let health = self.state.group_health_view(self.name, self.group);
+        let measured = self
+            .state
+            .outbound_observations(backup.name, health)
+            .url_test_delay(backup.name)
+            .is_some();
+        measured.then_some(backup)
+    }
+
     pub(super) fn observe(
         self,
         backup: Backup<'a>,
@@ -336,21 +349,88 @@ pub(super) enum Attempt<'a, T> {
     Retry(Backup<'a>),
 }
 
+/// Ordinary setup attempt. Focused tests use this shape for paths that have no
+/// cached Hysteria2 session.
+#[cfg(test)]
 pub(super) async fn attempt<'a, T>(
     retry: Option<Retry<'a>>,
     primary: &str,
+    connect: impl Future<Output = xudao_proxy::Result<T>>,
+) -> xudao_proxy::Result<Attempt<'a, T>> {
+    attempt_with_session(
+        retry,
+        primary,
+        Instant::now() + OUTBOUND_SETUP_TIMEOUT,
+        None,
+        connect,
+    )
+    .await
+}
+
+/// Setup attempt that may defer one eligible first hop off a cached session.
+pub(super) async fn attempt_with_session<'a, T>(
+    retry: Option<Retry<'a>>,
+    primary: &str,
+    deadline: Instant,
+    session: Option<(&Hysteria2Outbound, &Dialer)>,
     connect: impl Future<Output = xudao_proxy::Result<T>>,
 ) -> xudao_proxy::Result<Attempt<'a, T>> {
     let Some(retry) = retry else {
         return connect.await.map(Attempt::Connected);
     };
     tokio::pin!(connect);
-    let result = match tokio::time::timeout(STALL, &mut connect).await {
-        Ok(result) => result,
-        // Timing out a borrow leaves the original setup intact if there is no backup.
-        Err(_) => match retry.backup(primary) {
-            Some(backup) => return Ok(Attempt::Retry(backup)),
-            None => connect.await,
+    // Only a pure-proxy unpinned URLTest first hop may become or use a silence
+    // origin; fallback and pinned flows keep the ordinary path and leave no
+    // record for other automatic flows.
+    let session = if retry.group.kind == GroupKind::UrlTest {
+        session.and_then(|(settings, dialer)| {
+            settings.session(dialer).map(|session| (settings, session))
+        })
+    } else {
+        None
+    };
+    let t1 = Instant::now();
+    // A later flow may wait out the existing stall window instead of handing
+    // bytes to a cached session that stayed silent since its last submission.
+    // Everything else keeps the ordinary path below unchanged.
+    let guarded = match session.as_ref() {
+        Some((settings, session))
+            if deadline.saturating_duration_since(t1) >= STALL
+                && settings.silent_since(session, t1, STALL)
+                && retry.measured_backup(primary).is_some() =>
+        {
+            Some((*settings, session))
+        }
+        _ => None,
+    };
+    let result = match guarded {
+        Some((settings, session)) => {
+            let stall_at = t1 + STALL;
+            match settings.hold_silent(session, stall_at).await {
+                // The cached session moved: release the untouched setup with
+                // only the window that is left.
+                None => match tokio::time::timeout_at(stall_at, &mut connect).await {
+                    Ok(result) => result,
+                    Err(_) => match retry.backup(primary) {
+                        Some(backup) => return Ok(Attempt::Retry(backup)),
+                        None => connect.await,
+                    },
+                },
+                // The window elapsed. Only continuing framing and a still
+                // allowed measured backup may take the existing retry.
+                Some(framed) => match framed.then(|| retry.measured_backup(primary)).flatten() {
+                    Some(backup) => return Ok(Attempt::Retry(backup)),
+                    None => connect.await,
+                },
+            }
+        }
+        None => match tokio::time::timeout(STALL, &mut connect).await {
+            Ok(result) => result,
+            // Timing out a borrow leaves the original setup intact if there is no backup.
+            Err(_) => match retry.backup(primary) {
+                Some(backup) => return Ok(Attempt::Retry(backup)),
+                None => connect.await,
+            },
         },
     };
     if let Err(error) = &result
@@ -359,7 +439,16 @@ pub(super) async fn attempt<'a, T>(
     {
         return Ok(Attempt::Retry(backup));
     }
-    result.map(Attempt::Connected)
+    match result {
+        Ok(remote) => {
+            // Record the pre-open counters only after the stream opened.
+            if let Some((settings, session)) = session.as_ref() {
+                settings.note_submission(session);
+            }
+            Ok(Attempt::Connected(remote))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(test)]
