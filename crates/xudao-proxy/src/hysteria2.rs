@@ -80,6 +80,7 @@ impl ClientSlot {
 ///
 /// The handle is opaque and only meaningful for the outbound that produced it.
 /// It never owns, opens or replaces a session, and is dropped with its flow.
+#[derive(Clone)]
 pub struct Hysteria2Session {
     slot: Arc<ClientSlot>,
     udp_tx: u64,
@@ -336,25 +337,34 @@ impl Hysteria2Outbound {
 
     /// Hold a later flow off this session for the remaining stall window.
     ///
-    /// Re-reads the same slot at most once per second. Returns `None` as soon as
-    /// it shows inbound progress, closes or is replaced, and `Some(framed)` when
-    /// the window elapses, where `framed` reports queued framing moves. The
-    /// caller's pending setup is never polled here.
+    /// Re-reads the same slot at most once per second and returns `None` as soon
+    /// as it shows inbound progress, closes or is replaced before the window
+    /// ends. Once the window has really ended, one fresh read decides the
+    /// window; any uncertainty there denies it. The caller's pending setup is
+    /// never polled here.
     pub async fn hold_silent(&self, session: &Hysteria2Session, until: Instant) -> Option<bool> {
-        let mut framed = false;
         loop {
             let now = Instant::now();
             if now >= until {
-                return Some(framed);
+                // Decide only on a read taken after the window has ended.
+                return Some(self.settled(session));
             }
             sleep_until((now + SESSION_TICK).min(until)).await;
-            let expired = Instant::now() >= until;
-            match self.observe(session) {
-                // An untrustworthy final read rejects the whole window.
-                Observation::Progress if expired => return Some(false),
-                Observation::Progress => return None,
-                Observation::Silent { framed: current } => framed = current,
+            if Instant::now() >= until {
+                return Some(self.settled(session));
             }
+            match self.observe(session) {
+                Observation::Progress => return None,
+                Observation::Silent { .. } => {}
+            }
+        }
+    }
+
+    /// Fresh end-of-window read; any uncertainty denies the whole window.
+    fn settled(&self, session: &Hysteria2Session) -> bool {
+        match self.observe(session) {
+            Observation::Silent { framed } => framed,
+            Observation::Progress => false,
         }
     }
 
