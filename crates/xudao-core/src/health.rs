@@ -158,6 +158,11 @@ impl HealthState {
 
     /// Rank only the current run of successes. A failed latest probe has no rank.
     pub(crate) fn url_test_delay(&self, name: &str) -> Option<u32> {
+        self.url_test_candidate_delay(name, None)
+    }
+
+    /// Check promotion and rank under one read lock on the same leaf's history.
+    pub(crate) fn url_test_candidate_delay(&self, name: &str, current: Option<u32>) -> Option<u32> {
         let entries = read_lock(&self.entries);
         let mut delays = entries
             .get(name)?
@@ -166,7 +171,13 @@ impl HealthState {
             .rev()
             .map_while(|probe| probe.delay);
         let latest = delays.next()?;
-        if let Some(previous) = delays.next()
+        let previous = delays.next();
+        if let Some(limit) = current
+            && (latest >= limit || previous.is_none_or(|delay| delay >= limit))
+        {
+            return None;
+        }
+        if let Some(previous) = previous
             && let Some(older) = delays.next()
         {
             let mut window = [latest, previous, older];
@@ -345,6 +356,24 @@ mod tests {
             state.record("proxy", probe);
             assert_eq!(state.url_test_delay("proxy"), rank);
             assert_eq!(state.status("proxy").1, probe);
+        }
+    }
+
+    #[test]
+    fn url_test_promotion_requires_both_latest_raw_delays_below_the_winner() {
+        let state = HealthState::new();
+        for (probe, rank) in [
+            (Some(10), None),
+            (Some(20), Some(20)),
+            (Some(100), None), // The median is 20, but the latest sample ties.
+            (Some(5), None),   // The previous sample still ties.
+            (Some(10), Some(10)),
+            (None, None),
+            (Some(5), None),
+            (Some(20), Some(20)),
+        ] {
+            state.record("proxy", probe);
+            assert_eq!(state.url_test_candidate_delay("proxy", Some(100)), rank);
         }
     }
 

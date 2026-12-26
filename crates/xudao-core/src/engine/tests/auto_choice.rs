@@ -111,6 +111,143 @@ fn url_test_refresh_ignores_a_spike_and_a_dip_but_tracks_sustained_changes() {
 }
 
 #[test]
+fn url_test_ignores_alternating_delays_and_isolated_recoveries() {
+    let switches = |probes: [Option<u32>; 8]| {
+        let mut config = Config::default();
+        let mut auto = group("auto", GroupKind::UrlTest);
+        auto.tolerance_ms = Some(100);
+        auto.max_failed_times = Some(2);
+        config.groups.insert("auto".into(), auto);
+        let engine = Engine::new(config).unwrap();
+        let state = engine.current();
+        let round = |delay| {
+            engine.health().record(DIRECT, Some(180));
+            engine.health().record(REJECT, delay);
+            state.refresh_url_test("auto");
+            engine.health().selected("auto").unwrap()
+        };
+        for _ in 0..3 {
+            assert_eq!(round(Some(320)), DIRECT);
+        }
+        let mut previous = DIRECT.to_owned();
+        let mut count = 0;
+        for probe in probes {
+            let winner = round(probe);
+            if winner != previous {
+                count += 1;
+            }
+            previous = winner;
+        }
+        count
+    };
+    let alternating = [50, 320, 50, 320, 50, 320, 50, 320].map(Some);
+    let recoveries = [None, None, Some(50), None, None, Some(50), None, None];
+    assert_eq!([switches(alternating), switches(recoveries)], [0, 0]);
+}
+
+#[test]
+fn url_test_ranks_all_eligible_challengers_before_switching_application_routes() {
+    let config = xudao_config::parse_mihomo(
+        r#"
+mixed-port: 7890
+proxies:
+  - {name: a, type: socks5, server: 127.0.0.1, port: 1}
+  - {name: b, type: socks5, server: 127.0.0.1, port: 2}
+  - {name: c, type: socks5, server: 127.0.0.1, port: 3}
+  - {name: d, type: socks5, server: 127.0.0.1, port: 4}
+proxy-groups:
+  - {name: auto, type: url-test, proxies: [b, C, d, a], tolerance: 100}
+rules: ['MATCH,auto']
+"#,
+    )
+    .unwrap()
+    .config;
+    let engine = Engine::new(config).unwrap();
+    let state = engine.current();
+    let check = |member: &str, leaf: &str| {
+        state.refresh_url_test("auto");
+        let tcp = state.resolve_flow_route("auto", None).unwrap();
+        let udp = state.resolve_udp_route("auto", None, 443).unwrap();
+        assert_eq!(engine.group_now("auto").as_deref(), Some(member));
+        assert_eq!(tcp.outbound_name, leaf);
+        assert_eq!(udp.outbound_name, leaf);
+    };
+    // A's ranking delay is 180 despite its latest 400 ms sample.
+    for delay in [180, 180, 400] {
+        engine.health().record("a", Some(delay));
+    }
+    engine.health().set_selected("auto", "A");
+    engine.health().record("b", Some(5));
+    check("a", "a");
+    check("a", "a"); // A second refresh is not a second observation.
+
+    // B ranks fastest, but one of its two latest delays equals A's rank.
+    engine.health().record("b", Some(180));
+    engine.health().record("b", Some(5));
+    engine.health().record("c", Some(170));
+    engine.health().record("d", Some(60));
+    check("a", "a");
+    // C and D both rank at 60. Only the ranking delay must beat tolerance.
+    engine.health().record("c", Some(60));
+    engine.health().record("d", Some(60));
+    check("C", "c");
+}
+
+#[test]
+fn url_test_never_combines_samples_across_selected_leaves_or_health_sources() {
+    let mut config = Config::default();
+    config
+        .outbounds
+        .insert("steady".into(), ConfigOutbound::Direct);
+    config.proxy_providers.insert(
+        "sub".into(),
+        proxy_provider(
+            vec![DIRECT.into(), REJECT.into()],
+            HealthCheckConfig {
+                enabled: true,
+                lazy: Some(true),
+                ..Default::default()
+            },
+        ),
+    );
+    config
+        .groups
+        .insert("Pick".into(), group("Pick", GroupKind::Select));
+    config.groups.insert(
+        "auto".into(),
+        ProxyGroup::new(
+            "auto",
+            GroupKind::UrlTest,
+            vec!["Pick".into(), "steady".into()],
+        ),
+    );
+    let engine = Engine::new(config).unwrap();
+    let state = engine.current();
+    let check = |winner: &str| {
+        state.refresh_url_test("auto");
+        assert_eq!(engine.health().selected("auto").as_deref(), Some(winner));
+    };
+    engine.health().set_selected("auto", "removed");
+    engine.health().record("steady", Some(180));
+    check("steady"); // A missing winner allows an immediate replacement.
+
+    let local = &state.group_health["auto"].observations;
+    for name in [DIRECT, REJECT] {
+        engine.health().record(name, Some(5));
+        engine.health().record(name, Some(5));
+        local.record(name, Some(20));
+    }
+    check("steady");
+    engine.select_group("Pick", REJECT).unwrap();
+    local.record(DIRECT, Some(20));
+    check("steady");
+    local.record(REJECT, Some(20));
+    check("Pick");
+    let provider = state.provider_health["sub"].activation.as_ref().unwrap();
+    assert!(!provider.is_active());
+}
+
+#[test]
 fn url_test_keeps_a_missing_choice_only_until_its_failure_threshold() {
     let mut config = Config::default();
     let mut auto = group("auto", GroupKind::UrlTest);
