@@ -20,6 +20,7 @@ class AppStateTest {
         for ((status, shouldAsk) in listOf(
             VpnLifecycleState.STARTING to true,
             VpnLifecycleState.RUNNING to true,
+            VpnLifecycleState.STOPPING to false,
             VpnLifecycleState.STOPPED to false,
             VpnLifecycleState.ERROR to false,
         )) {

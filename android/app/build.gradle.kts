@@ -21,7 +21,7 @@ android {
 
     defaultConfig {
         applicationId = "io.xudao.android"
-        minSdk = 24
+        minSdk = 34
         targetSdk = 36
         versionCode = 6
         versionName = "0.2.7"
@@ -107,7 +107,7 @@ val verifyDebugJni by tasks.registering {
         check(abis.isNotEmpty()) {
             "Missing <abi>/libxudao_android.so in $directory. " +
                 "Pass -PxudaoJniDir=/absolute/path/to/jniLibs or run from the repository root: " +
-                "cargo ndk --platform 24 -t arm64-v8a -o target/android/jniLibs " +
+                "cargo ndk --platform 34 -t arm64-v8a -o target/android/jniLibs " +
                 "build --locked -p xudao-android --features jni"
         }
     }

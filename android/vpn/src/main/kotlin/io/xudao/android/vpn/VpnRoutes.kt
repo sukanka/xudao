@@ -57,7 +57,7 @@ internal object VpnRoutes {
         // Android can grant write access to the app's own per-UID group.
         require(stat.st_mode and OsConstants.S_IWOTH == 0)
         require(stat.st_mode and OsConstants.S_IWGRP == 0 || stat.st_gid == stat.st_uid)
-        // API 24 has no public openat. Pin each parent while opening its child with O_NOFOLLOW.
+        // Pin each parent while opening its child with O_NOFOLLOW.
         ParcelFileDescriptor.dup(fd).use { block(File("/proc/self/fd/${it.fd}")) }
     }
 

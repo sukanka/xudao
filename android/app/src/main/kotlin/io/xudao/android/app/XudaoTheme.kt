@@ -1,6 +1,5 @@
 package io.xudao.android.app
 
-import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -75,7 +74,7 @@ internal fun XudaoTheme(preferences: AppPreferences, content: @Composable () -> 
         AppTheme.LIGHT -> false
         AppTheme.DARK -> true
     }
-    val colors = if (preferences.dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+    val colors = if (preferences.dynamicColor) {
         val context = LocalContext.current
         remember(context, dark) { if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context) }
     } else if (dark) Night else Day

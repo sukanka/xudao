@@ -17,7 +17,7 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        minSdk = 24
+        minSdk = 34
         testInstrumentationRunner = "io.xudao.vpntest.ServiceForwardingTest"
         consumerProguardFiles("consumer-rules.pro")
     }
@@ -80,7 +80,7 @@ val verifyDebugJni by tasks.registering {
         check(abis.isNotEmpty()) {
             "Missing <abi>/libxudao_android.so in $directory. " +
                 "Pass -PxudaoJniDir=/absolute/path/to/jniLibs or run from the repository root: " +
-                "cargo ndk --platform 24 -t x86_64 -o target/android/jniLibs " +
+                "cargo ndk --platform 34 -t x86_64 -o target/android/jniLibs " +
                 "build --locked -p xudao-android --features jni"
         }
     }

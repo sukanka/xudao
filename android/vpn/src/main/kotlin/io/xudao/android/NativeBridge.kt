@@ -1,10 +1,8 @@
 package io.xudao.android
 
-import android.annotation.TargetApi
 import android.net.ConnectivityManager
 import android.net.InetAddresses
 import android.net.VpnService
-import android.os.Build
 import io.xudao.android.vpn.ConnectionOwnerLookup
 import io.xudao.android.vpn.NativeErrorCode
 import io.xudao.android.vpn.VpnManagement
@@ -42,7 +40,7 @@ object NativeBridge {
 
     internal fun registerForForwarding(service: VpnService, ipv4: String, ipv6: String, generation: Long): Boolean =
         register(service, generation) {
-            ConnectionOwnerLookup.forApi(Build.VERSION.SDK_INT) { installOwnerUid(service, ipv4, ipv6) }
+            ConnectionOwnerLookup.installOrNull { installOwnerUid(service, ipv4, ipv6) }
         }
 
     private fun register(service: VpnService, generation: Long, owner: () -> ConnectionOwnerLookup?): Boolean {
@@ -67,7 +65,6 @@ object NativeBridge {
         }
     }
 
-    @TargetApi(Build.VERSION_CODES.Q)
     private fun installOwnerUid(service: VpnService, ipv4: String, ipv6: String): ConnectionOwnerLookup? {
         val context = service.applicationContext
         val addresses = setOf(InetAddresses.parseNumericAddress(ipv4), InetAddresses.parseNumericAddress(ipv6))

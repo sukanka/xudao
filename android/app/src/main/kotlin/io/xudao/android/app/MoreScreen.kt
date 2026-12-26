@@ -1,6 +1,5 @@
 package io.xudao.android.app
 
-import android.os.Build
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -97,12 +96,10 @@ fun MoreScreen(
         item {
             MoreGroup(stringResource(R.string.more_theme)) {
                 ThemePicker(preferences.theme, vm::setTheme)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    MoreToggle(
-                        Icons.Rounded.Palette, stringResource(R.string.more_dynamic_colors),
-                        preferences.dynamicColor, vm::setDynamicColor,
-                    )
-                }
+                MoreToggle(
+                    Icons.Rounded.Palette, stringResource(R.string.more_dynamic_colors),
+                    preferences.dynamicColor, vm::setDynamicColor,
+                )
             }
         }
         item {

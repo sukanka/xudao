@@ -7,7 +7,6 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.graphics.drawable.Icon
-import android.os.Build
 import io.xudao.android.R
 
 /** Ongoing notification with an optional host launcher and an immutable disconnect command. */
@@ -18,7 +17,6 @@ internal object VpnNotifications {
     private const val REQUEST_STOP = 1
 
     fun ensureChannel(context: Context) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         val channel = NotificationChannel(
             CHANNEL_ID,
@@ -39,12 +37,7 @@ internal object VpnNotifications {
             Intent(context, XudaoVpnService::class.java).setAction(XudaoVpnService.ACTION_STOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(context, CHANNEL_ID)
-        } else {
-            @Suppress("DEPRECATION")
-            Notification.Builder(context)
-        }
+        val builder = Notification.Builder(context, CHANNEL_ID)
         context.packageManager.getLaunchIntentForPackage(context.packageName)?.let { launch ->
             builder.setContentIntent(PendingIntent.getActivity(
                 context, REQUEST_OPEN, launch, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,

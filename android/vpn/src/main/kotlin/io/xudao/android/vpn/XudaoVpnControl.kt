@@ -2,7 +2,6 @@ package io.xudao.android.vpn
 
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import io.xudao.android.NativeBridge
 import java.net.Socket
 import java.util.concurrent.CompletableFuture
@@ -133,11 +132,7 @@ object XudaoVpnControl {
                 .putExtra(XudaoVpnService.EXTRA_MODE, request.mode.name)
                 .putStringArrayListExtra(XudaoVpnService.EXTRA_ALLOW, ArrayList(request.allowPackages))
                 .putStringArrayListExtra(XudaoVpnService.EXTRA_DENY, ArrayList(request.denyPackages))
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                app.startForegroundService(intent)
-            } else {
-                app.startService(intent)
-            }
+            app.startForegroundService(intent)
             XudaoVpnStartResult.Started
         } catch (_: RuntimeException) {
             XudaoVpnStartResult.Refused(
