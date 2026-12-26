@@ -2630,6 +2630,8 @@ impl MemberChoice<'_> {
 
 /// Fixed facts for an adjacent `Selector`, pinned `URL-test` pair.
 struct NestedFallback<'a> {
+    fallback: &'a ProxyGroup,
+    picked: usize,
     selector: &'a str,
     selector_group: &'a ProxyGroup,
     url_test: &'a str,
@@ -3099,7 +3101,7 @@ impl EngineState {
                 if nested {
                     for (index, member) in group.members.iter().enumerate() {
                         let candidate = group.members.get(index + 1).and_then(|next| {
-                            self.nested_fallback(selected, member, next)
+                            self.nested_fallback(selected, group, index, member, next)
                                 .map(|facts| (index, next, facts))
                         });
                         if let Some((index, next, facts)) = candidate {
@@ -3172,6 +3174,8 @@ impl EngineState {
     fn nested_fallback<'a>(
         &'a self,
         selected: &Selections,
+        fallback: &'a ProxyGroup,
+        picked: usize,
         selector_name: &str,
         url_test_name: &str,
     ) -> Option<NestedFallback<'a>> {
@@ -3206,6 +3210,8 @@ impl EngineState {
             return None;
         }
         Some(NestedFallback {
+            fallback,
+            picked,
             selector,
             selector_group,
             url_test,
@@ -3274,31 +3280,151 @@ impl EngineState {
             Some(status) => status,
             None => fallback_observations.status(nested.pinned),
         };
-        if delay.is_none() || failures >= health.max_failed_times {
+        let url_test_health = self.group_health_view(nested.url_test, nested.url_test_group);
+        let url_test_observations = self.outbound_observations(nested.pinned, url_test_health);
+        if delay.is_some() && failures < health.max_failed_times {
+            // Both scopes may share one store; keep that read and check both limits.
+            if std::ptr::eq(fallback_observations, url_test_observations) {
+                if failures >= url_test_health.max_failed_times {
+                    return None;
+                }
+            } else {
+                let (failures, delay) = url_test_observations.status(nested.pinned);
+                if delay.is_none() || failures >= url_test_health.max_failed_times {
+                    return None;
+                }
+            }
+            // A retired generation or a changed selection must keep the old member.
+            if !self.secondary_generation_current(selected) {
+                return None;
+            }
+            return Some(MemberChoice::Secondary {
+                member,
+                url_test: nested.url_test,
+                leaf: nested.pinned,
+                outbound: nested.pinned_outbound,
+            });
+        }
+        // The pinned leaf has no usable latest result. Only a strict two-child
+        // fallback whose explicit primary and pinned leaf are both dead may
+        // consider the URL-test's saved automatic winner.
+        if failures < health.max_failed_times {
+            return None;
+        }
+        self.finish_recovered_winner(nested, member, selected, health)
+    }
+
+    /// A failed explicit primary and a pinned leaf that reached both of its
+    /// thresholds may still leave the URL-test's saved automatic winner usable.
+    /// Only the exact two-child application shape qualifies, and the bounded
+    /// reads and identity checks are repeated before commit.
+    fn finish_recovered_winner<'a>(
+        &'a self,
+        nested: NestedFallback<'a>,
+        member: &'a str,
+        selected: &Selections,
+        health: HealthView<'_>,
+    ) -> Option<MemberChoice<'a>> {
+        if nested.picked != 0 || nested.fallback.members.len() != 2 {
+            return None;
+        }
+        // The Selector must carry an explicit saved choice, not a default or
+        // first member.
+        let explicit = selected.fixed(nested.selector)?;
+        let (explicit, _) = self.find_outbound(explicit)?;
+        if explicit != nested.selected_leaf {
             return None;
         }
         let url_test_health = self.group_health_view(nested.url_test, nested.url_test_group);
-        let url_test_observations = self.outbound_observations(nested.pinned, url_test_health);
-        // Both scopes may share one store; keep that read and check both limits.
-        if std::ptr::eq(fallback_observations, url_test_observations) {
-            if failures >= url_test_health.max_failed_times {
-                return None;
-            }
-        } else {
-            let (failures, delay) = url_test_observations.status(nested.pinned);
-            if delay.is_none() || failures >= url_test_health.max_failed_times {
-                return None;
-            }
+        // B must have reached its own threshold in two independent sources.
+        let fallback_source = self.outbound_observations(nested.pinned, health);
+        let url_test_source = self.outbound_observations(nested.pinned, url_test_health);
+        if std::ptr::eq(fallback_source, url_test_source) {
+            return None;
         }
-        // A retired generation or a changed selection must keep the old member.
-        if !self.secondary_generation_current(selected) {
+        let (fallback_failures, fallback_delay) = fallback_source.status(nested.pinned);
+        let (url_test_failures, url_test_delay) = url_test_source.status(nested.pinned);
+        if fallback_delay.is_some()
+            || fallback_failures < health.max_failed_times
+            || url_test_delay.is_some()
+            || url_test_failures < url_test_health.max_failed_times
+        {
+            return None;
+        }
+        // Only the URL-test's already saved automatic winner qualifies.
+        let members = &nested.url_test_group.members;
+        let (saved_index, saved) = self
+            .shared
+            .health
+            .selected_indexed(nested.url_test, members)?;
+        let (winner, winner_outbound) = self.find_outbound(saved)?;
+        if matches!(
+            winner_outbound,
+            ProxyOutbound::Direct | ProxyOutbound::Reject
+        ) || winner == nested.selected_leaf
+            || winner == nested.pinned
+            || !self.permits_tcp_alternative(winner_outbound)
+            || self.udp_alignment_conflict(winner)
+        {
+            return None;
+        }
+        // A pending or confirmed URL-test preference outranks this choice.
+        if tcp::preferred(self, nested.url_test_group, url_test_health, selected).is_some() {
+            return None;
+        }
+        // All three resolved definitions must be readable and pairwise distinct.
+        let (Some(a_definition), Some(b_definition), Some(c_definition)) = (
+            self.config.outbounds.get(nested.selected_leaf),
+            self.config.outbounds.get(nested.pinned),
+            self.config.outbounds.get(winner),
+        ) else {
+            return None;
+        };
+        if a_definition == b_definition
+            || a_definition == c_definition
+            || b_definition == c_definition
+        {
+            return None;
+        }
+        // The saved winner needs its own latest positive, failure-free result
+        // in both independent sources.
+        let winner_fallback = self.outbound_observations(winner, health);
+        let winner_url_test = self.outbound_observations(winner, url_test_health);
+        if std::ptr::eq(winner_fallback, winner_url_test)
+            || !latest_positive(winner_fallback.status(winner))
+            || !latest_positive(winner_url_test.status(winner))
+        {
+            return None;
+        }
+        // Recheck the same saved index and name, current generation and
+        // revision, and that no leaf or preference changed priority.
+        let current = self
+            .shared
+            .health
+            .selected_indexed(nested.url_test, members)?;
+        if current.0 != saved_index
+            || current.1 != saved
+            || !latest_positive(winner_fallback.status(winner))
+            || !latest_positive(winner_url_test.status(winner))
+            || self
+                .outbound_observations(nested.selected_leaf, health)
+                .status(nested.selected_leaf)
+                .0
+                < health.max_failed_times
+            || fallback_source.status(nested.pinned).0 < health.max_failed_times
+            || url_test_source.status(nested.pinned).0 < url_test_health.max_failed_times
+            || tcp::preferred(self, nested.url_test_group, url_test_health, selected).is_some()
+            || tcp::preferred(self, nested.fallback, health, selected).is_some()
+            || self.udp_alignment_conflict(winner)
+            || !self.secondary_generation_current(selected)
+        {
             return None;
         }
         Some(MemberChoice::Secondary {
             member,
             url_test: nested.url_test,
-            leaf: nested.pinned,
-            outbound: nested.pinned_outbound,
+            leaf: winner,
+            outbound: winner_outbound,
         })
     }
 
@@ -5340,6 +5466,10 @@ fn group_max_failed_times(group: &ProxyGroup) -> u32 {
         .max_failed_times
         .unwrap_or(DEFAULT_MAX_FAILED_TIMES)
         .max(1)
+}
+
+fn latest_positive(status: (u32, Option<u32>)) -> bool {
+    status.0 == 0 && status.1.is_some_and(|delay| delay > 0)
 }
 
 fn intern_health_set(
