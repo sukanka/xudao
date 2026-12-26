@@ -222,6 +222,8 @@ struct Ranked<'a> {
     candidate: Candidate<'a>,
     alive: bool,
     delay: Option<u32>,
+    /// The HTTP reference for aligning application TCP with this group.
+    http: Option<u32>,
 }
 
 impl Ranked<'_> {
@@ -232,7 +234,7 @@ impl Ranked<'_> {
     }
 
     fn http_delay(self) -> u32 {
-        self.delay.unwrap_or(u32::MAX)
+        self.http.unwrap_or(u32::MAX)
     }
 
     fn prefer_for_url_test(self, other: Self) -> bool {
@@ -462,7 +464,7 @@ impl<'a, 's> Planner<'a, 's> {
                     .member(name, group)
                     .and_then(|member| self.candidate(member, depth + 1))
                     .map(Choice::fixed),
-                _ => self.automatic(name, group, depth + 1, false),
+                _ => self.automatic(name, group, depth + 1, false, false),
             };
             self.choices.insert(key, choice);
         }
@@ -502,7 +504,7 @@ impl<'a, 's> Planner<'a, 's> {
     ) -> Option<Choice<'a>> {
         // Reserve the original turn before applying application feedback. A
         // smaller pool must never determine whether this is a DIRECT turn.
-        let mut baseline = self.automatic(name, group, depth, advance)?;
+        let mut baseline = self.automatic(name, group, depth, advance, true)?;
         let winner = &mut baseline.candidate;
         if !self.application_443
             || winner.availability != Availability::Ready
@@ -524,7 +526,7 @@ impl<'a, 's> Planner<'a, 's> {
             ..*self
         };
         let Some(alternative) = proxies
-            .automatic(name, group, depth, false)
+            .automatic(name, group, depth, false, true)
             .filter(|choice| choice.candidate.availability == Availability::Ready)
         else {
             return Some(baseline);
@@ -544,6 +546,7 @@ impl<'a, 's> Planner<'a, 's> {
         group: &ProxyGroup,
         depth: usize,
         advance: bool,
+        first: bool,
     ) -> Option<Choice<'a>> {
         let health = self.state.group_health_view(name, group);
         let url_test = group.kind == GroupKind::UrlTest;
@@ -557,6 +560,15 @@ impl<'a, 's> Planner<'a, 's> {
             None
         };
         let preferred = backup.or_else(|| self.selected.preference(name, group));
+        // The provisional TCP reference for a fresh application flow reuses the
+        // HTTP ranking median when no pin, confirmed backup or live saved winner
+        // decides this first automatic group.
+        let short_median = first
+            && self.application_443
+            && !self.proxies_only
+            && preferred.is_none()
+            && self.state.ordinary_daemon()
+            && health.group.is_some_and(|plan| plan.scoped_backup);
         let mut use_http_choice = url_test;
         if let Some(member) = preferred
             && let Some(candidate) = self.candidate(member, depth)
@@ -591,11 +603,19 @@ impl<'a, 's> Planner<'a, 's> {
             {
                 continue;
             }
-            let (failures, delay) = self.state.outbound_health(candidate.name, health);
+            let (failures, delay, http) = if short_median {
+                self.state
+                    .outbound_observations(candidate.name, health)
+                    .routing_status(candidate.name)
+            } else {
+                let (failures, delay) = self.state.outbound_health(candidate.name, health);
+                (failures, delay, delay)
+            };
             let rank = Ranked {
                 candidate,
                 alive: failures < health.max_failed_times,
                 delay,
+                http,
             };
             let saved = selected
                 .as_ref()

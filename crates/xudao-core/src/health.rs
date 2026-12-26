@@ -116,6 +116,23 @@ fn resolve_selected(selection: &SelectedMember, members: &[String]) -> Option<us
         })
 }
 
+/// Median of the latest three consecutive successes, the latest delay for a
+/// shorter run, and no rank after a failed probe.
+fn short_rank(entry: &MemberHealth) -> Option<u32> {
+    let mut delays = entry.history.iter().rev().map_while(|probe| probe.delay);
+    let latest = delays.next()?;
+    let previous = delays.next();
+    if let Some(previous) = previous
+        && let Some(older) = delays.next()
+    {
+        let mut window = [latest, previous, older];
+        window.sort_unstable();
+        Some(window[1])
+    } else {
+        Some(latest)
+    }
+}
+
 /// Health-check results and the selected member of url-test groups.
 #[derive(Default)]
 pub struct HealthState {
@@ -164,27 +181,24 @@ impl HealthState {
     /// Check promotion and rank under one read lock on the same leaf's history.
     pub(crate) fn url_test_candidate_delay(&self, name: &str, current: Option<u32>) -> Option<u32> {
         let entries = read_lock(&self.entries);
-        let mut delays = entries
-            .get(name)?
-            .history
-            .iter()
-            .rev()
-            .map_while(|probe| probe.delay);
-        let latest = delays.next()?;
-        let previous = delays.next();
-        if let Some(limit) = current
-            && (latest >= limit || previous.is_none_or(|delay| delay >= limit))
-        {
-            return None;
+        let entry = entries.get(name)?;
+        if let Some(limit) = current {
+            let mut delays = entry.history.iter().rev().map_while(|probe| probe.delay);
+            let latest = delays.next()?;
+            if latest >= limit || delays.next().is_none_or(|delay| delay >= limit) {
+                return None;
+            }
         }
-        if let Some(previous) = previous
-            && let Some(older) = delays.next()
-        {
-            let mut window = [latest, previous, older];
-            window.sort_unstable();
-            Some(window[1])
-        } else {
-            Some(latest)
+        short_rank(entry)
+    }
+
+    /// Routing needs the failure count, the latest result and the short ranking
+    /// of one leaf together, so a provisional decision cannot mix two records.
+    pub(crate) fn routing_status(&self, name: &str) -> (u32, Option<u32>, Option<u32>) {
+        let entries = read_lock(&self.entries);
+        match entries.get(name) {
+            Some(entry) => (entry.consecutive_failures, entry.delay, short_rank(entry)),
+            None => (0, None, None),
         }
     }
 
