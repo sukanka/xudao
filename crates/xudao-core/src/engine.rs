@@ -2612,7 +2612,7 @@ enum MemberChoice<'a> {
     Member(String),
     Secondary {
         /// Configured spelling of the URL-test for preview and the API.
-        member: String,
+        member: &'a str,
         url_test: &'a str,
         leaf: &'a str,
         outbound: &'a ProxyOutbound,
@@ -2622,7 +2622,8 @@ enum MemberChoice<'a> {
 impl MemberChoice<'_> {
     fn into_member(self) -> String {
         match self {
-            Self::Member(member) | Self::Secondary { member, .. } => member,
+            Self::Member(member) => member,
+            Self::Secondary { member, .. } => member.to_owned(),
         }
     }
 }
@@ -3204,15 +3205,6 @@ impl EngineState {
         {
             return None;
         }
-        // Identical definitions share one physical endpoint. Provider leaves
-        // have no entry here, so only compare when both are configured.
-        if let (Some(selected), Some(pinned_config)) = (
-            self.config.outbounds.get(selected_leaf),
-            self.config.outbounds.get(pinned),
-        ) && selected == pinned_config
-        {
-            return None;
-        }
         Some(NestedFallback {
             selector,
             selector_group,
@@ -3254,7 +3246,7 @@ impl EngineState {
         &'a self,
         nested: NestedFallback<'a>,
         scan: SelectorScan,
-        member: &str,
+        member: &'a str,
         selected: &Selections,
         health: HealthView<'_>,
     ) -> Option<MemberChoice<'a>> {
@@ -3265,6 +3257,16 @@ impl EngineState {
                 .status(nested.selected_leaf),
         };
         if selected_status.0 < health.max_failed_times {
+            return None;
+        }
+        // Only a failed selected leaf can reach this branch. An identical
+        // definition cannot be the distinct backup this path expects, so keep
+        // the original member.
+        if let (Some(selected), Some(pinned_config)) = (
+            self.config.outbounds.get(nested.selected_leaf),
+            self.config.outbounds.get(nested.pinned),
+        ) && selected == pinned_config
+        {
             return None;
         }
         let fallback_observations = self.outbound_observations(nested.pinned, health);
@@ -3293,7 +3295,7 @@ impl EngineState {
             return None;
         }
         Some(MemberChoice::Secondary {
-            member: member.to_owned(),
+            member,
             url_test: nested.url_test,
             leaf: nested.pinned,
             outbound: nested.pinned_outbound,
