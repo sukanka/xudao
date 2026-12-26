@@ -2,16 +2,20 @@
 
 ## Linux selection stability · 2026-12-26
 
-The priority is fewer browsing stalls and unnecessary exit changes on weak
-links, with manual choices preserved and no extra probes. The [board](board.toml)
-tracks dependencies. The installed baseline is `v0.2.6` (`01bf488`). The
-separate `release/xudao-0.2.7` branch contains six product commits through
-`e4456d6`. Independent review passed (XUD-024). The lead pushed the product
-commit to remote `master` and the release build is in progress (XUD-023).
-Official assets remain unverified. Installation and browser comparison are
-pending. Keep local team records out of the release.
+Linux `v0.2.7` (`e4456d6`) is published and Arch package `0.2.7-1` is installed.
+Independent review, the release workflow and Linux cross-builds passed. All
+eight asset digests matched `SHA256SUMS`. The [board](board.toml) tracks the
+release, upgrade and follow-up work. Keep these team records local.
 
-The candidate includes ADR 0075 (`a86add1`). To replace a healthy, measured
+Before upgrading, the operator backed up configuration, state, packages and
+manifests with root-only access. Both offline checks passed with the same four
+existing warnings. Only xudao changed. All 25 package files matched. The service
+stayed active after one requested restart, TCP and UDP capture were attached,
+and both routes were valid. The two fixed preferences and all 26 manual group
+choices were unchanged.
+
+[ADR 0075](../adr/0075-url-test-stability.md) targets unnecessary exit changes
+on weak links without adding probes. To replace a healthy, measured
 `url-test` choice, the same proxy must beat the current ranking delay twice
 in a row. Its own ranking delay must also be lower by more than `tolerance`.
 Reaching the failure threshold still allows immediate replacement. TCP retries
@@ -36,29 +40,51 @@ and [UDP eligibility](../adr/0066-quic-transfer-health.md) still apply.
   tolerance, 18 comparable transitions yielded three modeled switches before
   the change and one after. Mean selected probe delay rose about 5.61 ms.
   The group used for browsing lacked a complete comparable history.
-- Both baseline navigations used the same unpinned group over TCP/443. The
-  first observation stopped at a redirect, leaving the final page unknown.
-  The other returned HTTP 403. There was no UDP comparison. Over ten minutes,
-  31 passive samples showed two changes in the group preview. Public IP changes
-  and any improvement in browsing remain unverified.
 
-### Next checks
+### Deployment observations
 
-1. Resume XUD-023 by checking the existing release build for `e4456d6`.
-   Verify the workflow result, release tag and official packages before
-   deployment.
-2. Retain the verified `v0.2.6` rollback package. The earlier read-only
-   preflight covered that version only. XUD-025 requires package verification,
-   a private backup and a fresh preflight, followed by service, capture and
-   selection checks after the authorized upgrade.
-3. After deployment, XUD-026 compares two ordinary navigations and a matching
-   ten-minute passive sample against XUD-013. Record observed route chains and
-   outcomes separately. Stop at access challenges without interaction or retries.
+Each ten-minute window included 31 passive samples at 20-second intervals.
+The `v0.2.7` window began 35 seconds after the restart.
 
-XUD-028 completed a design review only. An unrelated group selection or an
-otherwise equivalent data refresh can invalidate a confirmed backup early.
-A later change could retain valid preferences while preserving their original
-expiry and rejecting stale choices. This remains outside `v0.2.7`.
+| Observed changes in the selected member preview | v0.2.6 | v0.2.7 |
+| --- | ---: | ---: |
+| Unpinned group used for browsing | 2 | 1 |
+| Sum across all `url-test` groups | 7 | 7 |
+
+Each version had one navigation per site. The first baseline observation
+stopped at HTTP 307. After the upgrade, the redirect led to an HTTP 403
+challenge and observation stopped without interaction or retry. TCP and UDP
+used the same proxy in the observed snapshots. The second site returned HTTP
+403 before the upgrade and HTTP 200 afterwards. First contentful paint took
+1.72 seconds, but the observer could not confirm visible posts within 22 seconds.
+Only TCP was observed for that visit and for both baseline visits.
+
+Cold start, network variation and different stopping points limit comparison.
+A preview change cannot establish a public IP change. These visits cannot show
+whether the release improved browsing.
+
+### Confirmed backup lifetime
+
+XUD-031 reproduced the issue from XUD-028 on `v0.2.7` using synthetic routes
+and a paused clock. With no edit or an unchanged provider response, TCP,
+UDP/443 and preview retained confirmed backup B until its 60-second expiry.
+An unrelated selector edit or publication of unrelated rule or proxy provider
+changes dropped B immediately and lost the 30-second preference for a measured
+third proxy over failed A. Stale confirmations were rejected.
+
+XUD-032 completed the ADR 0076 design on `docs/xud032-backup-lifetime` at
+`ae969e4`. It remains separate from `master` and the installed `v0.2.7`.
+The design covers only `url-test` groups that list proxy nodes directly. It
+keeps global checks for pending confirmations and invalidates B on a pin change
+in the same group. Full reloads and geographic data updates remain out of scope.
+
+Three assignments are in progress from `ae969e4`.
+
+| Task | Branch | Next step |
+| --- | --- | --- |
+| XUD-033 | `fix/xud033-confirmed` | Preserve both proxy identities and the original expiry across unrelated selections and proven equivalent provider updates. |
+| XUD-034 | `test/xud034-confirmed` | Show that the regression tests fail on `v0.2.7`, then check expiry boundaries and invalidation against the fix. |
+| XUD-035 | `docs/xud035-confirmed` | Align the English and Simplified Chinese guides and draft highlights with the tested behavior. |
 
 ## Other roadmap items
 

@@ -233,10 +233,11 @@ result = "Commit e4456d6 completed the local product candidate and passed stable
 id = "XUD-023"
 title = "Publish and verify Linux v0.2.7"
 owner = "lead"
-status = "in_progress"
+status = "done"
 depends_on = ["XUD-021", "XUD-022", "XUD-024", "XUD-030"]
 write_scopes = []
 acceptance = "Verify the release workflow, tag and official assets for product commit e4456d6 pushed from release/xudao-0.2.7 to remote master."
+result = "Published v0.2.7 at e4456d6 after the release and Linux cross-build workflows passed, with all eight asset digests matching SHA256SUMS."
 
 [[tasks]]
 id = "XUD-024"
@@ -252,21 +253,21 @@ result = "Independent review of the assembled e4456d6 candidate passed."
 id = "XUD-025"
 title = "Upgrade Arch with a verified rollback path"
 owner = "dev"
-status = "blocked"
+status = "done"
 depends_on = ["XUD-020", "XUD-023", "XUD-029"]
 write_scopes = []
 acceptance = "Verify the official package and backups, preflight the upgrade, then check version, service, selections and capture after restart."
-blocker = "XUD-023 must verify the published release and official package."
+result = "After backup and upgrade to 0.2.7-1, the service restarted successfully with healthy TCP and UDP capture, both fixed preferences and all 26 manual group choices preserved."
 
 [[tasks]]
 id = "XUD-026"
 title = "Compare Linux browsing after deployment"
 owner = "qa"
-status = "blocked"
+status = "done"
 depends_on = ["XUD-013", "XUD-025"]
 write_scopes = []
 acceptance = "Repeat the two single navigations and ten-minute passive sample, comparing outcomes and observed TCP and UDP routes without extra probes."
-blocker = "XUD-025 must verify the installed version and service health."
+result = "Observed preview changes fell from two to one in the test group and stayed at seven across all URL-test groups, with insufficient evidence of a browsing improvement."
 
 [[tasks]]
 id = "XUD-027"
@@ -307,3 +308,50 @@ depends_on = ["XUD-016", "XUD-017", "XUD-022"]
 write_scopes = []
 acceptance = "Exercise the real selector offline with noise, sustained improvements, threshold failures and manual pin recovery."
 result = "Across 2,400 rounds with 161 synthetic SOCKS5 proxies, there were no unwanted switches and all 2,451 TCP, UDP/443 and preview comparisons agreed."
+
+[[tasks]]
+id = "XUD-031"
+title = "Reproduce early loss of a confirmed backup on v0.2.7"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-023", "XUD-028"]
+write_scopes = []
+acceptance = "Compare confirmed backup lifetime across selector edits and provider transactions using a paused clock."
+result = "Unrelated selector edits and changed unrelated providers immediately dropped backup B and the 30-second avoidance of failed A, while an unchanged response preserved both."
+
+[[tasks]]
+id = "XUD-032"
+title = "Define when a confirmed backup survives unrelated changes"
+owner = "architect"
+status = "done"
+depends_on = ["XUD-031"]
+write_scopes = ["docs/adr/0076-confirmed-backup-lifetime.md", "docs/adr/README.md"]
+acceptance = "Specify safe retention for direct proxy-only URL-test groups without changing expiry, manual choices or pending confirmation checks."
+result = "ADR 0076 was recorded on docs/xud032-backup-lifetime at ae969e4 as a design for follow-up work."
+
+[[tasks]]
+id = "XUD-033"
+title = "Preserve confirmed URL-test backups across unrelated changes"
+owner = "dev"
+status = "in_progress"
+depends_on = ["XUD-032"]
+write_scopes = ["crates/xudao-core/src/engine.rs", "crates/xudao-core/src/engine/tcp.rs", "crates/xudao-core/src/engine/udp_route.rs", "crates/xudao-core/src/engine/backup.rs"]
+acceptance = "Preserve eligible backups and original deadlines only across equivalent provider updates or unrelated selections, without extra probes or stale confirmations."
+
+[[tasks]]
+id = "XUD-034"
+title = "Test confirmed backup lifetime across provider transactions"
+owner = "qa"
+status = "in_progress"
+depends_on = ["XUD-032"]
+write_scopes = ["crates/xudao-core/src/engine/tests/udp_selection.rs", "crates/xudao-core/src/engine/tests/backup_lifetime.rs"]
+acceptance = "Reproduce the v0.2.7 regression and test expiry and invalidation on pin, endpoint, order and health ownership changes."
+
+[[tasks]]
+id = "XUD-035"
+title = "Explain confirmed backup lifetime in both languages"
+owner = "dev"
+status = "in_progress"
+depends_on = ["XUD-032"]
+write_scopes = ["docs/config.md", "docs/i18n/zh-CN/config.md", "docs/releases/v0.2.8.md", "docs/i18n/zh-CN/releases/v0.2.8.md"]
+acceptance = "Explain which edits preserve or invalidate a confirmed backup in English and Simplified Chinese guidance and draft highlights."
