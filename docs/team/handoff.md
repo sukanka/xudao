@@ -1,11 +1,11 @@
 # xudao project handoff
 
-## Current checkpoint · 2026-12-26
+## Current checkpoint · 2026-12-27
 
-Linux `v0.2.11` (`aa0b2c4`, Arch `0.2.11-1`) is published, installed and serving.
-The release is Latest with nine assets, and the candidate CI, Linux and Android
-workflows passed before publication while all three master workflows also
-succeeded. Keep the [board](board.toml) and handoff local.
+Linux `v0.2.12` (`ab93875`, Arch `0.2.12-1`) is published, installed and serving.
+The release is Latest with nine assets, all six official workflows succeeded on
+their first attempt, and Linux installation was approved while the master
+Android run was still going. Keep the [board](board.toml) and handoff local.
 
 ### Android 14 minimum
 
@@ -459,15 +459,16 @@ and dual-stack routes, with no automatic restart and no rollback.
 
 ## Observations after v0.2.11
 
-XUD-172 sampled the installed release once, starting 1 minute 51 seconds after
-restart. It collected 31 rounds at 20-second intervals over 600.01 s. The
+XUD-172 sampled one early window on `v0.2.11`, starting 1 minute 51 seconds
+after restart. It collected 31 rounds at 20-second intervals over 600.01 s. The
 shape-matched unpinned browsing candidate changed 4 times and all 11 URLTest
 groups changed 9 times in total, against 1 and 6 on `v0.2.10` and 2 and 10 on
 `v0.2.9`. The four changes were concentrated within about a minute and involved
 five different members, with no two-step return to the same member. One
-reported latest delay moved from 302 to 1130 ms, but the public latest reading
-need not represent a health source or a ranking input, so no cause is
-attributed. Membership and fixed choices did not change.
+reported latest delay moved from 302 to 1130 ms, but all 36 members share four
+provider sources, so the public history is same-source rather than a
+decision-time or ranking value, and no cause is attributed. Membership and
+fixed choices did not change.
 
 The same-shape outer Fallback pointed to the first group in all 31 rounds with
 a public delay of 0, which is neither 31 independent failures nor evidence of
@@ -479,13 +480,127 @@ availability cannot be compared. One window with a 20-second cadence has blind
 spots and cannot show that new logic engaged, or identify a node, public IP or
 site experience.
 
-## Unreleased nested observation
+## Historical nested observation (v0.2.10)
 
 XUD-189 recorded an independent local demonstration on `v0.2.10` only. The
 outer fallback's private health reached its threshold while it still used the
-inner manual selection that failed, so this does not establish the actual
-anomaly's cause, and no nested fix is part of `v0.2.11`. Unstable candidates are
-not recorded.
+inner manual selection that failed. That established the gap, and no nested fix
+was part of `v0.2.11`. The shipped `v0.2.12` scope is described below.
+Unstable candidates are not recorded.
+
+## Nested fallback routing
+
+XUD-194 returned the first candidate for a possible second election and a
+full-group lookup. XUD-197 and XUD-198 fixed and rechecked one carried chain,
+and XUD-205 moved the identical-definition comparison after the threshold and
+borrowed the preview name. XUD-196 approved `89d5831` for version preparation
+only.
+
+Only new application TCP flows in the ordinary Linux daemon and their preview
+qualify. The first automatic group must be an unpinned Fallback (F) with no
+confirmed override. Its first ordinarily viable child must be a proxy-only
+Selector (S) immediately followed by a pinned multi-proxy URLTest (U). The
+actual proxy chosen by S must reach F's own failure threshold. The distinct
+proxy pinned in U needs a successful latest check in both F and U, transport
+permission and a current generation and selection revision. The routing walk
+uses the verified proxy without a second election. No retry, probe or
+preference write was added. UDP, DNS, infrastructure, embedded and isolated
+routes are unchanged.
+
+XUD-206 and XUD-207 used the same optimized binary. One failure kept the
+original path with no application reply, two failures produced the pinned backup
+with HTTP 200 and one marker, and the first recovery returned to the original
+path with HTTP 200. A separate direct control used another allowed target. In
+the final negative control U retained its pin on B but previewed C. At the TCP
+decision B had three failures in U against a threshold of two, while its latest
+F check had succeeded. F still used S/A and no traffic reached C. The valid
+default, provider-only failure, outer pin and both-source failure controls came
+from the predecessor build `4550dfb` and are not final-binary measurements.
+Code review confirmed exclusion of equal definitions under distinct names. That
+case was not exercised at runtime. Unequal definitions cannot establish
+distinct endpoints. XUD-208 passed formatting, Clippy and the existing suites
+with 1,775 distinct Rust passes, zero failures, 45 ignored, 39 Python checks and
+19 manifest entries, an earlier Android counter failure did not reproduce and
+its cause is unknown.
+
+## v0.2.12 release and upgrade
+
+XUD-200 prepared `ab93875` on the accepted candidate. From `v0.2.11` the release
+changes one functional file and four metadata files, with all 13 internal
+packages at 0.2.12, Arch `0.2.12-1` and Android code 11 at minimum API 34, and
+no dependency change. XUD-201 passed the existing locked gates. XUD-210
+published it with all six official workflows succeeding on the first attempt
+and nine assets verified, and local master integrated the product at
+`b1dd719c`. Linux installation was approved while the master Android run was
+still going, following a successful candidate Android run.
+
+XUD-202 verified the installed release, unit stability, space and reproducible
+rollback media read-only. The pre-upgrade Git read in XUD-222 established TCP but
+timed out waiting for the SSH banner after 18.685 s, before authentication. A
+separate check confirmed the public base. XUD-226
+recreated the temporary fixed-target transport, matched the configured fallback
+shape, kept no direct rule and removed it after use with the service unchanged.
+XUD-223 upgraded only the local Arch package to `0.2.12-1` with one transaction
+and one controlled restart, verified 25 package files intact, and kept
+preferences, both capture paths, dual-stack routes and all earlier backups with
+zero automatic restarts and no rollback.
+
+## Provider-driven transitions
+
+XUD-204 collected a steady `v0.2.11` window of 31 rounds at 20-second intervals
+over 600.01 s. The browsing group changed 0 times and all 11 URLTest groups 4,
+against an early `v0.2.11` window of 4 and 9. Transitions clustered in three
+batches that also refreshed many public samples. A zero-interrupted history in
+another automatic group from that steady window was corrected by XUD-212 to a
+3496 ms rank from a single recent success.
+
+XUD-209 established that all 36 members share four provider schedules with no
+private probe, so the public snapshot is neither a decision-instant record nor
+the saved result. XUD-217 reconstructed the early samples by slice and found the
+first two transitions, including the 302 to 1130 ms step, did not fit an
+ordinary healthy promotion while the later two were only consistent with it.
+XUD-220 showed a hidden saved winner and a temporary alternative route can both
+fit only under extra conditions, so no cause is proven and no confirmed
+override is identified. XUD-224 planned one local read but executed two after an
+aggregation error, found no qualifying rival against the 302 reading, and never
+fully checked rivals against the possible hidden incumbent. XUD-221 ran two
+equal-period loopback trials on v0.2.11 at 80 ms tolerance, changing only the
+first probe delay of an excluded member D. Fresh TCP flows showed A to B to C
+in one trial and A to C in the other. Callback times were inferred. This
+demonstrates a possible mechanism only. XUD-212
+rejected the causal, clock-bound and interval claims. XUD-227 and XUD-228
+recommended deferral, since waiting could delay a faster node or miss a finally
+better choice, with no delay, lock or additional release and no claim of a
+browsing or verification benefit.
+
+## Observations after v0.2.12
+
+XUD-225 collected 31 snapshots at 20-second intervals from 144 to 744 seconds
+after restart. The outer Fallback preview showed the first child (Selector) for
+12 samples, the second child (pinned URLTest) for 17, then the first child again
+for 2. The two changes first appeared at 384 and 724 seconds after startup. Both
+child selections, the pin and membership stayed unchanged. The outer delay read
+zero throughout. This cannot establish the failure count, recovery cause or path
+used by an application.
+
+The browsing group changed 9 times out of 12 changes across all 11 URLTest
+groups, versus 4 of 9 in the early v0.2.11 window. Four consecutive three-sample
+sequences returned to the same member. Three transitions entered a choice with
+a latest public delay of zero and three left one. The initial count of six
+entries combined both directions. On the last entry a single zero followed a
+positive result, insufficient to establish two consecutive failures.
+
+`firstReplies` rose by 44, `quicStalls` by 1, `setupFailures` by 10 and
+`unansweredInitials` by 12. `relayFailures` did not increase. Queue and byte
+drops stayed at zero. These events do not count unique failed requests or
+identify a cause. One short window can miss changes between samples.
+
+XUD-229 made one ordinary Git read attempt after the upgrade with the same
+identity and target as before, without temporary forwarding. TCP connected, but
+the SSH banner timed out after 18.322 s, compared with 18.685 s before the
+upgrade. Neither attempt reached authentication or returned refs. The official
+release was verified separately. The attempts cannot establish the route taken
+or any change in browsing experience.
 
 ## Other roadmap items
 

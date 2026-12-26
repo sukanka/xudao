@@ -1212,3 +1212,303 @@ depends_on = []
 write_scopes = []
 acceptance = "In a controlled local demonstration check which path the outer fallback uses while its private health fails."
 result = "In a controlled v0.2.10 local demonstration the outer fallback's private health reached its threshold while it still used the inner manual selection that failed, and no nested fix is included in v0.2.11."
+
+[[tasks]]
+id = "XUD-190"
+title = "Plan a narrowly scoped correction for nested fallback behavior"
+owner = "architect"
+status = "done"
+depends_on = ["XUD-189"]
+write_scopes = []
+acceptance = "Define the minimum change that selects a confirmed live secondary without mistaking an unrelated sibling for the explicit primary."
+result = "The plan limited the change to the first ordinarily viable Selector and an adjacent directly pinned URLTest, required the selected direct proxy to reach the Fallback's own threshold and a distinct permitted backup to be measured in both scopes, and left every ambiguous case on the original branch."
+
+[[tasks]]
+id = "XUD-191"
+title = "Respect the selected direct leaf in eligible Linux nested fallback paths"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-190"]
+write_scopes = ["crates/xudao-core/src/engine.rs"]
+acceptance = "Implement the scoped nested fallback selection for ordinary Linux application TCP and preview."
+result = "The initial candidate changed one core routing file to use the selected direct leaf in the eligible path, with review still to establish whether re-entering the URLTest could elect an unintended member."
+
+[[tasks]]
+id = "XUD-192"
+title = "Verify application routing, source isolation and primary recovery"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-191"]
+write_scopes = []
+acceptance = "Exercise threshold, backup delivery, provider-only failure and recovery on the corrected candidate."
+result = "The corrected loopback candidate kept the primary path after one failure, delivered exactly one marker through the pinned backup after the second, returned to the primary on first recovery, and kept the fixed pin and unpinned Fallback unchanged."
+
+[[tasks]]
+id = "XUD-193"
+title = "Check negative controls for the nested fallback candidate"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-191"]
+write_scopes = []
+acceptance = "Check outer-only, inner-only, both-source and missing-pin failures with a live unqualified sibling."
+result = "Every negative kept the original Selector path with no delivery and no use of the live sibling, while a same-leaf control bypassed the nested follow without touching that sibling."
+
+[[tasks]]
+id = "XUD-194"
+title = "Review the nested pre-selection patch for scope and path fidelity"
+owner = "architect"
+status = "done"
+depends_on = ["XUD-191"]
+write_scopes = []
+acceptance = "Review the candidate against the planned scope for path fidelity, guards and cost."
+result = "The review returned the candidate because it could re-elect an unintended member and added a full-group lookup, and required one carried chain with indexed exact lookups."
+
+[[tasks]]
+id = "XUD-196"
+title = "Independently accept the nested fallback scope before a follow-up release"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-169", "XUD-190", "XUD-191", "XUD-192", "XUD-193", "XUD-194", "XUD-197", "XUD-198", "XUD-205", "XUD-206", "XUD-207", "XUD-208"]
+write_scopes = []
+acceptance = "Independently accept or return the final nested routing revision and its evidence."
+result = "Acceptance approved 89d5831 for version preparation only, limited to ordinary Linux first automatic application TCP and preview, with the selected proxy at the Fallback's threshold and a distinct backup measured in both scopes, and no new retry, preference write or UDP change."
+
+[[tasks]]
+id = "XUD-197"
+title = "Carry the verified nested proxy through the original TCP choice"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-191", "XUD-194"]
+write_scopes = ["crates/xudao-core/src/engine.rs"]
+acceptance = "Carry the canonical chain and verified leaf through one walk and remove the second election."
+result = "The corrected candidate returned the canonical URLTest and verified leaf without re-entering it, kept the configured preview spelling, checked generation and revision, and used indexed exact lookups."
+
+[[tasks]]
+id = "XUD-198"
+title = "Recheck single-choice routing and cost on the corrected candidate"
+owner = "architect"
+status = "done"
+depends_on = ["XUD-194", "XUD-197"]
+write_scopes = []
+acceptance = "Recheck the corrected candidate against the review blockers and record residual limits."
+result = "The recheck found no remaining static blocker and confirmed the single carried chain, depth and guards, while noting structural cache construction happens when the snapshot is built and the healthy path still paid the definition comparison."
+
+[[tasks]]
+id = "XUD-200"
+title = "Prepare version metadata only after nested routing acceptance"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-196"]
+write_scopes = ["Cargo.toml", "Cargo.lock", "android/app/build.gradle.kts", "packaging/arch/PKGBUILD"]
+acceptance = "Prepare the v0.2.12 version metadata on the accepted candidate."
+result = "Release-only ab93875 updated four metadata files to 0.2.12, all 13 internal packages, Arch 0.2.12-1 and Android code 11 at minimum API 34, with no dependency change."
+
+[[tasks]]
+id = "XUD-201"
+title = "Verify the approved release commit with existing locked gates"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-200"]
+write_scopes = []
+acceptance = "Run the existing gates on the exact release tip and confirm the change from the previous release."
+result = "The release tip differed from the accepted candidate by only the four version files and passed formatting, warnings-denied Clippy and the existing suites with 1,775 distinct Rust passes, zero failures, 45 ignored, 39 Python checks and 19 manifest entries."
+
+[[tasks]]
+id = "XUD-202"
+title = "Confirm recoverability of the installed stable release before a follow-up"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-171", "XUD-196"]
+write_scopes = []
+acceptance = "Verify the installed package, unit stability, rollback media and space read-only before any upgrade."
+result = "Read-only checks confirmed the installed release, a stable unit, sufficient space and reproducible rollback media, without installing, backing up or changing anything."
+
+[[tasks]]
+id = "XUD-204"
+title = "Measure a separate steady URLTest window with per-transition context"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-171", "XUD-172"]
+write_scopes = []
+acceptance = "Collect one steady passive window and describe each transition with anonymous public ranking context."
+result = "A steady window of 31 rounds at 20-second intervals over 600.01 s kept the browsing group unchanged while all 11 URLTest groups changed 4 times in three clustered batches, with a zero-interrupted history in another automatic group corrected to a 3496 ms rank on its single recent success."
+
+[[tasks]]
+id = "XUD-205"
+title = "Defer definition equality checks until the nested primary has failed"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-197", "XUD-198"]
+write_scopes = ["crates/xudao-core/src/engine.rs"]
+acceptance = "Move the equality check and name borrow off the healthy path as the review requested."
+result = "The correction moved identical-definition comparison after the threshold to the failed-primary branch and borrowed the preview name, with no behavior change."
+
+[[tasks]]
+id = "XUD-206"
+title = "Verify the threshold and recovery on the final nested binary"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-192", "XUD-205"]
+write_scopes = []
+acceptance = "Repeat threshold, backup delivery and recovery on the final optimized binary."
+result = "On the final optimized binary one failure kept the primary path without a reply, two failures delivered once through the pinned backup, and first recovery returned to the primary, with the separate direct control on an allowed target."
+
+[[tasks]]
+id = "XUD-207"
+title = "Recheck the final nested gate on equal definitions and hidden siblings"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-193", "XUD-205"]
+write_scopes = []
+acceptance = "Recheck the final binary with a positive pair and a backup that fails only its own scope."
+result = "The positive pair routed once through the pinned backup while the inner-only failure kept the original path with no delivery and no use of the live sibling, and the equal-definition alias case stayed untested."
+
+[[tasks]]
+id = "XUD-208"
+title = "Verify the final nested routing revision with the existing full offline suite"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-205"]
+write_scopes = []
+acceptance = "Run the existing full offline gates on the exact final revision."
+result = "The exact final revision passed formatting, warnings-denied Clippy and the existing suites with 1,775 distinct Rust passes, zero failures, 45 ignored, 39 Python checks and 19 manifest entries, and an earlier Android counter failure did not reproduce."
+
+[[tasks]]
+id = "XUD-209"
+title = "Identify the existing browsing URLTest's effective probe sources and timing"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-171", "XUD-172"]
+write_scopes = []
+acceptance = "Establish from local metadata whether the observed group uses shared provider probes or its own checks."
+result = "The matched group used only shared provider schedules, with all 36 members covered by the same four sources and no private check, so its public samples are not a group-private record."
+
+[[tasks]]
+id = "XUD-210"
+title = "Publish the independently accepted nested routing release"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-196", "XUD-200", "XUD-201", "XUD-222"]
+write_scopes = ["crates/xudao-core/src/engine.rs", "Cargo.toml", "Cargo.lock", "android/app/build.gradle.kts", "packaging/arch/PKGBUILD"]
+acceptance = "Publish the accepted v0.2.12 product and integrate it locally without private history."
+result = "Published ab93875 as v0.2.12 with all six official workflows succeeding on the first attempt and nine assets verified, approved the Linux install while the master Android run was still going, and merged the product into local master at b1dd719c."
+
+[[tasks]]
+id = "XUD-212"
+title = "Test the multi-provider promotion hypothesis against the code"
+owner = "architect"
+status = "done"
+depends_on = ["XUD-172", "XUD-209"]
+write_scopes = []
+acceptance = "Test whether repeated healthy promotions can explain the early transitions and challenge causal claims."
+result = "Static review found repeated promotions possible in general but rejected the causal, clock-bound and interval claims, because provider callbacks and public latest values are neither synchronized nor the saved winner."
+
+[[tasks]]
+id = "XUD-217"
+title = "Reconstruct anonymous early ranking samples before the history expires"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-172", "XUD-204", "XUD-212"]
+write_scopes = []
+acceptance = "Reconstruct anonymous early samples and test each transition against the released promotion rule."
+result = "Only the last two of four early transitions fit the ordinary promotion rule at the sampled times, and the 302 to 1130 ms step did not."
+
+[[tasks]]
+id = "XUD-220"
+title = "Distinguish temporary route changes from healthy winner updates"
+owner = "architect"
+status = "done"
+depends_on = ["XUD-212", "XUD-217"]
+write_scopes = []
+acceptance = "Determine which route sequences the recovered samples admit and what evidence would separate them."
+result = "The samples admitted both a hidden saved winner and a temporary alternative route only under extra conditions, so the sequence does not identify one cause or a confirmed override."
+
+[[tasks]]
+id = "XUD-221"
+title = "Anchor existing loopback probe responses to the first received request"
+owner = "qa"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Repeat the equal-period loopback comparison with responses anchored to the actual first request."
+result = "Anchoring the synthetic responses produced one primary to intermediate to final sequence in the main run and a primary to final path without the intermediate snapshot in the control, with one delivery per marker and no attribution to the live group."
+
+[[tasks]]
+id = "XUD-222"
+title = "Confirm the official public base and the normal authenticated Git path"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-196"]
+write_scopes = []
+acceptance = "Check whether the normal authenticated Git read works and confirm the official public base."
+result = "TCP connected but the pre-upgrade Git read timed out waiting for the server banner after 18.685 s, before authentication or any returned refs."
+
+[[tasks]]
+id = "XUD-223"
+title = "Upgrade Arch to the verified v0.2.12 and verify post-restart health"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-196", "XUD-200", "XUD-201", "XUD-202", "XUD-222", "XUD-226"]
+write_scopes = []
+acceptance = "Deploy the approved package with one transaction and one controlled restart and verify the service."
+result = "One package transaction upgraded only the local Arch package to 0.2.12-1 with a single restart, verified 25 package files intact and kept the original configuration, manual and fixed selections, both capture paths, dual-stack routes and all earlier backups with no automatic restart."
+
+[[tasks]]
+id = "XUD-224"
+title = "Check public transport capabilities and anonymous rival ranks"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-217", "XUD-212"]
+write_scopes = []
+acceptance = "Check whether public rival ranks support the reported early transitions without new health data."
+result = "An aggregation error led to two local GETs despite a one-read limit, and the comparison found no qualifying rival against 302 ms but never checked all rivals against the possible hidden winner."
+
+[[tasks]]
+id = "XUD-225"
+title = "Observe the early restart window on the installed v0.2.12 release"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-201", "XUD-202", "XUD-226"]
+write_scopes = []
+acceptance = "Collect one early passive window after the upgrade and describe its group, preference and counter changes."
+result = "One early post-restart window from 144 to 744 seconds collected 31 rounds at 20-second intervals with the browsing group changing 9 times against 4 before, while firstReplies rose by 44 and quicStalls, setupFailures and unansweredInitials rose by 1, 10 and 12."
+
+[[tasks]]
+id = "XUD-226"
+title = "Operate the temporary restricted Git transport for the release"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-186", "XUD-202", "XUD-222"]
+write_scopes = []
+acceptance = "Recreate the fixed-target transport for the release and reclaim it after use."
+result = "The temporary fixed-target transport again matched the configured fallback to the declared backup, kept no direct rule or global effect, and was removed after use with the main service unchanged."
+
+[[tasks]]
+id = "XUD-227"
+title = "Evaluate a narrow remedy for provider-driven healthy transitions"
+owner = "architect"
+status = "done"
+depends_on = ["XUD-212", "XUD-220", "XUD-221", "XUD-224"]
+write_scopes = []
+acceptance = "Assess whether a bounded adjustment removes needless healthy transitions without harming failover."
+result = "Architecture recommended deferral because no narrow adjustment avoided intermediate transitions while preserving the final winner, and any future design would need an explicit acceptable delay, deferred publication and retirement guards."
+
+[[tasks]]
+id = "XUD-228"
+title = "Assess practical latency and identity tradeoffs of suppressing an intermediate winner"
+owner = "pm"
+status = "done"
+depends_on = ["XUD-204", "XUD-217", "XUD-220", "XUD-221"]
+write_scopes = []
+acceptance = "Recommend from the accepted evidence whether further healthy-switch intervention is warranted."
+result = "The product review recommended deferring changes because extra waiting could delay a faster path or miss the final better choice without a demonstrated browsing benefit."
+
+[[tasks]]
+id = "XUD-229"
+title = "Confirm the normal authenticated Git path after the upgrade"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-210", "XUD-222", "XUD-223", "XUD-225", "XUD-226"]
+write_scopes = []
+acceptance = "Check whether the normal authenticated Git read reaches authentication and confirm the official release and transport cleanup independently."
+result = "The sole post-upgrade Git read timed out before the SSH banner after 18.322 s with no temporary forwarding, no authentication and no returned refs."
