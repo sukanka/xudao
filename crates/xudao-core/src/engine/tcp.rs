@@ -416,60 +416,49 @@ pub(super) async fn attempt_with_session<'a, T>(
         return connect.await.map(Attempt::Connected);
     };
     tokio::pin!(connect);
+    // One lazy pre-open sample. Only a configured Hysteria2 first hop is
+    // sampled, and the local generation guard stays held until the synchronous
+    // session read finishes. No await happens while it is held.
+    let sample = |settings: &Hysteria2Outbound, dialer: &Dialer| {
+        let _active = retry.silence_guard()?;
+        settings.session(dialer)
+    };
     // Only an ordinary daemon's unpinned direct-proxy URLTest first hop may
     // become or use a silence origin; other flows keep the ordinary path and
     // leave no record for later automatic flows.
-    let mut record = if retry.silence_guard().is_some() {
-        session.and_then(|(settings, dialer)| {
-            settings
-                .session(dialer)
-                .map(|session| (settings, dialer, session))
-        })
-    } else {
-        None
-    };
+    let mut record = session.and_then(|(settings, dialer)| {
+        sample(settings, dialer).map(|session| (settings, dialer, session))
+    });
     let t1 = Instant::now();
     // A later flow may wait out the existing stall window instead of handing
     // bytes to a cached session that stayed silent since its last submission.
     // Everything else keeps the ordinary path below unchanged.
-    let guarded = match record.as_ref() {
+    let guarded = match record.take() {
         Some((settings, dialer, session))
             if deadline.saturating_duration_since(t1) >= STALL
-                && settings.silent_since(session, t1, STALL) =>
+                && settings.silent_since(&session, t1, STALL) =>
         {
-            retry
-                .measured_backup(primary)
-                .map(|entry| (*settings, *dialer, session.clone(), entry.member))
+            match retry.measured_backup(primary) {
+                Some(entry) => Some((settings, dialer, session, entry.member)),
+                None => {
+                    // No ordered measured backup: keep the ordinary record base.
+                    record = Some((settings, dialer, session));
+                    None
+                }
+            }
         }
-        _ => None,
+        other => {
+            record = other;
+            None
+        }
     };
     let result = match guarded {
         Some((settings, dialer, session, entry_member)) => {
             let stall_at = t1 + STALL;
-            match settings.hold_silent(&session, stall_at).await {
-                // The cached session moved before the window ended. Restart the
-                // untouched setup only while the window has time left, and base
-                // its record on a fresh pre-open sample so a brief recovery
-                // cannot hide a later silence.
-                None => {
-                    if let Some(fresh) = settings.session(dialer) {
-                        record = Some((settings, dialer, fresh));
-                    }
-                    if Instant::now() >= stall_at {
-                        connect.await
-                    } else {
-                        match tokio::time::timeout_at(stall_at, &mut connect).await {
-                            Ok(result) => result,
-                            Err(_) => match retry.backup(primary) {
-                                Some(backup) => return Ok(Attempt::Retry(backup)),
-                                None => connect.await,
-                            },
-                        }
-                    }
-                }
-                // The window really ended and a fresh read decided. Candidate,
-                // identity and health are read first; the last freshness check
-                // follows them and pins the generation until handover.
+            // `true` only when the cached session moved before the window ended;
+            // the untouched setup then keeps just the time that window has left.
+            let released = match settings.hold_silent(&session, stall_at).await {
+                None => true,
                 Some(framed) => {
                     let backup = framed
                         .then(|| retry.measured_backup(primary))
@@ -480,8 +469,22 @@ pub(super) async fn attempt_with_session<'a, T>(
                     {
                         return Ok(Attempt::Retry(backup));
                     }
-                    connect.await
+                    false
                 }
+            };
+            // This protected flow returns to the untouched setup: replace its
+            // record with a fresh pre-open sample, including when none remains.
+            record = sample(settings, dialer).map(|session| (settings, dialer, session));
+            if released && Instant::now() < stall_at {
+                match tokio::time::timeout_at(stall_at, &mut connect).await {
+                    Ok(result) => result,
+                    Err(_) => match retry.backup(primary) {
+                        Some(backup) => return Ok(Attempt::Retry(backup)),
+                        None => connect.await,
+                    },
+                }
+            } else {
+                connect.await
             }
         }
         None => match tokio::time::timeout(STALL, &mut connect).await {
