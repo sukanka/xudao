@@ -1,6 +1,10 @@
+import io
+import os
 import subprocess
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from types import SimpleNamespace
+from unittest.mock import call, patch
 
 import android_smoke
 
@@ -19,6 +23,113 @@ IP_TUN = """2: tun0: <POINTOPOINT,UP,LOWER_UP> mtu 1500 qdisc noqueue
 
 def proc(stdout="", stderr="", returncode=0):
     return SimpleNamespace(stdout=stdout, stderr=stderr, returncode=returncode)
+
+
+class SmokePreflightTests(unittest.TestCase):
+    def test_api_minimum_applies_to_argument_and_environment(self):
+        with patch.dict(os.environ, {}, clear=True), redirect_stderr(io.StringIO()):
+            self.assertEqual(android_smoke.parse_args(["app.apk"])[1], "34")
+            for value in ("33", "34x"):
+                with self.subTest(value=value):
+                    with self.assertRaises(SystemExit):
+                        android_smoke.parse_args(["--api", value, "app.apk"])
+                    with patch.dict(os.environ, XUDAO_EXPECTED_API=value):
+                        with self.assertRaises(SystemExit):
+                            android_smoke.parse_args(["app.apk"])
+            os.environ["XUDAO_EXPECTED_API"] = "35"
+            self.assertEqual(android_smoke.parse_args(["app.apk"])[1], "35")
+
+    def run_smoke(self, overrides=None, *, api="34", serial="", fail_ui=False):
+        responses = {
+            "shell getprop ro.build.version.sdk": proc("34"),
+            "shell getprop ro.product.cpu.abi": proc("x86_64"),
+            "shell getprop ro.kernel.qemu": proc("1"),
+            "shell getenforce": proc("Enforcing"),
+            "shell pm path io.xudao.android": proc(returncode=1),
+            "install": proc("Performing Streamed Install\nSuccess\n"),
+        }
+        responses.update(overrides or {})
+        calls = []
+
+        def adb(argv, **kwargs):
+            if argv[1:] == ["devices"]:
+                return proc("List of devices attached\nemulator-5554\tdevice\n")
+            self.assertEqual(argv[1:3], ["-s", "emulator-5554"])
+            command = "install" if argv[3] == "install" else " ".join(argv[3:])
+            calls.append(command)
+            return responses.get(command, proc())
+
+        # Use this file for the two local existence checks. All adb and UI
+        # operations, the HTTP server and the traffic probes stay in memory.
+        env = {"GITHUB_ACTIONS": "true", "ADB": __file__, "ANDROID_SERIAL": serial}
+        ok = ("ok", ("toybox", "nc"))
+        with (
+            patch.dict(os.environ, env, clear=True),
+            # Restore the module's runtime state and simulate a prior selection.
+            patch.dict(vars(android_smoke), SERIAL="emulator-5554"),
+            patch("android_smoke.subprocess.run", side_effect=adb),
+            patch("android_smoke.ThreadingHTTPServer"),
+            patch("android_smoke.threading.Thread"),
+            patch("android_smoke.time.sleep"),
+            patch("android_smoke.wait") as wait,
+            patch("android_smoke.tap"),
+            patch("android_smoke.wait_vpn"),
+            patch("android_smoke.http_probe", side_effect=[ok, ok, ok, ("blocked", None), ok]),
+            patch("android_smoke.screenshot") as screenshot,
+            redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()),
+        ):
+            if fail_ui:
+                wait.side_effect = android_smoke.SmokeError("UI unavailable")
+            result = android_smoke.main(["smoke", "--api", api, __file__])
+        return result, calls, screenshot.call_args_list
+
+    def test_rejected_serial_never_uses_a_previous_selection(self):
+        for serial in ("physical-device", "emulator-5556"):
+            with self.subTest(serial=serial):
+                rc, calls, shots = self.run_smoke(serial=serial)
+                self.assertEqual(rc, 1)
+                self.assertEqual(calls, [])
+                self.assertEqual(shots, [])
+
+    def test_rejected_emulators_receive_only_read_only_checks(self):
+        for command, result in (
+            ("shell getprop ro.build.version.sdk", proc("33")),
+            ("shell getprop ro.build.version.sdk", proc("35")),
+            ("shell getprop ro.build.version.sdk", proc("34", returncode=1)),
+            ("shell getprop ro.product.cpu.abi", proc("arm64-v8a")),
+            ("shell getprop ro.kernel.qemu", proc("0")),
+            ("shell getenforce", proc("Permissive")),
+            ("shell pm path io.xudao.android", proc("package:/data/app/base.apk")),
+            ("shell pm path io.xudao.android", proc(stderr="offline", returncode=1)),
+        ):
+            with self.subTest(command=command, result=result):
+                rc, calls, shots = self.run_smoke({command: result})
+                self.assertEqual(rc, 1)
+                self.assertEqual(calls[-1], command)
+                for cmd in calls:
+                    self.assertTrue(cmd.startswith(("shell getprop ", "shell getenforce",
+                                                    "shell pm path ")), cmd)
+                self.assertEqual(shots, [])
+
+    def test_unconfirmed_install_does_not_capture_or_stop(self):
+        for result in (proc(returncode=1), proc("no confirmation"), proc("No Success")):
+            with self.subTest(result=result):
+                rc, calls, shots = self.run_smoke({"install": result})
+                self.assertEqual(rc, 1)
+                self.assertEqual(calls[-1], "install")
+                self.assertEqual(shots, [])
+
+    def test_supported_emulator_keeps_screenshots_and_cleanup_after_install(self):
+        for api, fail_ui in (("34", False), ("34", True), ("35", False)):
+            with self.subTest(api=api, fail_ui=fail_ui):
+                rc, calls, shots = self.run_smoke(
+                    {"shell getprop ro.build.version.sdk": proc(api)},
+                    api=api, fail_ui=fail_ui,
+                )
+                self.assertEqual(rc, 1 if fail_ui else 0)
+                self.assertEqual(calls.count("install"), 1)
+                self.assertEqual(calls[-1], "shell am force-stop io.xudao.android")
+                self.assertIn(call("failure.png" if fail_ui else "disconnected.png"), shots)
 
 
 class VpnStateTests(unittest.TestCase):

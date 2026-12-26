@@ -24,7 +24,9 @@ if [ "$1" = shell ]; then
     shift
     case "$*" in
         'getprop ro.kernel.qemu') printf '%s\\n' "$XUDAO_FAKE_QEMU" ;;
-        'getprop ro.build.version.sdk') printf '%s\\n' "$XUDAO_FAKE_SDK" ;;
+        'getprop ro.build.version.sdk')
+            printf '%s\\n' "$XUDAO_FAKE_SDK"
+            exit "${XUDAO_FAKE_SDK_RC:-0}" ;;
         'pm list instrumentation') printf '%s\\n' "$XUDAO_FAKE_INSTRUMENTATION" ;;
         'pm list packages') printf '%s\\n' "$XUDAO_FAKE_PACKAGES" ;;
         'appops set '*) ;;
@@ -38,12 +40,12 @@ exit 0
 """
 
 
-def script_blocks(text: str) -> list[str]:
-    """Return the literal `script: |` blocks from a workflow."""
+def script_blocks(text: str, key: str = "script") -> list[str]:
+    """Return the literal shell blocks for a workflow key."""
     lines = text.splitlines()
     blocks = []
     for index, line in enumerate(lines):
-        if line.strip() != "script: |":
+        if line.strip() != f"{key}: |":
             continue
         indent = len(line) - len(line.lstrip())
         block = []
@@ -56,6 +58,38 @@ def script_blocks(text: str) -> list[str]:
 
 
 class WorkflowScriptTests(unittest.TestCase):
+    def test_packaged_sdk_levels(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        check, = [s for s in script_blocks(workflow, "run") if "dump badging" in s]
+        with tempfile.TemporaryDirectory() as directory:
+            tools = Path(directory) / "build-tools" / "35.0.0"
+            tools.mkdir(parents=True)
+            aapt = tools / "aapt"
+            aapt.write_text("""#!/bin/sh
+case "$*" in
+    'dump badging xudao-debug.apk')
+        echo "sdkVersion:'$APP_MIN'"
+        echo "targetSdkVersion:'$APP_TARGET'" ;;
+    'dump badging xudao-vpn-debug-androidTest.apk') echo "sdkVersion:'$TEST_MIN'" ;;
+    *) exit 2 ;;
+esac
+""", encoding="utf-8")
+            aapt.chmod(0o755)
+            for minimum, target, fixture, valid in (
+                ("34", "36", "34", True),
+                ("33", "36", "34", False),
+                ("35", "36", "34", False),
+                ("34", "35", "34", False),
+                ("34", "36", "33", False),
+            ):
+                with self.subTest(minimum=minimum, target=target, fixture=fixture):
+                    result = subprocess.run(
+                        ["sh", "-ec", check], capture_output=True, timeout=10,
+                        env={"ANDROID_HOME": directory, "APP_MIN": minimum,
+                             "APP_TARGET": target, "TEST_MIN": fixture},
+                    )
+                    self.assertEqual(result.returncode == 0, valid, result.stderr)
+
     def test_emulator_runner_splits_each_script_line(self):
         # reactivecircus/android-emulator-runner v2.38.0 parses `script` line
         # by line and runs each line in its own `sh -c`, so a trailing
@@ -100,6 +134,7 @@ class InstrumentationScriptTests(unittest.TestCase):
                 "XUDAO_FAKE_DEVICES": "emulator-5554\tdevice",
                 "XUDAO_FAKE_QEMU": "1",
                 "XUDAO_FAKE_SDK": "34",
+                "XUDAO_FAKE_SDK_RC": "0",
                 "XUDAO_FAKE_INSTRUMENTATION": "instrumentation:io.xudao.android/io.xudao.vpntest."
                 "ServiceForwardingTest (target=io.xudao.android)",
                 "XUDAO_FAKE_PACKAGES": "package:io.xudao.android\npackage:com.android.settings",
@@ -154,21 +189,25 @@ class InstrumentationScriptTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertFalse(any("appops" in call for call in calls))
 
-    def test_runs_fixture_on_api_34_emulator(self):
-        proc, calls = self.run_script()
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(sum(call.startswith("install ") for call in calls), 2)
-        self.assertTrue(
-            any("appops set io.xudao.android ACTIVATE_VPN" in call for call in calls)
-        )
-        self.assertTrue(
-            any(
-                "appops set io.xudao.android START_FOREGROUND" in call for call in calls
-            )
-        )
-        self.assertTrue(any("am instrument" in call for call in calls))
+    def test_rejects_unsupported_or_unreadable_api_before_install(self):
+        for sdk, rc in (("33", "0"), ("", "0"), ("34x", "0"), ("34", "1")):
+            with self.subTest(sdk=sdk, rc=rc):
+                proc, calls = self.run_script(
+                    env={"XUDAO_FAKE_SDK": sdk, "XUDAO_FAKE_SDK_RC": rc}
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(calls, [
+                    "devices", "shell getprop ro.kernel.qemu",
+                    "shell getprop ro.build.version.sdk",
+                ])
 
-    def test_api_24_skips_start_foreground(self):
-        proc, calls = self.run_script(env={"XUDAO_FAKE_SDK": "24"})
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertFalse(any("START_FOREGROUND" in call for call in calls))
+    def test_runs_fixture_on_supported_emulators(self):
+        for sdk in ("34", "35"):
+            with self.subTest(sdk=sdk):
+                proc, calls = self.run_script(env={"XUDAO_FAKE_SDK": sdk})
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(sum(call.startswith("install ") for call in calls), 2)
+                for op in ("ACTIVATE_VPN", "START_FOREGROUND"):
+                    self.assertIn(f"shell appops set io.xudao.android {op} allow", calls)
+                    self.assertIn(f"shell appops get io.xudao.android {op}", calls)
+                self.assertTrue(any("am instrument" in call for call in calls))
