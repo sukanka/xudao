@@ -83,6 +83,18 @@ impl UdpHealth {
             replied > failed && replied > now - REPLY_MS,
         )
     }
+
+    /// A still-recent signed reply that a later failure superseded, with a
+    /// consistent signed deadline. Missing, tied or updated evidence keeps the
+    /// original ordering.
+    fn superseded_reply(&self, now: i64) -> bool {
+        let replied = self.last_reply.load(Ordering::Relaxed);
+        let failed = self.last_failure.load(Ordering::Relaxed);
+        replied > now - REPLY_MS
+            && replied < failed
+            && failed <= now - COOLDOWN_MS
+            && self.baseline_until.load(Ordering::Relaxed) == replied + REPLY_MS
+    }
 }
 
 enum Failure {
@@ -179,7 +191,9 @@ impl udp::UdpObserver for Feedback<'_> {
         let Some(group) = self.state.groups.get(self.group) else {
             return false;
         };
-        let mut plan = Planner::new(self.state, &selected, 443, RoutePurpose::Application);
+        // Eligibility only: keep the unmodified application order so the next
+        // client datagram, not this check, may use the stale-reply correction.
+        let mut plan = Planner::new(self.state, &selected, 443, RoutePurpose::Application, false);
         let Some(choice) = plan.choose(self.group, group, self.member_depth, false) else {
             return false;
         };
@@ -283,6 +297,9 @@ struct Planner<'a, 's> {
     now: Option<i64>,
     application_443: bool,
     proxies_only: bool,
+    /// Whether a superseded application reply may lose its ordering bonus in
+    /// the scoped first application UDP/443 baseline.
+    stale_reply_assist: bool,
     choices: HashMap<(&'a str, usize), Option<Choice<'a>>>,
 }
 
@@ -331,7 +348,7 @@ impl EngineState {
         {
             return None;
         }
-        let mut plan = Planner::new(self, selected, 443, RoutePurpose::Application);
+        let mut plan = Planner::new(self, selected, 443, RoutePurpose::Application, true);
         let next = plan.choose(name, group, member_depth, false)?.candidate;
         let health = self.group_health_view(name, group);
         if next.via.is_some()
@@ -401,7 +418,7 @@ impl EngineState {
         };
         self.activate_group(name);
         let member_depth = depth;
-        let mut plan = Planner::new(self, &selected, port, purpose);
+        let mut plan = Planner::new(self, &selected, port, purpose, true);
         let next = plan.choose(name, group, depth, true)?.candidate;
         plan.follow(next, depth, |group| {
             self.activate_group(group);
@@ -432,6 +449,7 @@ impl<'a, 's> Planner<'a, 's> {
         selected: &'s Selections,
         port: u16,
         purpose: RoutePurpose,
+        stale_reply_assist: bool,
     ) -> Self {
         Self {
             state,
@@ -439,6 +457,7 @@ impl<'a, 's> Planner<'a, 's> {
             now: (port == 443).then(|| state.udp_now()),
             application_443: port == 443 && purpose == RoutePurpose::Application,
             proxies_only: false,
+            stale_reply_assist,
             choices: HashMap::new(),
         }
     }
@@ -476,7 +495,7 @@ impl<'a, 's> Planner<'a, 's> {
                     .member(name, group)
                     .and_then(|member| self.candidate(member, depth + 1))
                     .map(Choice::fixed),
-                _ => self.automatic(name, group, depth + 1, false, false),
+                _ => self.automatic(name, group, depth + 1, false, false, None),
             };
             self.choices.insert(key, choice);
         }
@@ -516,7 +535,9 @@ impl<'a, 's> Planner<'a, 's> {
     ) -> Option<Choice<'a>> {
         // Reserve the original turn before applying application feedback. A
         // smaller pool must never determine whether this is a DIRECT turn.
-        let mut baseline = self.automatic(name, group, depth, advance, true)?;
+        let mut assisted = None;
+        let mut baseline =
+            self.automatic(name, group, depth, advance, true, Some(&mut assisted))?;
         let winner = &mut baseline.candidate;
         if !self.application_443
             || winner.availability != Availability::Ready
@@ -524,8 +545,30 @@ impl<'a, 's> Planner<'a, 's> {
                 winner.leaf.proxy,
                 ProxyOutbound::Direct | ProxyOutbound::Reject
             )
-            || winner.leaf.udp.as_ref()?.status(self.now?).0 != Availability::Cooling
         {
+            return Some(baseline);
+        }
+        // The original winner alone decides the replacement pass; the assisted
+        // alternative is applied only after that decision.
+        let now = self.now?;
+        let winner_status = winner.leaf.udp.as_ref()?.status(now);
+        if winner_status.0 != Availability::Cooling {
+            if let Some(candidate) = assisted
+                && winner_status == (Availability::Ready, false)
+                && winner
+                    .leaf
+                    .udp
+                    .as_ref()
+                    .is_some_and(|health| health.superseded_reply(now))
+                && candidate
+                    .leaf
+                    .udp
+                    .as_ref()
+                    .is_some_and(|health| health.status(now).0 == Availability::Ready)
+                && self.state.permits_tcp_alternative(&candidate.leaf.proxy)
+            {
+                return Some(Choice::fixed(candidate));
+            }
             return Some(baseline);
         }
         // Without a usable proxy sibling keep this leaf, but do not advertise
@@ -538,7 +581,7 @@ impl<'a, 's> Planner<'a, 's> {
             ..*self
         };
         let Some(alternative) = proxies
-            .automatic(name, group, depth, false, true)
+            .automatic(name, group, depth, false, true, None)
             .filter(|choice| choice.candidate.availability == Availability::Ready)
         else {
             return Some(baseline);
@@ -559,6 +602,7 @@ impl<'a, 's> Planner<'a, 's> {
         depth: usize,
         advance: bool,
         first: bool,
+        assisted: Option<&mut Option<Candidate<'a>>>,
     ) -> Option<Choice<'a>> {
         let health = self.state.group_health_view(name, group);
         let url_test = group.kind == GroupKind::UrlTest;
@@ -600,6 +644,11 @@ impl<'a, 's> Planner<'a, 's> {
             None
         };
         let tcp_affinity = use_http_choice && self.now.is_some();
+        // The stale-reply correction only applies to a saved winner in the
+        // scoped first application pass; it never changes eligibility.
+        let assist = self.stale_reply_assist && short_median && selected.is_some();
+        let mut best_raw: Option<Ranked<'a>> = None;
+        let mut signed_verified = 0u8;
         let mut current = None;
         let mut fastest_http: Option<Ranked<'a>> = None;
         let mut best: Option<Ranked<'a>> = None;
@@ -629,6 +678,14 @@ impl<'a, 's> Planner<'a, 's> {
                 delay,
                 http,
             };
+            if assist
+                && rank.candidate.availability == Availability::Ready
+                && rank.alive
+                && rank.delay.is_some_and(|delay| delay > 0)
+                && best_raw.is_none_or(|previous| rank.delay < previous.delay)
+            {
+                best_raw = Some(rank);
+            }
             let saved = selected
                 .as_ref()
                 .is_some_and(|s| s.eq_ignore_ascii_case(member));
@@ -650,12 +707,18 @@ impl<'a, 's> Planner<'a, 's> {
             match best {
                 Some(previous) if rank.priority() < previous.priority() => continue,
                 Some(previous) if rank.priority() == previous.priority() => {
+                    if assist && rank.candidate.verified {
+                        signed_verified = (signed_verified + 1).min(2);
+                    }
                     if url_test && rank.prefer_for_url_test(previous) {
                         best = Some(rank);
                     }
                 }
                 _ => {
                     best = Some(rank);
+                    if assist {
+                        signed_verified = u8::from(rank.candidate.verified);
+                    }
                     pool.clear();
                 }
             }
@@ -695,6 +758,25 @@ impl<'a, 's> Planner<'a, 's> {
                 <= group.tolerance_ms.unwrap_or(DEFAULT_HEALTH_TOLERANCE_MS)
         {
             return Some(Choice::fixed(current.candidate));
+        }
+        // The original winner is always returned here. A superseded application
+        // reply may offer an alternative only through the caller's stack-local
+        // option, so the winner's application cooldown still decides the
+        // replacement pass.
+        if let Some(out) = assisted
+            && assist
+            && signed_verified == 1
+            && best.candidate.verified
+            && best.candidate.availability == Availability::Ready
+            && best.alive
+            && best.delay.is_some_and(|delay| delay > 0)
+            && let Some(current) = current
+            && current.alive
+            && current.candidate.availability == Availability::Cooling
+            && let Some(raw) = best_raw
+            && raw.candidate.name != best.candidate.name
+        {
+            *out = Some(raw.candidate);
         }
         Some(Choice::fixed(best.candidate))
     }

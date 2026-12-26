@@ -547,21 +547,7 @@ fn outbound_json(state: &ApiState, name: &str, outbound: Option<&Outbound>) -> V
 }
 
 fn group_json(state: &ApiState, config: &Config, name: &str, group: &ProxyGroup) -> Value {
-    let now = state.engine.group_now(name).unwrap_or_default();
-    // The engine records health per outbound. A group's delay and history
-    // therefore reflect its currently selected member.
-    let (delay, history) = if now.is_empty() {
-        (state.engine.delay(name).unwrap_or(0), Vec::new())
-    } else {
-        let health = state.engine.health_entry(&now);
-        (
-            health
-                .as_ref()
-                .and_then(|entry| entry.delay)
-                .unwrap_or_else(|| state.engine.delay(name).unwrap_or(0)),
-            history_json(health.as_ref()),
-        )
-    };
+    let (now, delay, health) = state.engine.group_preview(name).unwrap_or_default();
     let mut value = json!({
         "name": name,
         "type": group.kind.clash_type(),
@@ -569,7 +555,7 @@ fn group_json(state: &ApiState, config: &Config, name: &str, group: &ProxyGroup)
         "alive": state.engine.is_alive(name),
         "delay": delay,
     });
-    value["history"] = Value::Array(history);
+    value["history"] = Value::Array(history_json(health.as_ref()));
     value["all"] = if name == GLOBAL && !config.groups.contains_key(GLOBAL) {
         // Only reorder the display: the first runtime member sets the default route.
         let nodes = group
