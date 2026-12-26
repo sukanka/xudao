@@ -45,6 +45,12 @@ Answer ordinary questions and status requests without dispatching work. Only
 
 ## Restore the board or continue a task
 
+For duplicate task IDs, stale dependencies or conflicts between session status
+and Git, first check the relevant commits, worktrees and active assignments.
+Never overwrite records without verification or assign the same work twice.
+Report unresolved conflicts. Pause only the affected tasks and let other work
+continue.
+
 - When asked to restore the board or resume work, map only relevant unfinished
   items, dependencies first. Skip `done`. Give each new request a permanent,
   unused `XUD-xxx` ID. Match session subjects by prefix such as `[XUD-007]`.

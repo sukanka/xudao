@@ -1,7 +1,7 @@
 version = 1
 
 # Each owner names the responsible role. Status is one of proposed, ready,
-# in_progress, blocked or done. A blocked task can describe its blocker in `blocker`.
+# in_progress, blocked or done. For `blocked`, record the reason in `blocker`.
 
 [[tasks]]
 id = "XUD-001"
