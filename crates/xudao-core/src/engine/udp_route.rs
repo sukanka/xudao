@@ -495,7 +495,7 @@ impl<'a, 's> Planner<'a, 's> {
                     .member(name, group)
                     .and_then(|member| self.candidate(member, depth + 1))
                     .map(Choice::fixed),
-                _ => self.automatic(name, group, depth + 1, false, false),
+                _ => self.automatic(name, group, depth + 1, false, false, None),
             };
             self.choices.insert(key, choice);
         }
@@ -535,7 +535,9 @@ impl<'a, 's> Planner<'a, 's> {
     ) -> Option<Choice<'a>> {
         // Reserve the original turn before applying application feedback. A
         // smaller pool must never determine whether this is a DIRECT turn.
-        let mut baseline = self.automatic(name, group, depth, advance, true)?;
+        let mut assisted = None;
+        let mut baseline =
+            self.automatic(name, group, depth, advance, true, Some(&mut assisted))?;
         let winner = &mut baseline.candidate;
         if !self.application_443
             || winner.availability != Availability::Ready
@@ -543,8 +545,30 @@ impl<'a, 's> Planner<'a, 's> {
                 winner.leaf.proxy,
                 ProxyOutbound::Direct | ProxyOutbound::Reject
             )
-            || winner.leaf.udp.as_ref()?.status(self.now?).0 != Availability::Cooling
         {
+            return Some(baseline);
+        }
+        // The original winner alone decides the replacement pass; the assisted
+        // alternative is applied only after that decision.
+        let now = self.now?;
+        let winner_status = winner.leaf.udp.as_ref()?.status(now);
+        if winner_status.0 != Availability::Cooling {
+            if let Some(candidate) = assisted
+                && winner_status == (Availability::Ready, false)
+                && winner
+                    .leaf
+                    .udp
+                    .as_ref()
+                    .is_some_and(|health| health.superseded_reply(now))
+                && candidate
+                    .leaf
+                    .udp
+                    .as_ref()
+                    .is_some_and(|health| health.status(now).0 == Availability::Ready)
+                && self.state.permits_tcp_alternative(&candidate.leaf.proxy)
+            {
+                return Some(Choice::fixed(candidate));
+            }
             return Some(baseline);
         }
         // Without a usable proxy sibling keep this leaf, but do not advertise
@@ -557,7 +581,7 @@ impl<'a, 's> Planner<'a, 's> {
             ..*self
         };
         let Some(alternative) = proxies
-            .automatic(name, group, depth, false, true)
+            .automatic(name, group, depth, false, true, None)
             .filter(|choice| choice.candidate.availability == Availability::Ready)
         else {
             return Some(baseline);
@@ -578,6 +602,7 @@ impl<'a, 's> Planner<'a, 's> {
         depth: usize,
         advance: bool,
         first: bool,
+        assisted: Option<&mut Option<Candidate<'a>>>,
     ) -> Option<Choice<'a>> {
         let health = self.state.group_health_view(name, group);
         let url_test = group.kind == GroupKind::UrlTest;
@@ -734,10 +759,12 @@ impl<'a, 's> Planner<'a, 's> {
         {
             return Some(Choice::fixed(current.candidate));
         }
-        // A superseded application reply may lose only its ordering bonus when a
-        // saved, HTTP-live, baseline-cooling winner and the unique signed-verified
-        // old winner remain. The raw minimum keeps configured tie order.
-        if assist
+        // The original winner is always returned here. A superseded application
+        // reply may offer an alternative only through the caller's stack-local
+        // option, so the winner's application cooldown still decides the
+        // replacement pass.
+        if let Some(out) = assisted
+            && assist
             && signed_verified == 1
             && best.candidate.verified
             && best.candidate.availability == Availability::Ready
@@ -748,24 +775,8 @@ impl<'a, 's> Planner<'a, 's> {
             && current.candidate.availability == Availability::Cooling
             && let Some(raw) = best_raw
             && raw.candidate.name != best.candidate.name
-            && let Some(now) = self.now
-            && best
-                .candidate
-                .leaf
-                .udp
-                .as_ref()
-                .is_some_and(|health| health.superseded_reply(now))
-            && raw
-                .candidate
-                .leaf
-                .udp
-                .as_ref()
-                .is_some_and(|health| health.status(now).0 == Availability::Ready)
-            && self
-                .state
-                .permits_tcp_alternative(&raw.candidate.leaf.proxy)
         {
-            return Some(Choice::fixed(raw.candidate));
+            *out = Some(raw.candidate);
         }
         Some(Choice::fixed(best.candidate))
     }
