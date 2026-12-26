@@ -296,6 +296,9 @@ enum Observation {
     Sampling {
         first: Instant,
         second: Option<Instant>,
+        // Latest send between an eligible second and the one-second span. It
+        // preserves a qualifying window once the first sample expires.
+        successor: Option<Instant>,
     },
     Armed {
         deadline: Instant,
@@ -319,16 +322,32 @@ impl Observation {
                 *self = Self::Sampling {
                     first: Instant::now(),
                     second: None,
+                    successor: None,
                 };
             }
-            Self::Sampling { first, second } => {
+            Self::Sampling {
+                first,
+                second,
+                successor,
+            } => {
                 let now = Instant::now();
                 if now - *first >= QUIC_STALL_TIMEOUT {
-                    // Only a still-recent second send can start the next window.
-                    *first = second
+                    // Discard expired samples. A fresh second and its successor
+                    // keep the qualifying suffix; a fresh successor alone starts
+                    // the next window from that send.
+                    let fresh_second = second
                         .take()
-                        .filter(|&sent| now - sent < QUIC_STALL_TIMEOUT)
-                        .unwrap_or(now);
+                        .filter(|&sent| now - sent < QUIC_STALL_TIMEOUT);
+                    let fresh_successor = successor
+                        .take()
+                        .filter(|&sent| now - sent < QUIC_STALL_TIMEOUT);
+                    match fresh_second {
+                        Some(promoted) => {
+                            *first = promoted;
+                            *second = fresh_successor;
+                        }
+                        None => *first = fresh_successor.unwrap_or(now),
+                    }
                 }
                 let span = now - *first;
                 if let Some(second) = second {
@@ -338,6 +357,10 @@ impl Observation {
                         *self = Self::Armed {
                             deadline: *first + QUIC_STALL_TIMEOUT,
                         };
+                    } else if span < QUIC_STALL_MIN_SPAN && now - *second >= QUIC_SEND_GAP {
+                        // Retain the latest qualifying send so an expired first
+                        // sample cannot mask this window on the next send.
+                        *successor = Some(now);
                     }
                 } else if span >= QUIC_SEND_GAP {
                     *second = Some(now);
