@@ -1,5 +1,9 @@
 # 0008: Process and UID metadata sources
 
+> [ADR 0077](0077-android-14-minimum.md) supersedes the earlier Android
+> minimum and pre-API 29 compatibility requirements. Android 14 (API 34) is
+> the minimum. UID lookup can still fail on supported devices.
+
 - Status: accepted
 - Date: 2026-12-08
 - Deciders: xudao maintainers

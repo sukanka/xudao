@@ -1,5 +1,8 @@
 # 0067: Native Compose Android client
 
+> [ADR 0077](0077-android-14-minimum.md) supersedes the API 24 minimum below.
+> The client and VPN library now require Android 14 (API 34).
+
 - Status: accepted
 - Date: 2026-12-18
 - Deciders: xudao maintainers

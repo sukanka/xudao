@@ -1,5 +1,9 @@
 # 0011: Unrooted Android VpnService vertical slice
 
+> [ADR 0077](0077-android-14-minimum.md) supersedes the provisional Android
+> minimum and test targets below Android 14 (API 34). The original test plan
+> and results remain here for historical context.
+
 - Status: proposed
 - Date: 2026-12-08
 - Deciders: xudao maintainers
