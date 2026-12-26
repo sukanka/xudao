@@ -73,24 +73,31 @@ Rust.
     adding tests, docs or error handling and avoid refactoring. When updating
     English docs, update `zh-CN` or mark the translation pending. Keep stable
     error codes and English messages.
-11. **Agent workflow.** The lead breaks down and delegates work, running
-    independent assignments in parallel where possible. The lead never edits
-    files. Each subagent works in its own `git worktree` (for example
-    `.worktrees/<task>`, Git-ignored) on a dedicated branch with full context
-    and a disjoint write scope. Never share a worktree. The lead reviews the
-    diff and validation evidence before merging accepted changes into the main
-    branch, then removes only the task's temporary worktree and branch.
+11. **Agent workflow.** The lead decomposes the request, dispatches work in
+    parallel where possible, coordinates members and relays progress. It never
+    edits files, runs tests, accepts work, merges or cleans up. Product and
+    architecture roles may split a delegated area into bounded level-two tasks
+    with their own worktrees, branches, write scopes and board tasks; level-two
+    members never dispatch. Each subagent works in its own `git worktree` (for
+    example `.worktrees/<task>`, Git-ignored) on a dedicated branch with full
+    context and a disjoint write scope. Never share a worktree. A single
+    dedicated integrator independently reviews the diff and validation evidence,
+    accepts and merges approved changes into the main branch, and removes only
+    the task's temporary worktree and branch. Authors never accept or merge
+    their own work.
 12. **Models.** Unless the user specifies otherwise, prefer GPT-6.3 Astra for
     planning and acceptance. For development, diagnosis, tests and quality gates,
-    prefer DeepSeek V4.1 Flash via Mistral AI, then the same model through other
-    authorized providers. Verify availability and report any fallback.
+    prefer DeepSeek V4.1 Flash via Mistral AI through the authorized `magpie`
+    route (`rv/mistral/deepseek-v4-1-flash-1017`), then the same model through
+    other authorized providers. Verify availability and report any fallback.
 
 ## Team startup
 
 For team restoration, new development or resumed work, the root agent first
 reads the [team guide](docs/team/README.md) and its three linked records.
-Answer ordinary questions and status requests without dispatching work.
-Subagents never start another team.
+The root session creates the dedicated integrator role when it restores or
+reinitializes the team. Answer ordinary questions and status requests without
+dispatching work. Subagents never start another team.
 
 ## Where to look
 
@@ -103,8 +110,9 @@ Subagents never start another team.
 
 ## Agent checklist
 
-- **Every task:** the main agent decomposes, dispatches, and reviews; subagents
-  perform all edits in separate worktrees (rule 11).
+- **Every task:** the main agent decomposes and dispatches; subagents perform
+  all edits in separate worktrees; the dedicated integrator accepts, merges and
+  cleans up (rule 11).
 - **Before:** read this file, `docs/architecture.md` and relevant ADRs. Verify
   that planned crates exist. Write any requested ADR before implementation.
 - **During:** keep to the requested scope and respect platform gates.
