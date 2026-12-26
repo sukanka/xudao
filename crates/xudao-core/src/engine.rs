@@ -2974,17 +2974,17 @@ impl EngineState {
                         self.member_delay(member, 0, health, selected)
                     }
                 };
-                let mut best: Option<(String, u32)> = None;
+                let mut best: Option<(&String, u32)> = None;
                 for member in &group.members {
                     if !alive(member) {
                         continue;
                     }
                     let delay = rank(member).unwrap_or(u32::MAX);
-                    if best.as_ref().is_none_or(|(_, current)| delay < *current) {
-                        best = Some((member.clone(), delay));
+                    if best.is_none_or(|(_, current)| delay < current) {
+                        best = Some((member, delay));
                     }
                 }
-                Some(best.map_or_else(|| first.clone(), |(member, _)| member))
+                Some(best.map_or_else(|| first.clone(), |(member, _)| member.clone()))
             }
             GroupKind::Fallback => Some(
                 group
