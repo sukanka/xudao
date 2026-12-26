@@ -67,27 +67,24 @@ result = "With API 34 expected and 35 reported, main returned 1 and skipped inst
 id = "XUD-007"
 title = "Keep Android smoke preflight read-only on rejection"
 owner = "dev"
-status = "proposed"
+status = "done"
 depends_on = ["XUD-005", "XUD-006"]
 write_scopes = [".github/scripts/android_smoke.py", ".github/scripts/test_android_smoke.py"]
 acceptance = """\
 Test main offline with fake adb and a stub HTTP server. Reject API, ABI, emulator identity \
 or SELinux mismatches with a nonzero exit and no install, density change, screenshot or \
-force-stop. Preserve API 24/34 x86_64 success and cleanup for the app installed by the run. \
-Submit the commit for independent QA."""
+force-stop. Preserve API 34 x86_64 success and cleanup for the app installed by the run."""
+result = "XUD-047 implemented the fix in 64301b9 under the new Android 14 minimum."
 
 [[tasks]]
 id = "XUD-008"
 title = "Verify Android preflight rejection and normal cleanup"
 owner = "qa"
-status = "proposed"
+status = "done"
 depends_on = ["XUD-007"]
 write_scopes = []
-acceptance = """\
-In a fresh worktree at the XUD-007 commit, run python3 -B -m unittest discover -s .github/scripts -p 'test_android_*.py'. \
-Independently simulate two emulators with API 34 expected. For API 35, verify nonzero exit, \
-read-only checks and zero screenshots. For API 34, verify final force-stop after a successful install. \
-Report the commit, test results and observed calls to the lead before integration."""
+acceptance = "With API 34 expected, independently simulate APIs 33, 34 and 35 and check installation, screenshots and cleanup."
+result = "XUD-049 verified offline on e1f18a5 that APIs 33 and 35 triggered no install, screenshot or force-stop and API 34 retained install and cleanup."
 
 [[tasks]]
 id = "XUD-009"
@@ -327,31 +324,239 @@ status = "done"
 depends_on = ["XUD-031"]
 write_scopes = ["docs/adr/0076-confirmed-backup-lifetime.md", "docs/adr/README.md"]
 acceptance = "Specify safe retention for direct proxy-only URL-test groups without changing expiry, manual choices or pending confirmation checks."
-result = "ADR 0076 was recorded on docs/xud032-backup-lifetime at ae969e4 as a design for follow-up work."
+result = "ADR 0076 in 57db809 defines the lifetime and invalidation rules for confirmed backups."
 
 [[tasks]]
 id = "XUD-033"
 title = "Preserve confirmed URL-test backups across unrelated changes"
 owner = "dev"
-status = "in_progress"
+status = "done"
 depends_on = ["XUD-032"]
 write_scopes = ["crates/xudao-core/src/engine.rs", "crates/xudao-core/src/engine/tcp.rs", "crates/xudao-core/src/engine/udp_route.rs", "crates/xudao-core/src/engine/backup.rs"]
 acceptance = "Preserve eligible backups and original deadlines only across equivalent provider updates or unrelated selections, without extra probes or stale confirmations."
+result = "Commit dd59761 preserves confirmed backups for eligible URL-test groups and keeps global checks on pending confirmations."
 
 [[tasks]]
 id = "XUD-034"
 title = "Test confirmed backup lifetime across provider transactions"
 owner = "qa"
-status = "in_progress"
+status = "done"
 depends_on = ["XUD-032"]
 write_scopes = ["crates/xudao-core/src/engine/tests/udp_selection.rs", "crates/xudao-core/src/engine/tests/backup_lifetime.rs"]
 acceptance = "Reproduce the v0.2.7 regression and test expiry and invalidation on pin, endpoint, order and health ownership changes."
+result = "Commit 794e4ab adds regression coverage for unrelated edits, real provider transactions, deadline boundaries and invalidation."
 
 [[tasks]]
 id = "XUD-035"
 title = "Explain confirmed backup lifetime in both languages"
 owner = "dev"
-status = "in_progress"
+status = "done"
 depends_on = ["XUD-032"]
 write_scopes = ["docs/config.md", "docs/i18n/zh-CN/config.md", "docs/releases/v0.2.8.md", "docs/i18n/zh-CN/releases/v0.2.8.md"]
 acceptance = "Explain which edits preserve or invalidate a confirmed backup in English and Simplified Chinese guidance and draft highlights."
+result = "Commit 3ed68b9 updated the two configuration guides and draft highlights."
+
+[[tasks]]
+id = "XUD-036"
+title = "Prepare v0.2.8 version metadata"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-032"]
+write_scopes = ["Cargo.toml", "Cargo.lock", "packaging/arch/PKGBUILD", "android/app/build.gradle.kts"]
+acceptance = "Align workspace, lockfile, Arch and Android versions and verify stable release detection locally."
+result = "The tested product history on release/xudao-0.2.8 included the version update at e1f18a5."
+
+[[tasks]]
+id = "XUD-037"
+title = "Check the backup fix before the Android minimum changed"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-033", "XUD-034", "XUD-035", "XUD-036", "XUD-039"]
+write_scopes = []
+acceptance = "Compare recovery, timing and pin behavior against v0.2.7 and run the offline workspace and script tests."
+result = "Before the Android 14 change, 996c82b passed 1,775 Rust tests with zero failures and 45 ignored, plus 33 Python tests."
+
+[[tasks]]
+id = "XUD-038"
+title = "Review backup invalidation independently"
+owner = "architect"
+status = "done"
+depends_on = ["XUD-033", "XUD-034", "XUD-035", "XUD-036"]
+write_scopes = []
+acceptance = "Check ADR 0076 equivalence, expiry, stale confirmations, runtime cost and regression coverage."
+result = "Completed the independent review of the Linux backup changes before the Android 14 update."
+
+[[tasks]]
+id = "XUD-039"
+title = "Recheck v0.2.7 with the upgraded compiler"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-023"]
+write_scopes = []
+acceptance = "Run formatting and offline locked workspace Clippy with the matching Rust 1.103 nightly toolchain."
+result = "Both checks passed on a clean v0.2.7 baseline with no reproducible compiler regression."
+
+[[tasks]]
+id = "XUD-040"
+title = "Distinguish visible browser content from initial paint"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-026"]
+write_scopes = []
+acceptance = "Test content classification, resource errors, redaction and immediate stops on access restrictions offline."
+result = "The observer passed 31 synthetic DOM cases and nine navigation scenarios, with real rendering still unverified."
+
+[[tasks]]
+id = "XUD-041"
+title = "Publish and verify the reviewed v0.2.8 product revision"
+owner = "lead"
+status = "blocked"
+depends_on = ["XUD-037", "XUD-038", "XUD-044", "XUD-049", "XUD-050", "XUD-053"]
+write_scopes = []
+acceptance = "Publish only the reviewed product revision and verify its tag and Linux assets before local integration."
+blocker = "Await official APK and emulator verification in XUD-053."
+
+[[tasks]]
+id = "XUD-042"
+title = "Upgrade Arch from a verified release"
+owner = "dev"
+status = "blocked"
+depends_on = ["XUD-041"]
+write_scopes = []
+acceptance = "Verify the package, backup and v0.2.7 rollback option, preflight offline, then check service and selections after restart."
+blocker = "XUD-041 must verify the published package."
+
+[[tasks]]
+id = "XUD-043"
+title = "Check browsing and routing after the upgrade"
+owner = "qa"
+status = "blocked"
+depends_on = ["XUD-042", "XUD-040"]
+write_scopes = []
+acceptance = "Compare visible content, timing, TCP and UDP routes and passive selection without extra probes or retries, stopping at access restrictions."
+blocker = "Await the verified installation in XUD-042."
+
+[[tasks]]
+id = "XUD-044"
+title = "Stress backup retention in a 161-member group"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-033", "XUD-034", "XUD-036"]
+write_scopes = []
+acceptance = "Exercise unrelated edits, local provider updates, invalidation and the 30- and 60-second boundaries offline."
+result = "All four rounds on 996c82b passed with 600 edits and 24 local provider refreshes per round, preserving both deadlines."
+
+[[tasks]]
+id = "XUD-045"
+title = "Set Android 14 as the supported minimum"
+owner = "pm"
+status = "done"
+depends_on = []
+write_scopes = ["AGENTS.md", "docs/adr/0077-android-14-minimum.md", "docs/adr/README.md", "docs/adr/0008-process-metadata.md", "docs/adr/0011-android-vpnservice.md", "docs/adr/0067-android-client.md"]
+acceptance = "Record the new minimum and supersede older requirements while preserving historical results."
+result = "ADR 0077 in c33a0bd replaces the earlier API 24 minimum with Android 14 (API 34) for the app, VPN library, JNI and CI."
+
+[[tasks]]
+id = "XUD-046"
+title = "Require API 34 in the app and VPN library"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-045"]
+write_scopes = ["android"]
+acceptance = "Raise both minimum SDKs and retire obsolete compatibility code while preserving runtime protections and SDK 36 targets."
+result = "Commit 6e75dba updated Gradle and Kotlin for the Android 14 minimum."
+
+[[tasks]]
+id = "XUD-047"
+title = "Align native builds and emulator checks with API 34"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-045"]
+write_scopes = [".github/workflows/android.yml", ".github/scripts/android_smoke.py", ".github/scripts/test_android_smoke.py", ".github/scripts/android_instrumentation.sh", ".github/scripts/test_android_instrumentation.py"]
+acceptance = "Use NDK platform 34, check APK SDK metadata, keep signature and alignment checks and reject mismatched targets safely."
+result = "Commit 64301b9 sets the API 34 emulator baseline and implements the XUD-007 preflight fix."
+
+[[tasks]]
+id = "XUD-048"
+title = "Synchronize Android support and build guidance"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-045"]
+write_scopes = [
+    "README.md", "README.zh-CN.md", "docs/android-app.md", "docs/android-native.md",
+    "docs/android-service.md", "docs/android-owner-uid.md", "docs/android-udp.md",
+    "docs/android-socket-protection.md", "docs/architecture.md", "docs/engineering.md",
+    "docs/config.md", "docs/features.md", "docs/i18n/zh-CN/android-app.md",
+    "docs/i18n/zh-CN/features.md", "docs/i18n/zh-CN/config.md",
+    "docs/releases/v0.2.8.md", "docs/i18n/zh-CN/releases/v0.2.8.md",
+]
+acceptance = "Update English and Simplified Chinese guides and highlights while retaining historical checks."
+result = "Commit 5af19b5 documents the API 34 minimum, SDK targets and kernel requirements."
+
+[[tasks]]
+id = "XUD-049"
+title = "Verify the combined Android 14 and Linux candidate"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-046", "XUD-047", "XUD-048", "XUD-037", "XUD-038"]
+write_scopes = []
+acceptance = "Check offline Rust, Python and Android preflight behavior, package metadata and guidance."
+result = "The combined tree tested at e1f18a5 passed formatting, Clippy, 1,775 Rust tests with 45 ignored and 39 Python tests, including the XUD-008 preflight review."
+
+[[tasks]]
+id = "XUD-050"
+title = "Review Android runtime and packaging changes independently"
+owner = "architect"
+status = "done"
+depends_on = ["XUD-046", "XUD-047", "XUD-048"]
+write_scopes = []
+acceptance = "Review Gradle, Kotlin, JNI targets, emulator checks and support guidance for release blockers."
+result = "The architect completed the independent runtime and packaging review of the Android 14 changes."
+
+[[tasks]]
+id = "XUD-051"
+title = "Check compiler support and Cargo defaults for split metadata"
+owner = "qa"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Distinguish the stable compiler option from Cargo defaults across supported toolchains."
+result = "Rust 1.101 stabilized rustc -Cembed-metadata=no, while stable Cargo 1.101 did not enable it by default and both tested 1.103 nightlies did."
+
+[[tasks]]
+id = "XUD-052"
+title = "Measure disk usage with separate library metadata"
+owner = "qa"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Compare default metadata splitting with forced embedding in otherwise identical offline builds."
+result = "Nightly passed -Z embed-metadata=no for 32/32 xudao-common and 37/37 xudao-rules library builds, reducing sample du -sb sizes by 25.12% and 26.47% respectively."
+
+[[tasks]]
+id = "XUD-053"
+title = "Verify packaged Android 14 artifacts in the official workflow"
+owner = "lead"
+status = "in_progress"
+depends_on = ["XUD-049", "XUD-050", "XUD-055"]
+write_scopes = []
+acceptance = "Check both APK minimums, target SDK, signatures, ABIs, 16 KB alignment, host JNI, lint and API 34 smoke and instrumentation on the reviewed product revision."
+
+[[tasks]]
+id = "XUD-054"
+title = "Align existing local role and commit conventions"
+owner = "architect"
+status = "in_progress"
+depends_on = []
+write_scopes = ["AGENTS.md", "docs/team/roster.toml", "docs/team/README.md", "docs/i18n/zh-CN/team/README.md"]
+acceptance = "Record model preferences, availability checks, branch conventions and display-name attribution in the existing local team configuration."
+
+[[tasks]]
+id = "XUD-055"
+title = "Normalize model attribution on the unpublished product branch"
+owner = "lead"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Update only the model trailers of the nine unpublished commits and verify the reviewed file trees."
+result = "All nine trees matched after the trailer update, with e1f18a5 as the reviewed candidate on release/xudao-0.2.8."

@@ -1,11 +1,62 @@
 # xudao project handoff
 
-## Linux selection stability · 2026-12-26
+## Current checkpoint · 2026-12-26
 
-Linux `v0.2.7` (`e4456d6`) is published and Arch package `0.2.7-1` is installed.
-Independent review, the release workflow and Linux cross-builds passed. All
-eight asset digests matched `SHA256SUMS`. The [board](board.toml) tracks the
-release, upgrade and follow-up work. Keep these team records local.
+Linux `v0.2.7` (`e4456d6`, Arch `0.2.7-1`) remains installed. The separate
+`release/xudao-0.2.8` candidate `e1f18a5` includes the backup lifetime fix and
+Android 14 minimum. It remains unpublished and uninstalled. All nine product
+commits retained their reviewed file trees after attribution updates. Keep
+the [board](board.toml) and handoff local.
+
+### Android 14 minimum
+
+The user chose Android 14 (API 34) as the minimum, superseding the earlier
+low `minSdk` policy. Candidate commits cover ADR 0077 (`c33a0bd`), Gradle and
+Kotlin (`6e75dba`), native builds and CI (`64301b9`), and bilingual guides
+(`5af19b5`). Both modules and JNI builds use API 34 as the minimum. Compile
+and target SDKs remain 36. Emulator checks use API 34 x86_64 only. The three
+native ABIs, 16 KB alignment checks and separate kernel policy remain in place.
+
+XUD-047 resolves XUD-007. Independent offline verification (XUD-008 within
+XUD-049) simulated a job expecting API 34. APIs 33 and 35 triggered no install,
+screenshot or force-stop. API 34 retained normal installation and cleanup.
+API 24 coverage is historical.
+
+XUD-049 passed formatting, Clippy, 1,775 Rust tests (45 ignored) and 39 Python
+tests. XUD-050 completed the independent Android review. XUD-053 is in progress
+for `e1f18a5` on `feat/verify-android14-e1f18a5`. Confirm the official APK
+checks and API 34 emulator results before XUD-041 publication, XUD-042 upgrade
+and XUD-043 observation.
+
+XUD-054 is updating existing local role preferences on `chore/xud054-team-models`
+from `78c916c`. Check the model catalog before assigning work. Only GPT-6.3
+Astra was available. The requested Mistral AI DeepSeek V4.1 Flash preference
+has not been used.
+
+### Rust build disk usage
+
+Rust 1.101 stabilized `rustc -Cembed-metadata=no`. Stable Cargo 1.101 did
+not enable it by default. Both tested 1.103 nightlies, including the
+[pinned CI toolchain](../engineering.md#1-toolchain-and-repository), passed
+`-Z embed-metadata=no` automatically for eligible library builds (XUD-051).
+The older 1.88, 1.89 and 1.98 compatibility builds lack this feature.
+
+XUD-052 compared isolated offline builds with the same `debug=0` and
+`incremental=0` settings. Sizes are apparent bytes from `du -sb`.
+
+| Sample | Libraries using split metadata | Forced embedding | Default | Reduction |
+| --- | ---: | ---: | ---: | ---: |
+| `xudao-common` | 32/32 | 104,043,226 | 77,911,775 | 25.12% |
+| `xudao-rules` | 37/37 | 128,667,861 | 94,607,252 | 26.47% |
+
+These figures cover only the two sample builds. Workspace and executable
+size effects remain unknown. The audit left project flags and existing caches
+unchanged.
+
+## Linux selection stability
+
+For `v0.2.7`, independent review, the release workflow and Linux cross-builds
+passed. All eight asset digests matched `SHA256SUMS`.
 
 Before upgrading, the operator backed up configuration, state, packages and
 manifests with root-only access. Both offline checks passed with the same four
@@ -43,13 +94,14 @@ and [UDP eligibility](../adr/0066-quic-transfer-health.md) still apply.
 
 ### Deployment observations
 
-Each ten-minute window included 31 passive samples at 20-second intervals.
-The `v0.2.7` window began 35 seconds after the restart.
+The first two ten-minute windows used 31 passive samples at 20-second
+intervals. The first `v0.2.7` window began 35 seconds after restart. A separate
+ten-minute window observed the warmed-up service.
 
-| Observed changes in the selected member preview | v0.2.6 | v0.2.7 |
-| --- | ---: | ---: |
-| Unpinned group used for browsing | 2 | 1 |
-| Sum across all `url-test` groups | 7 | 7 |
+| Observed member preview changes | v0.2.6 | v0.2.7 after restart | v0.2.7 warm |
+| --- | ---: | ---: | ---: |
+| Unpinned group used for browsing | 2 | 1 | 0 |
+| Sum across all `url-test` groups | 7 | 7 | 4 |
 
 Each version had one navigation per site. The first baseline observation
 stopped at HTTP 307. After the upgrade, the redirect led to an HTTP 403
@@ -72,32 +124,24 @@ An unrelated selector edit or publication of unrelated rule or proxy provider
 changes dropped B immediately and lost the 30-second preference for a measured
 third proxy over failed A. Stale confirmations were rejected.
 
-XUD-032 completed the ADR 0076 design on `docs/xud032-backup-lifetime` at
-`ae969e4`. It remains separate from `master` and the installed `v0.2.7`.
-The design covers only `url-test` groups that list proxy nodes directly. It
-keeps global checks for pending confirmations and invalidates B on a pin change
-in the same group. Full reloads and geographic data updates remain out of scope.
+The candidate implements ADR 0076 (`57db809`) for `url-test` groups that list
+only proxies directly. It retains confirmed choices through unrelated selector
+edits and equivalent provider updates without extending either deadline.
+Pending confirmations keep global checks. Pin changes in the same group still
+invalidate B. Full reloads and geographic data updates remain outside this change.
 
-Three assignments are in progress from `ae969e4`.
-
-| Task | Branch | Next step |
-| --- | --- | --- |
-| XUD-033 | `fix/xud033-confirmed` | Preserve both proxy identities and the original expiry across unrelated selections and proven equivalent provider updates. |
-| XUD-034 | `test/xud034-confirmed` | Show that the regression tests fail on `v0.2.7`, then check expiry boundaries and invalidation against the fix. |
-| XUD-035 | `docs/xud035-confirmed` | Align the English and Simplified Chinese guides and draft highlights with the tested behavior. |
+**Before the Android minimum changed**, XUD-037 checked `996c82b`. Rust had
+1,775 passes, zero failures and 45 ignored tests. All 33 Python tests passed.
+XUD-044 passed four offline rounds with 161 proxies, each with 600 unrelated
+edits and 24 local provider refreshes (12 rule and 12 proxy). TCP, UDP/443 and
+preview agreed in 631 samples in the main scenario. The 30- and 60-second
+boundaries held. These checks predate the combined candidate `e1f18a5`.
 
 ## Other roadmap items
 
-XUD-007 and XUD-008 remain proposals. On `v0.2.6` a mocked API mismatch in
-[the smoke script](../../.github/scripts/android_smoke.py) skipped installation
-but attempted a screenshot and force-stop. All ten host smoke tests passed.
-The [ELF verifier](../../crates/xudao-android/verify-load-alignment.sh) accepted
-16 KB alignment and rejected 4 KB alignment and missing loadable segments.
-[Android CI](../android-app.md#continuous-integration) covers API 24 and 34
-x86_64 emulators. Signed APK checks on 16 KB and 4 KB systems and physical
-arm64 coverage remain open under the [proposed device matrix](../adr/0011-android-vpnservice.md#113-emulator-and-device-matrix).
-The [production TCP stack](../adr/0072-android-netstack-qualification.md) still
-needs repeatable arm64 benchmarks.
+Physical arm64 devices and signed APK loading on 16 KB and 4 KB systems still
+need separate validation. The [production TCP stack](../adr/0072-android-netstack-qualification.md)
+still needs repeatable arm64 benchmarks.
 
 The broader [roadmap](../architecture.md#11-roadmap) prioritizes Linux
 per-command isolation over additional eBPF rules. Forwarding CPU cost and the
