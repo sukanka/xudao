@@ -1512,3 +1512,163 @@ depends_on = ["XUD-210", "XUD-222", "XUD-223", "XUD-225", "XUD-226"]
 write_scopes = []
 acceptance = "Check whether the normal authenticated Git read reaches authentication and confirm the official release and transport cleanup independently."
 result = "The sole post-upgrade Git read timed out before the SSH banner after 18.322 s with no temporary forwarding, no authentication and no returned refs."
+
+[[tasks]]
+id = "XUD-243"
+title = "Compare the nested health evidence on the released v0.2.12"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-210", "XUD-207"]
+write_scopes = []
+acceptance = "Reproduce the failed route with independent Fallback and URLTest health records."
+result = "With file provider checks enabled and distinct probe URLs, v0.2.12 still used F/S/A without a reply after A failed in F and B failed in both F and U, although direct C and U/C each succeeded."
+
+[[tasks]]
+id = "XUD-244"
+title = "Use the saved URLTest winner after both nested choices fail"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-243"]
+write_scopes = ["crates/xudao-core/src/engine.rs", "crates/xudao-core/src/engine/udp_route.rs", "crates/xudao-core/src/health.rs"]
+acceptance = "Allow only an eligible saved winner after the explicit primary and pinned backup reach their failure thresholds."
+result = "The new Linux TCP and preview path verifies the saved winner in both scopes and uses it once without changing pins, UDP, retries or probes."
+
+[[tasks]]
+id = "XUD-245"
+title = "Verify the fallback and saved-winner paths in one isolated loopback"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-244"]
+write_scopes = []
+acceptance = "Exercise the primary, fixed-backup and saved-winner paths in a single isolated loopback run."
+result = "The single run moved from F/S/A to F/U/B, kept S/A with no reply when only the URLTest source failed, delivered one 200 through F/U/C when both scopes reached threshold without an observed retry, and recovered through B before A."
+
+[[tasks]]
+id = "XUD-246"
+title = "Recheck the initial gates after the Android queue timeout"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-244"]
+write_scopes = []
+acceptance = "Run the existing candidate checks and investigate any failure."
+result = "The Android UDP queue shutdown wait timed out once, then passed twice in isolation and on the full rerun for reasons still unknown."
+
+[[tasks]]
+id = "XUD-247"
+title = "Check negative controls and thresholds for the saved-winner path"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-244"]
+write_scopes = []
+acceptance = "Check cases without the required Fallback success, with shared records, with a default selection and with a higher URLTest threshold."
+result = "Shared records, a default A or a missing F success excluded C, as did two U misses by C below a threshold of three while U still showed C."
+
+[[tasks]]
+id = "XUD-249"
+title = "Correct the nested fallback decision comments"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-244"]
+write_scopes = ["crates/xudao-core/src/engine.rs", "crates/xudao-core/src/engine/udp_route.rs"]
+acceptance = "Correct the existing comments flagged by the static review."
+result = "The follow-up changes only four existing comment lines in two core source files, with no behavior or test change."
+
+[[tasks]]
+id = "XUD-251"
+title = "Independently accept the saved-winner change for version preparation"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-243", "XUD-245", "XUD-246", "XUD-247", "XUD-249"]
+write_scopes = []
+acceptance = "Independently accept or return the saved-winner change and its evidence."
+result = "The independent review approved version preparation only after checking the routing controls, static review and byte-identical rebuild."
+
+[[tasks]]
+id = "XUD-252"
+title = "Prepare v0.2.13 version metadata"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-251"]
+write_scopes = ["Cargo.toml", "Cargo.lock", "android/app/build.gradle.kts", "packaging/arch/PKGBUILD"]
+acceptance = "Prepare the version metadata on the accepted candidate."
+result = "Commit ecfcb36 updated four version files for 13 internal packages, Arch 0.2.13-1 and Android code 12 while keeping API 34 as the minimum and dependencies unchanged."
+
+[[tasks]]
+id = "XUD-253"
+title = "Verify the official release commit with the existing gates"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-246", "XUD-252"]
+write_scopes = []
+acceptance = "Run the existing gates on the exact release commit."
+result = "The first release run passed formatting, Clippy, 1,775 distinct Rust tests, 39 Python checks, four packaging checks and 13 verifier checks with 45 Rust tests ignored."
+
+[[tasks]]
+id = "XUD-256"
+title = "Provide restricted transport for the release"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-223", "XUD-251"]
+write_scopes = []
+acceptance = "Provide a temporary release path after the SSH banner timeouts and remove it before deployment."
+result = "An existing encrypted TCP path in the same group carried the release traffic and all temporary forwarding was removed before installation."
+
+[[tasks]]
+id = "XUD-257"
+title = "Publish v0.2.13 and verify the workflows and assets"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-251", "XUD-252", "XUD-253", "XUD-256"]
+write_scopes = ["crates/xudao-core/src/engine.rs", "crates/xudao-core/src/engine/udp_route.rs", "crates/xudao-core/src/health.rs", "Cargo.toml", "Cargo.lock", "android/app/build.gradle.kts", "packaging/arch/PKGBUILD"]
+acceptance = "Publish the approved version with strict host and TLS checks and verify the official outputs."
+result = "The public branch and tag matched ecfcb36, all six workflows passed on the first attempt and all nine assets matched their expected sizes and digests."
+
+[[tasks]]
+id = "XUD-258"
+title = "Deploy the approved Arch package and verify post-restart state"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-223", "XUD-256", "XUD-257"]
+write_scopes = []
+acceptance = "Deploy the approved package with one transaction and one controlled restart and verify the preserved state."
+result = "One Arch upgrade and one controlled restart preserved the configuration, all 26 selections, both pins, TCP and UDP capture and dual-stack routes with 25 intact package files and no automatic restart."
+
+[[tasks]]
+id = "XUD-259"
+title = "Attempt the early v0.2.13 comparison"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-253", "XUD-256", "XUD-258"]
+write_scopes = []
+acceptance = "Collect one early window and compare the group choices and counters with the prior release."
+result = "The comparison failed because aggregation lost every count after all 31 rounds returned without retries, leaving no usable early comparison."
+
+[[tasks]]
+id = "XUD-260"
+title = "Check the ordinary Git route after the upgrade"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-256", "XUD-257", "XUD-258", "XUD-259"]
+write_scopes = []
+acceptance = "Read the public branch and tag once with the original identity and strict host verification."
+result = "One ordinary read authenticated and returned both refs at ecfcb36 in 8.598 s without forwarding or connection reuse, with no proof that the new route was used."
+
+[[tasks]]
+id = "XUD-261"
+title = "Check homepage visibility once per site"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-258", "XUD-259"]
+write_scopes = []
+acceptance = "Observe each page once in an isolated browser without controller reads or verification interaction."
+result = "Both checks stopped at HTTP 403 without evidence of ordinary content, and out-of-scope controller samples were excluded from route attribution."
+
+[[tasks]]
+id = "XUD-265"
+title = "Measure group choices in a separate steady window"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-258", "XUD-259", "XUD-261"]
+write_scopes = []
+acceptance = "Collect 31 anonymous snapshots over 600 seconds without reading connections or replacing the lost early window."
+result = "The browsing group had no switches or short returns, all 11 URLTest groups changed twice in total and F showed U with a choice different from its pin in all 31 snapshots."
