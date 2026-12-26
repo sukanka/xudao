@@ -3914,7 +3914,11 @@ impl EngineState {
         };
         match choice {
             MemberChoice::Member(now) => {
-                let health = self.health_entry(&now);
+                let health = if now.is_empty() {
+                    None
+                } else {
+                    self.health_entry(&now)
+                };
                 let delay = health
                     .as_ref()
                     .and_then(|entry| entry.delay)
