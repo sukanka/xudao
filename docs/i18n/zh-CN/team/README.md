@@ -26,9 +26,12 @@
 1. 每次启动或接续时，先调用可用的 `list_agents` 和 `team_task_list`。
    用 `git worktree list`、`git status` 和 `git log` 核实旧工作树和 `in_progress` 任务的实际情况，
    保留未合并的成果和本地修改。
-2. 创建子代理前，用 `list_subagent_models` 核实 `provider`、`model` 和 `reasoning_effort`。
-   默认采用 `[defaults]`，角色可以整体覆盖这三项。若无法确认该组合可用，省略全部三个参数，
-   使用宿主默认设置并说明回退情况。根代理模型由用户选择。
+2. 用户指定模型时遵从其选择。否则，方案和验收优先使用 GPT-6.3 Astra，功能开发、排查、测试和
+   质量门禁优先使用 DeepSeek V4.1 Flash。Flash 首选 Mistral AI 渠道，再查找其他已授权的同模型渠道。
+   根代理模型由用户选择。派工时按任务核实成员实际使用的模型，复用成员不会切换模型。
+   创建子代理前，用 `list_subagent_models` 按展示名查找 `preferred_model` 和可选的 `preferred_provider`，
+   核实 `provider`、`model` 和 `reasoning_effort` 的组合。若首选不可用，说明回退情况，
+   继续使用经核实可用的组合（如 `[defaults]`），或省略这三个参数使用宿主默认设置。
 3. 用户明确要求恢复团队时，核对 `pm`、`architect`、`dev` 和 `qa`。忙碌中的成员继续原任务，避免重复派工。
    即使只读报到，也先为每位报到成员分配新的独立工作树和分支。用 `send_message` 联系空闲成员，
    用 `subagent` 补齐缺少的成员。提供角色的 `brief`，按 `startup` 做简短报到。
@@ -50,7 +53,11 @@
   直接联系负责人，单独更新看板不会启动工作。有 Team 工具时，负责人依次调用 `team_task_list`、
   `team_task_get`，再用 `team_task_update` 在开工前 `claim`、验证后 `complete`。
   每次更新都使用最新修订号。
-- `dev` 提交改动，`qa` 独立验证该提交。`lead` 审查差异和证据，验收后合并并清理对应工作树和分支。
+- `lead` 尽量并行安排独立任务。改动保持最小范围，除非用户要求，不随意新增测试、文档、错误处理或进行重构。
+- `dev` 按逻辑变更拆分英文约定式提交，在正文说明改动、原因和验证情况。空一行后，尾注仅写实际模型展示名，
+  例如 `Assisted-by: GPT-6.3 Astra`。
+- `qa` 独立执行已有的相关检查。`lead` 审查每份差异和验证结果，验收后合入主分支，
+  只清理本次任务创建的临时工作树和分支。
 
 到达里程碑或交接时，`lead` 只委派 `pm` 集中更新一次。`pm` 仅提交相关看板和交接条目的改动，并附上证据。
 为 `done` 填写 `result`，为 `blocked` 填写 `blocker`，为 `in_progress` 保留分支、提交和下一步。

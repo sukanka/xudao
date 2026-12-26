@@ -32,10 +32,16 @@ Answer ordinary questions and status requests without dispatching work. Only
 1. On each start or resumption, call `list_agents` and `team_task_list` when
    available. Check old worktrees and `in_progress` items with `git worktree list`,
    `git status` and `git log`. Preserve unmerged work and local edits.
-2. Before creating a subagent, verify `provider`, `model` and `reasoning_effort`
-   with `list_subagent_models`. Use `[defaults]` unless the role overrides all
-   three. If unconfirmed, omit all three arguments, use the host defaults and
-   report the fallback. The user chooses the root model.
+2. Follow the user's model choice. Otherwise prefer GPT-6.3 Astra for planning
+   and acceptance, and DeepSeek V4.1 Flash for development, diagnosis, tests and
+   quality gates. Try Mistral AI first for Flash, then other authorized providers
+   of the same model. The user chooses the root model.
+   Verify each member's actual model before assigning work. Reusing a member
+   cannot switch models. Before creating a subagent, use `list_subagent_models`
+   to resolve `preferred_model` and any `preferred_provider` by display name.
+   Verify `provider`, `model` and `reasoning_effort` together. If a preference
+   is unavailable, explain the fallback and continue with a verified combination
+   such as `[defaults]`, or omit all three arguments for the host defaults.
 3. On explicit restore, check `pm`, `architect`, `dev` and `qa`. Leave busy
    members on their assignments. Before each read-only check-in, give the member
    a fresh worktree and branch. Use `send_message` for idle members and `subagent`
@@ -67,8 +73,15 @@ continue.
   tools, assignees use `team_task_list`, `team_task_get`, then `team_task_update`
   to `claim` before work and `complete` after verification, using the latest
   revision each time.
-- `dev` commits the change. `qa` independently checks that commit. `lead` reviews
-  the diff and evidence, merges accepted work and cleans up its worktrees and branches.
+- `lead` delegates independent work in parallel where possible. Keep changes
+  minimal. Unless requested, avoid adding tests, docs or error handling and
+  avoid refactoring.
+- `dev` splits work into English Conventional Commits, one logical change each.
+  Explain what changed, why and how it was checked. After a blank line, use
+  only the actual model's display name, e.g. `Assisted-by: GPT-6.3 Astra`.
+- `qa` independently runs the relevant existing checks. `lead` reviews each diff
+  and the results before merging accepted changes into the main branch, then
+  removes only the temporary worktrees and branches created for this work.
 
 At milestones and handoffs, `lead` delegates one update to `pm` alone. `pm`
 commits only relevant board and handoff changes with evidence. Record `result`

@@ -36,17 +36,15 @@ Rust.
 ## Non-negotiable rules
 
 1. **Language and commits.** Commits, code identifiers, comments, issues, and
-   English docs are English. Use Conventional Commits, imperative subject, one
-   logical change per commit. Commit at coherent, tested checkpoints; do not leave
-   a large change uncommitted. Add a body when motivation, tradeoffs, compatibility,
-   or validation are not obvious. Every commit must end with an `Assisted-by:`
-   trailer naming the AI model used for the change, separated from the body by
-   one blank line, for example `Assisted-by: DeepSeek V4.1 Flash 1017`. Use the
-   exact model identifier reported by the runtime. Preserve or update the
-   trailer when amending, squashing, or rewriting history. Chinese only in
+   English docs are English. Split work into Conventional Commits at tested
+   checkpoints, one logical change per commit. Use an imperative subject and
+   a body explaining what changed, why and how it was checked. After one blank
+   line, end with the actual model's display name, e.g. `Assisted-by: GPT-6.3 Astra`.
+   Omit provider names and paths. Preserve or update attribution when amending,
+   squashing or rewriting history. Chinese only in
    `README.zh-CN.md`, `docs/i18n/zh-CN/`, and Android `values-zh-rCN/`.
 2. **Quality gates.** `cargo fmt`, `cargo clippy -D warnings`, and relevant tests
-   must pass. Datapath changes need a network-namespace e2e test.
+   must pass. Run existing network-namespace e2e tests for datapath changes.
 3. **Unsafe.** `#![forbid(unsafe_code)]` except `xudao-ebpf`, `xudao-datapath`,
    `xudao-netstack`, and `xudao-android`. Every block needs a `// SAFETY:`
    comment. No unwinding across FFI/JNI; wrap callbacks in `catch_unwind`.
@@ -71,16 +69,21 @@ Rust.
    model. Validate before applying; reload atomically; an invalid reload keeps the
    old config. Unknown keys warn; security-sensitive keys fail closed. Bound file
    size, nesting depth, and alias expansion.
-10. **Docs.** User-facing changes update English docs and the `zh-CN` translation,
-    or explicitly mark it pending. Use stable error codes plus English messages.
-11. **Agent workflow.** The main agent only decomposes work, dispatches it, and
-    reviews the result; it does not edit files itself. All development actions —
-    code, tests, docs, configuration — are performed by subagents, each in its
-    own `git worktree` (for example `.worktrees/<task>`, Git-ignored) on a
-    dedicated branch. Give every subagent a disjoint write scope and the full
-    context it needs; never run two subagents in the same worktree. The main
-    agent validates each diff (format, lint, tests, docs) before accepting and
-    merging it, then removes the worktree and branch.
+10. **Scope.** Run existing checks. Keep changes minimal. Unless requested, avoid
+    adding tests, docs or error handling and avoid refactoring. When updating
+    English docs, update `zh-CN` or mark the translation pending. Keep stable
+    error codes and English messages.
+11. **Agent workflow.** The lead breaks down and delegates work, running
+    independent assignments in parallel where possible. The lead never edits
+    files. Each subagent works in its own `git worktree` (for example
+    `.worktrees/<task>`, Git-ignored) on a dedicated branch with full context
+    and a disjoint write scope. Never share a worktree. The lead reviews the
+    diff and validation evidence before merging accepted changes into the main
+    branch, then removes only the task's temporary worktree and branch.
+12. **Models.** Unless the user specifies otherwise, prefer GPT-6.3 Astra for
+    planning and acceptance. For development, diagnosis, tests and quality gates,
+    prefer DeepSeek V4.1 Flash via Mistral AI, then the same model through other
+    authorized providers. Verify availability and report any fallback.
 
 ## Team startup
 
@@ -102,9 +105,8 @@ Subagents never start another team.
 
 - **Every task:** the main agent decomposes, dispatches, and reviews; subagents
   perform all edits in separate worktrees (rule 11).
-- **Before:** read this file, `docs/architecture.md`, and relevant ADRs; verify
-  that planned crates actually exist; write an ADR first for cross-cutting work.
-- **During:** keep changes focused, add tests with the code, respect platform gates.
-- **After:** run focused checks then the broader suite; update docs; report what
-  ran and what did not; use an English Conventional Commits message ending with
-  the `Assisted-by:` model trailer.
+- **Before:** read this file, `docs/architecture.md` and relevant ADRs. Verify
+  that planned crates exist. Write any requested ADR before implementation.
+- **During:** keep to the requested scope and respect platform gates.
+- **After:** run existing focused checks, then the relevant broader suite. Report
+  what ran and what did not. Follow the commit and attribution rules above.

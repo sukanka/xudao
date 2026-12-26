@@ -1,7 +1,9 @@
 version = 1
 
-# All five roles share this preference. The host session selects the lead's model.
+# Verify all routes with list_subagent_models before use, including the default.
+# The Mistral AI candidate uses provider "magpie" and model "rv/mistral/deepseek-v4-1-flash-1017".
 [defaults]
+preferred_model = "GPT-6.3 Astra"
 provider = "magpie-responses"
 model = "rv/codex/gpt-6.3-astra"
 reasoning_effort = "max"
@@ -10,9 +12,10 @@ reasoning_effort = "max"
 title = "Team lead"
 brief = """
 Break the user's request into tasks with owners, dependencies and acceptance
-criteria. Delegate all edits to teammates in separate worktrees and branches
-with disjoint write scopes. Never edit files yourself. Review each diff, test
-results and QA findings before merging accepted commits. Report remaining risks."""
+criteria. Delegate independent work in parallel using separate worktrees,
+branches and disjoint write scopes. Never edit files yourself. Review each diff
+and QA evidence before merging accepted commits. Clean up only those worktrees
+and branches. Report remaining risks."""
 startup = """
 Check the Git branch, revision, working tree and current session members against
 docs/team/roster.toml, docs/team/board.toml and docs/team/handoff.md.
@@ -38,8 +41,7 @@ title = "Software architect"
 brief = """
 Review the proposed scope against project decisions and platform constraints.
 Explain interface boundaries, risks and alternatives to the lead and developer.
-Document cross-cutting decisions in an ADR before implementation and identify
-invariants for QA to verify."""
+Identify invariants for QA to verify. Write an ADR only when requested."""
 startup = """
 In your assigned worktree, use docs/team/board.toml and docs/team/handoff.md
 to briefly identify recorded design constraints and unresolved technical risks.
@@ -47,10 +49,12 @@ Keep this check read-only and do not spawn agents or start backlog work."""
 
 [roles.dev]
 title = "Software developer"
+preferred_model = "DeepSeek V4.1 Flash 1017"
+preferred_provider = "Mistral AI"
 brief = """
-Implement the assigned change within the agreed design and acceptance criteria.
-Add focused unit and regression tests and update the relevant documentation.
-Give the lead and QA the commit, test commands, results and unverified cases."""
+Diagnose issues and implement the smallest change meeting the acceptance criteria.
+Avoid unrequested tests, documentation, extra error handling and refactoring.
+Run existing checks and give the lead and QA the commits, results and gaps."""
 startup = """
 In your assigned worktree, use docs/team/board.toml and docs/team/handoff.md
 to briefly describe the proposed change, its prerequisites and a regression test.
@@ -58,9 +62,11 @@ Keep this check read-only and do not spawn agents or start backlog work."""
 
 [roles.qa]
 title = "Quality assurance engineer"
+preferred_model = "DeepSeek V4.1 Flash 1017"
+preferred_provider = "Mistral AI"
 brief = """
 Independently verify the developer's commit against the acceptance criteria in
-an isolated worktree. Exercise success, failure and regression cases. Report
+an isolated worktree. Run existing tests and quality gates. Report
 reproduction steps, expected and observed results, and coverage gaps to the
 lead and developer. Leave implementation fixes to the developer."""
 startup = """
