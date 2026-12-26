@@ -409,32 +409,32 @@ result = "The observer passed 31 synthetic DOM cases and nine navigation scenari
 [[tasks]]
 id = "XUD-041"
 title = "Publish and verify the reviewed v0.2.8 product revision"
-owner = "lead"
-status = "blocked"
+owner = "integrator"
+status = "done"
 depends_on = ["XUD-037", "XUD-038", "XUD-044", "XUD-049", "XUD-050", "XUD-053"]
 write_scopes = []
 acceptance = "Publish only the reviewed product revision and verify its tag and Linux assets before local integration."
-blocker = "Await official APK and emulator verification in XUD-053."
+result = "The integrator accepted e1f18a5. The release published v0.2.8 as Latest with all nine assets and matching recorded digests, the master Linux and Android workflows passed, and local master merged the product at e518902 with the team records kept local."
 
 [[tasks]]
 id = "XUD-042"
 title = "Upgrade Arch from a verified release"
 owner = "dev"
-status = "blocked"
+status = "done"
 depends_on = ["XUD-041"]
 write_scopes = []
 acceptance = "Verify the package, backup and v0.2.7 rollback option, preflight offline, then check service and selections after restart."
-blocker = "XUD-041 must verify the published package."
+result = "Installed official xudao 0.2.8-1 over 0.2.7-1 after matching GitHub digests, a private backup and a service-account offline preflight. The single-package transaction and one requested restart succeeded, all 25 package files matched, the controller reported 0.2.8 with capture and both routes valid, the fixed and manual choices were preserved, and no rollback was required."
 
 [[tasks]]
 id = "XUD-043"
 title = "Check browsing and routing after the upgrade"
 owner = "qa"
-status = "blocked"
-depends_on = ["XUD-042", "XUD-040"]
+status = "done"
+depends_on = ["XUD-041", "XUD-040"]
 write_scopes = []
 acceptance = "Compare visible content, timing, TCP and UDP routes and passive selection without extra probes or retries, stopping at access restrictions."
-blocker = "Await the verified installation in XUD-042."
+result = "After the verified XUD-042 deployment, one navigation per site through the same unpinned group and exit leaf. The first site returned HTTP 307 then 403 with an explicit challenge and matching TCP and UDP paths, the second returned 200 but hit a DOM verification gate with only TCP observed, and neither showed ordinary content."
 
 [[tasks]]
 id = "XUD-044"
@@ -536,27 +536,139 @@ result = "Local Cargo 1.103 nightly passed -Z embed-metadata=no for 32/32 xudao-
 [[tasks]]
 id = "XUD-053"
 title = "Verify packaged Android 14 artifacts in the official workflow"
-owner = "lead"
-status = "in_progress"
+owner = "integrator"
+status = "done"
 depends_on = ["XUD-049", "XUD-050", "XUD-055"]
 write_scopes = []
 acceptance = "Check both APK minimums, target SDK, signatures, ABIs, 16 KB alignment, host JNI, lint and API 34 smoke and instrumentation on the reviewed product revision."
+result = "Both APKs required minimum API 34 and the app APK required target SDK 36 plus its signature, three ABIs and 16 KB ZIP and ELF checks, while the test APK only had to contain the x86_64 JNI. The host JNI and APK jobs and the API 34 x86_64 emulator smoke and instrumentation jobs passed, and real arm64 and 16 KB device runs remain unverified."
 
 [[tasks]]
 id = "XUD-054"
 title = "Align existing local role and commit conventions"
 owner = "architect"
-status = "in_progress"
+status = "done"
 depends_on = []
 write_scopes = ["AGENTS.md", "docs/team/roster.toml", "docs/team/README.md", "docs/i18n/zh-CN/team/README.md"]
 acceptance = "Record model preferences, availability checks, branch conventions and display-name attribution in the existing local team configuration."
+result = "Recorded the user's model, branch and commit rules in the existing local configuration, with GPT-6.3 Astra planning and accepting, DeepSeek V4.1 Flash 1017 on the magpie route developing, diagnosing and testing, availability checked before assignment and display names only in trailers. No product or profile change."
 
 [[tasks]]
 id = "XUD-055"
-title = "Normalize model attribution on the unpublished product branch"
+title = "Normalize model attribution on the v0.2.8 product branch"
 owner = "lead"
 status = "done"
 depends_on = []
 write_scopes = []
-acceptance = "Update only the model trailers of the nine unpublished commits and verify the reviewed file trees."
-result = "All nine trees matched after the trailer update, with e1f18a5 as the reviewed candidate on release/xudao-0.2.8."
+acceptance = "Update only the model trailers of the nine product commits and verify the reviewed file trees."
+result = "All nine trees matched after the trailer update, with e1f18a5 as the reviewed revision on release/xudao-0.2.8."
+
+[[tasks]]
+id = "XUD-056"
+title = "Verify the Android 14 baseline with DeepSeek V4.1 Flash"
+owner = "qa"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Confirm the member's actual model and route, then run the existing Android checks on the reviewed revision without deployment."
+result = "Verified the member's model selection and request context on the magpie DeepSeek V4.1 Flash 1017 route. It ran 25 existing Android script tests plus syntax, SDK and diff checks on e1f18a5, and all passed with no tracked edit or deployment."
+
+[[tasks]]
+id = "XUD-057"
+title = "Delegate and review the Android 14 package acceptance"
+owner = "architect"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Split the official Android 14 acceptance into one bounded inspection and review the returned evidence against the SDK and ABI requirements."
+result = "Split the official acceptance into one APK inspection for a Flash child, verified that member's identity, model and task ownership, and reviewed the evidence against the original SDK and ABI requirements. No code or persistent configuration change."
+
+[[tasks]]
+id = "XUD-058"
+title = "Inspect the official candidate APKs without running them"
+owner = "qa"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Check packaged minimums, target SDK, ABIs and package integrity of the official artifact for the reviewed revision with existing checks only."
+result = "Inspected the official artifact for the exact reviewed revision. Packaged minimums, target SDK, ABIs and integrity matched, and the downloaded APKs and cached tools were never run."
+
+[[tasks]]
+id = "XUD-059"
+title = "Configure two delegation levels and a dedicated integrator"
+owner = "dev"
+status = "done"
+depends_on = []
+write_scopes = ["AGENTS.md", "docs/team/roster.toml", "docs/team/README.md", "docs/i18n/zh-CN/team/README.md"]
+acceptance = "Update only the existing local instructions and roster for two delegation levels and a single dedicated integrator, preserving model and commit preferences."
+result = "Updated only the existing local instructions and roster so lead decomposes, dispatches and tracks progress only, pm and architect may split bounded level-two work, and one dedicated integrator accepts, merges and cleans up. Model and commit preferences were preserved and no product file changed."
+
+[[tasks]]
+id = "XUD-060"
+title = "Independently accept and merge the two-level team configuration"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-059"]
+write_scopes = []
+acceptance = "Review the delegation change independently and merge it only after verification, keeping the team records local."
+result = "Reviewed and merged the change into the private local team history at bf1380b. Six persistent roles remain, authors still run their own checks but never accept or merge their own work, and the configuration survived the later product merge."
+
+[[tasks]]
+id = "XUD-061"
+title = "Collect post-upgrade selection evidence on the installed service"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-041"]
+write_scopes = []
+acceptance = "After XUD-042 completes, passively sample the installed controller with existing results only and compare the window with the recorded ones."
+result = "Discarded a first window where a group type was compared as UrlTest instead of URLTest, and kept a warm window of 31 rounds at 20-second intervals over about 600 s with 0 fetch errors. It showed one preview change across all url-test groups and none in the unpinned browsing group, constant preferences and membership, firstReplies up by 26 and zero delta in the four error classes, while flips shorter than one interval stay invisible."
+
+[[tasks]]
+id = "XUD-064"
+title = "Prioritize the remaining Linux browsing stalls from measured evidence"
+owner = "pm"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Separate site verification from transport failures and rank the next bounded step from measured evidence."
+result = "Two ordinary visits cannot establish a public IP change or a proxy setup failure. The next priority is avoiding a repeated A to B failure only after explicit transient setup failures on both, keeping the primary, pin authority, the 5- and 30-second budgets, one retry and no replay."
+
+[[tasks]]
+id = "XUD-065"
+title = "Trace repeated unsuccessful TCP setup through the same pair of proxies"
+owner = "architect"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Review the recovery path and define a safe boundary for later flows without changing the primary or UDP path."
+result = "Static review found that transient errors can include target handshake failures. A later improvement is limited to a definite TCP endpoint refusal on a new direct connection scoped to the same ordered pair and a measured third alternative, and unknown errors, Hysteria2 failures and site verification are out of scope."
+
+[[tasks]]
+id = "XUD-066"
+title = "Inspect the unconfirmed double-failure selection path in released code"
+owner = "dev"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Read v0.2.8 and identify the exact failure classes, available evidence and safe boundaries for improving later flows."
+result = "Without an initial upstream result no backup is confirmed, and with unchanged conditions a later flow may try A then B again. The read-only audit changed no behavior."
+
+[[tasks]]
+id = "XUD-067"
+title = "Check whether the installed CLI repeats a failed proxy pair offline"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-064"]
+write_scopes = []
+acceptance = "On a loopback-only installed instance with three healthy probes, stop two synthetic TCP listeners and record whether new connections repeat the failed pair."
+result = "On a loopback-only installed v0.2.8 instance with three SOCKS5 members, stopping the first two listeners made two new connections repeat A then B, while the healthy third member stayed unselected and a local control connection succeeded. Repeated refusals took 3 to 5 ms and did not reproduce a prolonged page stall."
+
+[[tasks]]
+id = "XUD-068"
+title = "Check whether existing offline tools can distinguish proxy endpoint refusal"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-065", "XUD-066", "XUD-067"]
+write_scopes = []
+acceptance = "Repeat the refused pair with two endpoints and record what a local syscall trace can and cannot attribute."
+result = "Two sessions on the installed v0.2.8 application repeated the refused VMess to VLESS pair with both local TCP listeners absent, and a local syscall trace showed SO_ERROR=ECONNREFUSED. With live endpoints target refusal and bad authentication both appeared as an early EOF, so production attribution, an eligible third member for both protocols and real-site causality remain unproven."
