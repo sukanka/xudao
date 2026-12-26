@@ -991,8 +991,8 @@ The mihomo YAML frontend also accepts `timeout` (default 5000 milliseconds),
 `expected-status` (default any 2xx), and `lazy` (default false). Those keys stay
 YAML-only.
 
-`url-test` chooses the fastest member by a short median of recent probes and
-keeps the current member when it is within `tolerance`. See
+`url-test` uses recent probe delays and `tolerance` to avoid switching a
+healthy exit on a single fast result. See
 [automatic group stability](#automatic-group-stability). `fallback` chooses the
 first healthy member. `load-balance` rotates over healthy members. A group with
 no healthy member falls back to its first member. These policies apply while the
@@ -1144,14 +1144,26 @@ Aggregate counters appear under `quicFallback` on `/connections` (5.8).
 
 ### Automatic group stability
 
-On weak links, the periodic `url-test` refresh ranks members by the median of
-their latest three consecutive successful probes. A member with one or two
-consecutive successes is ranked by its latest delay. A missing latest probe
-cannot win from older history. The median only affects ranking. Per-probe
-history, the latest delay, HTTP status handling, and probe schedules keep
-reporting raw results. A saved choice survives missing observations while
-consecutive failures stay below `max-failed-times`. `tolerance` still decides
-whether it is close enough to the fastest member.
+`url-test` limits exit changes on fluctuating links without configuration
+changes or extra probes. The ranking delay is the median of the last three
+consecutive successful probes. With only one or two consecutive successes,
+it is the latest delay. A failed or missing latest result has no rank.
+The dashboard still reports raw delays and probe history.
+
+When the current automatic choice is healthy and measured, a periodic refresh
+uses two checks before switching.
+
+1. The last two probes of the same candidate leaf must both succeed. Each raw
+   delay must be lower than the current member's ranking delay. Refreshing the
+   same result twice counts as one probe.
+2. Among candidates that pass the first check, pick the lowest ranking delay,
+   breaking ties in configured order. Switch only if the improvement in ranking
+   delay **strictly exceeds** `tolerance`.
+
+With no saved automatic choice, or if the current member disappears or reaches
+`max-failed-times`, the group picks the best available member immediately
+without waiting for two successes. A missed probe below that threshold keeps
+the current member.
 
 For stable browsing, use a `url-test` group of trusted proxies that exit in one
 region and keep that region fixed.
@@ -1167,45 +1179,60 @@ proxy-groups:
     max-failed-times: 2
 ```
 
-An interval of 30–60 seconds catches a real failure without probing too often.
-`tolerance: 100` (milliseconds) keeps the current member through small latency
-differences, and `max-failed-times: 2` keeps it through one failed probe. Avoid
+In this example, suppose the current member ranks at 180 ms. A candidate with
+probes of 50, 320 and 50 ms in that order has a median of 50 ms, but only one
+of its last two probes was faster. Another with 70, 60 and 150 ms qualifies.
+Both recent probes were faster and its median of 70 ms improves on 180 ms by
+110 ms. At 80 ms, the improvement would equal `tolerance` (100 ms), so the
+group would keep the current member.
+
+A shorter `interval` detects failures sooner at the cost of more probes.
+`max-failed-times: 2` keeps the current member through one failed probe. Avoid
 `load-balance` for sessions that depend on the public IP because each connection
-can use a different exit. When the same public IP matters, use a `select` group
-with a single stable proxy. A stored pin on a `url-test` or `fallback` group
-stays authoritative while HTTP health considers it alive. When HTTP health
-marks it dead, the group's bounded recovery below can carry new flows, and the
-stored pin returns for new flows after it recovers. A `fallback` pin still
-clears after its health checks reach `max-failed-times`. A `url-test` pin stays
-stored through the outage.
+can use a different exit. For a fixed exit, use a `select` group with a single
+stable proxy.
 
-A new TCP flow through a `url-test` or `fallback` group with no live stored pin
-can make one sequential setup retry to a different healthy proxy leaf in the
-same group. A stored pin that HTTP health marks dead no longer blocks the
-retry. The retry applies only when the first attempt fails with a transient
-transport error or stalls. The retry rechecks the stored pin before it starts
-and before it confirms a backup, so a pin that recovers during setup takes
-precedence. Manual `select` layers above the automatic group are allowed. With
-a healthy alternate, a stalled first attempt is dropped after 5 seconds, and
-that window includes name resolution. The retry still finishes within the
-original 30-second outbound setup deadline. The scope is narrow. The automatic
-group must list proxy nodes directly, with no group between it and the leaf, no
-other automatic group in the path, no implicit `DIRECT` or `REJECT`, and no
-isolated-policy flow. A returned typed DNS error is terminal. Socket-policy
-failures and TCP port 53 are not retried. Protocol rejection, authentication
-failure, and certificate failure are terminal. A live manual selection wins,
-existing flows stay on their original path, and no application byte is
-replayed.
+In `url-test` and `fallback` groups, a manual pin takes priority while HTTP
+health considers it alive. When the member becomes unavailable, new connections
+can use the recovery mechanism below. `url-test` keeps the pin and honors it
+immediately for new connections on recovery. `fallback` clears its pin when
+health checks reach `max-failed-times`.
 
-A backup becomes preferred only after it carries the first actual upstream data
-within the original 30-second setup deadline. The group then prefers it for new
-connections, the group preview, and eligible UDP/443 flows for 60 seconds while
-it stays healthy. The preference covers application TCP except port 53 and
-application UDP/443 when the backup carries UDP and is not cooling. A stored pin
-that is HTTP-live takes priority over the transient backup and prevents new
-setup retries. A stored pin that recovers returns for new flows immediately.
-Internal DNS, health probes, and subscription downloads do not follow the
-backup preference. [ADR 0065](adr/0065-automatic-proxy-stability.md)
+**TCP setup retries.** With no live manual pin, a `url-test` or `fallback`
+group can retry a new application TCP connection once through another healthy
+proxy in the same group. A transient transport error or a first attempt still
+pending after 5 seconds, including name resolution, can trigger the retry.
+Without an eligible backup, a pending first attempt continues. Both attempts
+share the original 30-second setup deadline and run sequentially. The group
+rechecks the pin before retrying and before confirming a backup so a recovered
+manual choice takes priority.
+
+The automatic group must list the proxies directly. Manual `select` groups
+may sit above it, but the path cannot include another automatic group. Retries
+exclude TCP/53, internal DNS, control traffic, isolated execution, `DIRECT` and
+`REJECT`. Typed DNS errors, socket policy errors, protocol rejection,
+authentication failures and certificate errors are terminal. Established
+connections keep their routes and no application data is replayed.
+[ADR 0065](adr/0065-automatic-proxy-stability.md)
+
+A retry first reuses an eligible confirmed backup. Otherwise `fallback` follows
+configured order and `url-test` uses the ranking delay above, breaking ties in
+configured order and placing unranked proxies last. Retries do not require two
+consecutive faster probes.
+
+If A fails, the retry through B confirms B only when the first byte of
+upstream data arrives within the original setup deadline. For the next
+60 seconds, the group prefers B while healthy for new application TCP
+connections except port 53, the group preview and eligible application
+UDP/443 flows. UDP/443 still requires B to support UDP and be out of cooldown.
+Reuse never extends the preference. Internal DNS, health probes and
+subscription downloads ignore it.
+
+If **a new connection** on B needs a setup retry in the first 30 seconds
+after confirmation, `url-test` prefers the best eligible third proxy with a
+successful measurement. A remains an option if none qualifies, including in
+a two-member group. At 30 seconds normal retry ranking resumes.
+[ADR 0075](adr/0075-url-test-stability.md)
 
 If the first automatic group is a `url-test` with no live stored pin, it checks
 its usual TCP choice, including any preferred backup. While that outbound is
