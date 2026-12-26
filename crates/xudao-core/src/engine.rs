@@ -2607,7 +2607,7 @@ enum RoutePurpose {
 }
 
 /// One automatic-group decision. `Secondary` carries the verified URL-test and
-/// its pinned leaf so the current walk cannot elect a different member later.
+/// its verified current recovered-winner leaf so the walk cannot elect another member.
 enum MemberChoice<'a> {
     Member(String),
     Secondary {
@@ -3247,7 +3247,7 @@ impl EngineState {
         scan
     }
 
-    /// Commit the verified URL-test and its pinned leaf as one decision.
+    /// Commit the verified URL-test and its current recovered-winner leaf as one decision.
     fn finish_nested<'a>(
         &'a self,
         nested: NestedFallback<'a>,
@@ -3368,7 +3368,7 @@ impl EngineState {
         {
             return None;
         }
-        // A pending or confirmed URL-test preference outranks this choice.
+        // A confirmed URL-test preference that is still effective outranks this choice.
         if tcp::preferred(self, nested.url_test_group, url_test_health, selected).is_some() {
             return None;
         }

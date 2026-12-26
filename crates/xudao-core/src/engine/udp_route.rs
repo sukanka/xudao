@@ -292,7 +292,7 @@ impl EngineState {
     }
 
     /// Read-only check for the condition that lets application UDP alignment
-    /// prefer another leaf. The planner and UDP state are not consulted.
+    /// prefer another leaf. The planner is not run and no UDP state is modified.
     pub(super) fn udp_alignment_conflict(&self, name: &str) -> bool {
         self.find_runtime(name).is_some_and(|(_, leaf)| {
             !matches!(leaf.proxy, ProxyOutbound::Direct | ProxyOutbound::Reject)
