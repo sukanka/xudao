@@ -2,10 +2,10 @@
 
 ## Current checkpoint · 2026-12-27
 
-Linux `v0.2.12` (`ab93875`, Arch `0.2.12-1`) is published, installed and serving.
+Linux `v0.2.13` (`ecfcb36`, Arch `0.2.13-1`) is published, installed and serving.
 The release is Latest with nine assets, all six official workflows succeeded on
-their first attempt, and Linux installation was approved while the master
-Android run was still going. Keep the [board](board.toml) and handoff local.
+their first attempt, and the approved package was verified and installed with
+one controlled restart. Keep the [board](board.toml) and handoff local.
 
 ### Android 14 minimum
 
@@ -601,6 +601,110 @@ the SSH banner timed out after 18.322 s, compared with 18.685 s before the
 upgrade. Neither attempt reached authentication or returned refs. The official
 release was verified separately. The attempts cannot establish the route taken
 or any change in browsing experience.
+
+## Nested fallback recovery in v0.2.13
+
+XUD-243 reproduced a failure on `v0.2.12` (`ab93875`). With provider checks
+disabled, F and U shared one health record. The independent run enabled file
+provider checks and used distinct probe URLs for the provider, F and U. After A
+reached F's threshold and B reached both thresholds, F/S/A got no reply. Direct
+C reached the same target and U/C reached a separate target. Both returned
+HTTP 200.
+
+XUD-244 (`829a7a9`) adds one option for new application TCP flows and their
+preview in the ordinary Linux daemon. The first automatic group must be an
+unpinned Fallback F with exactly two children, a viable proxy-only Selector S
+explicitly set to A and a multi-proxy URLTest U pinned to B. A must reach F's
+failure threshold. B must reach each group's threshold in distinct F and U
+records. Only U's saved automatic winner C can qualify. Its index and name must
+match, and its own distinct F and U records must each show a positive latest
+delay and zero consecutive failures. A, B and C must have distinct canonical
+names and pairwise unequal definitions.
+
+C needs transport permission and no conflicting confirmed preference or UDP
+alignment. The final check covers identity, health, conflicts, generation and
+selection revision before using U/C once. These reads are not atomic. The B
+path, pins, UDP, retries and probes are unchanged. No new lock or full scan was
+added to the healthy path.
+
+In one XUD-245 loopback run, A's failure led to B. When B failed only in U,
+F/S/A got no reply. Once B failed in both scopes, F/U/C delivered one HTTP 200
+without an observed retry. Recovery restored B, then A. XUD-247 excluded C on
+shared records, a default A or a missing F success. With U's threshold at
+three, C missed two U checks while U still showed C and retained its pin on B.
+F/S/A delivered nothing. Once C recovered, F/U/C succeeded once. Exactly one
+miss was checked only in code. F's displayed delay can still be zero. Public
+previews cannot establish private failure counts, saved identity or application
+egress.
+
+In XUD-246 the Android UDP queue shutdown wait timed out once. Two isolated
+runs and a full rerun passed. The cause remains unknown. After XUD-248's static
+review, XUD-249 (`f8cceb2`) changed four existing comment lines. XUD-250 rebuilt
+the optimized program and matched the XUD-245 and XUD-247 binaries byte for
+byte without another replay. XUD-251 approved version preparation only.
+
+## v0.2.13 release and deployment
+
+XUD-252 (`ecfcb36`) changed four version files for 13 internal packages, Arch
+`0.2.13-1` and Android code 12. The minimum API stayed at 34 and dependencies
+were unchanged. XUD-253 passed on the first run with formatting, Clippy, 1,775
+distinct Rust passes, zero failures, 45 ignored, 39 Python checks, four
+packaging checks and 13 verifier checks. The network namespace manifest listed
+19 cases. Privileged runs were skipped.
+
+XUD-254's ordinary Git read timed out before the SSH banner. XUD-255 verified
+rollback media for `v0.2.12`. A Hysteria2 path in the same group also timed out
+before the banner. XUD-256 provided restricted forwarding over an existing
+encrypted TCP path in that group. XUD-257 published the release with strict SSH
+host and TLS checks, waited for public API quotas to reset and used the existing
+`gh` account. All six candidate and main branch workflows passed on their first
+attempt. All nine assets were verified. Temporary forwarding was removed before
+installation.
+
+XUD-258 verified the package and configuration offline, made a protected backup
+and kept the six previous backups. One package upgrade and one controlled
+restart left all 25 package files intact with no automatic restart.
+Configuration, 26 selections, both pins, TCP and UDP capture and dual-stack
+routes were preserved.
+
+## Observations after v0.2.13
+
+XUD-259 collected all 31 early rounds at 20-second intervals from 119.8 to
+719.8 seconds after startup without retries. Final aggregation failed and all
+counts were lost. Nothing was rerun, reconstructed or inferred. No early
+comparison is available.
+
+XUD-260 made one ordinary Git read with the original identity and strict host
+checks, without forwarding or connection reuse. It authenticated and returned
+`master` and `v0.2.13` at `ecfcb36` in 8.598 s. Earlier reads on `v0.2.12`
+timed out before the SSH banner after 18.317 and 18.322 s. Before and after the
+successful read, F showed S and U showed its pin. These previews cannot
+establish the route taken or explain the success.
+
+XUD-261 used one isolated Chrome navigation per site. Both stopped at HTTP 403
+and only one response had a challenge header. No ordinary content was observed.
+There was no retry, verification interaction, identity change or inspection of
+personal windows.
+
+Beyond the page-only scope, QA read the version once and took a proxy snapshot,
+a pre-navigation connection snapshot and three successful connection samples per
+site, with a possible extra read at shutdown. The process received global
+connection metadata before filtering by target and time, saved or printed no
+unrelated entries and supplied no route evidence.
+
+XUD-265 sampled a separate steady window after the Git check. Each of 31
+rounds, 20 seconds apart over 600 seconds, read only the local `/proxies`
+endpoint once and retained anonymous counts without retries or connection
+reads. The browsing group had no switches or three-sample returns. Across all
+11 URLTest groups there were two changes. The comparable `v0.2.12` steady
+window had one browsing change, seven total and no short returns. Its absolute
+times were unreliable. These windows cannot replace the lost early comparison.
+
+In all 31 snapshots the unpinned F showed U and U's current choice differed
+from its stored pin. None showed S, U on its pin or an unknown state. S's
+selection and membership and U's pin stayed unchanged. The earlier Git
+snapshots showed S. These observations cannot establish application egress, a
+persistent identity for C or a cause.
 
 ## Other roadmap items
 
