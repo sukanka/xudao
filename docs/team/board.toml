@@ -672,3 +672,193 @@ depends_on = ["XUD-065", "XUD-066", "XUD-067"]
 write_scopes = []
 acceptance = "Repeat the refused pair with two endpoints and record what a local syscall trace can and cannot attribute."
 result = "Two sessions on the installed v0.2.8 application repeated the refused VMess to VLESS pair with both local TCP listeners absent, and a local syscall trace showed SO_ERROR=ECONNREFUSED. With live endpoints target refusal and bad authentication both appeared as an early EOF, so production attribution, an eligible third member for both protocols and real-site causality remain unproven."
+
+[[tasks]]
+id = "XUD-069"
+title = "Reproduce a missed healthy backup with real loopback VMess and VLESS"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-068"]
+write_scopes = []
+acceptance = "Reproduce a repeated selection of two refused proxies on a loopback URLTest group with mixed protocols and a measured healthy third member."
+result = "With three healthy loopback results for VMess A, SOCKS5 B and VLESS C, two fresh connections one second apart both failed A then B with socket refusals in 3.8 and 5.9 ms, and neither dialed C while a separate control succeeded through it."
+
+[[tasks]]
+id = "XUD-078"
+title = "Close the inapplicable literal-IP candidate without a rollout"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-079"]
+write_scopes = []
+acceptance = "Decide whether the reviewed literal-IP refusal path has practical coverage and close it without a rollout when it does not."
+result = "Closed the unshipped literal-IP path after the snapshot found no eligible member in the browsing group, and kept the reviewed proxy draft out of the product and release."
+
+[[tasks]]
+id = "XUD-079"
+title = "Count eligible endpoints using only local non-secret transport metadata"
+owner = "dev"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Count the literal-IP eligible endpoints in the browsing group from local non-secret transport metadata only."
+result = "All 13 VMess and VLESS members of the browsing group used hostnames and none met the literal-IP condition, while the other 23 members used Hysteria2 including the active choice."
+
+[[tasks]]
+id = "XUD-081"
+title = "Assess whether existing local tools can exercise Hysteria2 session loss"
+owner = "qa"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Assess whether existing local tools can exercise loss of a cached Hysteria2 session with a measured backup available."
+result = "On v0.2.8 a paused local Hysteria2 primary made the next flow wait about 26.73 s with no retry and no response bytes, and a later flow retried the backup in about 5 s and succeeded."
+
+[[tasks]]
+id = "XUD-085"
+title = "Measure overlapping flows before the cached QUIC client closes"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-081"]
+write_scopes = []
+acceptance = "Measure whether a second flow repeats the wait before the cached QUIC client closes."
+result = "Two new flows started six seconds apart both waited on the paused session with no backup attempt, and each marked request was delivered once after resumption in 21.41 and 15.39 s."
+
+[[tasks]]
+id = "XUD-088"
+title = "Verify recovery and single delivery with a paused Hysteria2 primary"
+owner = "qa"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Verify recovery and single delivery for a later flow while the Hysteria2 primary stays paused."
+result = "The second new flow retried once after about 5 s and received HTTP 200 with 403 bytes through the measured backup in 5.008797 s, while the first stayed on the primary, completed after resumption and each marker appeared once."
+
+[[tasks]]
+id = "XUD-090"
+title = "Check the candidate with existing offline gates"
+owner = "qa"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Run the existing offline quality gates on the exact candidate tree."
+result = "The candidate passed formatting, all-targets Clippy with warnings denied, 1,775 distinct Rust passes with 45 skipped, 39 Python tests and 19 netns manifest checks, without a privileged or benchmark run."
+
+[[tasks]]
+id = "XUD-091"
+title = "Accept or return the Hysteria2 candidate based on the observed recovery"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-088", "XUD-090", "XUD-092", "XUD-098"]
+write_scopes = []
+acceptance = "Independently accept or return the Hysteria2 recovery candidate against the observed evidence and approved scope."
+result = "Accepted 2a798c2 with three existing production files, limited to eligible unpinned Linux daemon TCP flows before payload delivery, keeping the existing 5- and 30-second budgets, one retry and unchanged existing streams, manual preferences and UDP."
+
+[[tasks]]
+id = "XUD-092"
+title = "Verify a slow local destination does not demote a live proxy"
+owner = "qa"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Verify that a slow destination or a mid-window primary recovery does not move traffic off a live proxy."
+result = "Both controls kept the primary with one delivery per marker in windows separated by 10.162416 s, and no guard-specific signal proved direct protection engagement."
+
+[[tasks]]
+id = "XUD-094"
+title = "Prepare the verified product-only v0.2.9 release metadata"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-091"]
+write_scopes = ["Cargo.toml", "Cargo.lock", "packaging/arch/PKGBUILD", "android/app/build.gradle.kts"]
+acceptance = "Prepare the product-only v0.2.9 version metadata on the accepted candidate."
+result = "Version-only e89eb9c updated four metadata files, all 13 workspace versions, Arch 0.2.9-1 and Android 0.2.9 with version code 8, with no dependency change and stable release identification."
+
+[[tasks]]
+id = "XUD-095"
+title = "Independently accept, integrate and publish the product-only release"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-094", "XUD-091", "XUD-101"]
+write_scopes = []
+acceptance = "Independently accept, integrate and publish the product-only v0.2.9 release."
+result = "Accepted and published e89eb9c as v0.2.9 after the candidate CI, Android and Linux cross-build workflows and the master Release, Android and Linux cross-build workflows passed, verified all nine assets and merged the product into the local master at 40c6b8a."
+
+[[tasks]]
+id = "XUD-096"
+title = "Back up the installed version and deploy the approved Arch package"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-091", "XUD-100", "XUD-101", "XUD-104"]
+write_scopes = []
+acceptance = "Back up the installed version and deploy the approved Arch package with a single restart."
+result = "Upgraded only the local Arch package from 0.2.8-1 to 0.2.9-1 with one restart, 25 files verified, and the configuration, manual and fixed choices, TCP and UDP capture and dual-stack routes preserved."
+
+[[tasks]]
+id = "XUD-098"
+title = "Recheck final sampling, cancellation and timing boundaries"
+owner = "architect"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Recheck the final sampling, cancellation and timing boundaries of the recovery guard."
+result = "The final aggregate passed architecture review with no remaining blocker, keeping lazy snapshots, original budgets, same-backup revalidation and no replay while healthy sessions pay only short lock and statistics reads."
+
+[[tasks]]
+id = "XUD-099"
+title = "Observe the upgraded Linux service without changing routes"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-095", "XUD-104"]
+write_scopes = []
+acceptance = "Observe the installed release passively without changing routes, sites or configuration."
+result = "In an early post-restart window with concurrent browsing, 31 rounds at 20-second intervals over 600.01 s saw two preview changes in the likely browsing group and 10 across all URLTest groups, firstReplies up by 28, no restart and no evidence that protection engaged or the public IP changed."
+
+[[tasks]]
+id = "XUD-100"
+title = "Verify unchanged package metadata and rollback readiness before upgrade"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-091"]
+write_scopes = []
+acceptance = "Verify the installed package metadata and rollback readiness before the upgrade."
+result = "The installed 0.2.8-1 package was intact with 25 matching files and an active service, and the rollback package, official digests, protected backups and free space all verified before any change."
+
+[[tasks]]
+id = "XUD-101"
+title = "Verify the exact release tip after the version change"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-094", "XUD-090"]
+write_scopes = []
+acceptance = "Verify the exact release tip after the version-only change."
+result = "At e89eb9c only four version metadata files changed from 2a798c2, and the first pass of formatting, Clippy, 1,775 distinct Rust passes, 39 Python tests and the existing shell checks was clean."
+
+[[tasks]]
+id = "XUD-104"
+title = "Verify the official Arch 0.2.9 package and run its offline preflight"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-100", "XUD-101"]
+write_scopes = []
+acceptance = "Verify the official Arch 0.2.9 package and run its offline preflight."
+result = "The official release and package digests matched the accepted evidence, and the offline service-account preflight passed with the four existing warnings and no new category."
+
+[[tasks]]
+id = "XUD-105"
+title = "Observe one normal browser navigation per requested homepage on v0.2.9"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-095", "XUD-104"]
+write_scopes = []
+acceptance = "Observe one normal browser navigation per requested homepage on v0.2.9 without interacting with access gates."
+result = "One site returned an HTTP 403 challenge after a redirect with no route evidence, and the other returned HTTP 200 but matched a DOM verification gate with only TCP observed, so ordinary content, node identity, a public IP change and a browsing improvement remain unestablished."
+
+[[tasks]]
+id = "XUD-106"
+title = "Compare warm selection stability and recent probe results on installed v0.2.9"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-099"]
+write_scopes = []
+acceptance = "Compare one warmed passive window on the installed release with the earlier windows and state what the changes can and cannot show."
+result = "One warmed window starting 13 minutes 45 seconds after restart collected 31 rounds at 20-second intervals over 600.01 s with no browsing-group change, one change across all 11 URLTest groups and no A then B then A, while firstReplies rose by 23 and the anomaly counters, preferences and membership stayed put."
