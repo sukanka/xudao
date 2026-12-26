@@ -9,17 +9,29 @@ use super::*;
 use crate::tracker::TrackedConnection;
 
 const STALL: Duration = Duration::from_secs(5);
+const FAILED_PRIMARY_WINDOW: Duration = Duration::from_secs(30);
 const PREFERENCE_TTL: Duration = Duration::from_secs(60);
 
 pub(super) struct Preference {
     member: usize,
+    failed_member: usize,
     revision: u64,
-    until: Instant,
+    confirmed_at: Instant,
 }
 
 impl Preference {
     fn active(&self, revision: u64) -> bool {
-        self.revision == revision && Instant::now() < self.until
+        self.revision == revision && self.confirmed_at.elapsed() < PREFERENCE_TTL
+    }
+
+    fn recent_failure<'a>(&self, group: &'a ProxyGroup, primary: &str) -> Option<&'a str> {
+        let preferred = group.members.get(self.member)?;
+        if self.confirmed_at.elapsed() >= FAILED_PRIMARY_WINDOW
+            || !preferred.eq_ignore_ascii_case(primary)
+        {
+            return None;
+        }
+        Some(group.members.get(self.failed_member)?.as_str())
     }
 }
 
@@ -64,8 +76,16 @@ pub(super) struct Backup<'a> {
     pub(super) name: &'a str,
     pub(super) outbound: &'a ProxyOutbound,
     member: usize,
+    failed_member: usize,
     previous: Option<Arc<Preference>>,
     reused: bool,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum RetryRank {
+    Measured(u32),
+    RecentFailure,
+    Unmeasured,
 }
 
 impl<'a> Retry<'a> {
@@ -117,40 +137,47 @@ impl<'a> Retry<'a> {
 
     fn backup(&self, primary: &str) -> Option<Backup<'a>> {
         // A saved HTTP winner can outlive changes to the group in another snapshot.
-        if !self
+        let failed_member = self
             .group
             .members
             .iter()
-            .any(|member| member.eq_ignore_ascii_case(primary))
-        {
-            return None;
-        }
+            .position(|member| member.eq_ignore_ascii_case(primary))?;
         let health = self.state.group_health_view(self.name, self.group);
         let previous = health.group?.tcp_preference.load_full();
         // Do not descend into child groups, wake their probes or advance a cursor.
         let candidate = |member: usize| {
             let (name, outbound) = self.state.find_outbound(self.group.members.get(member)?)?;
-            if name == primary || !self.state.permits_tcp_alternative(outbound) {
+            if name.eq_ignore_ascii_case(primary) || !self.state.permits_tcp_alternative(outbound) {
                 return None;
             }
-            let (failures, delay) = self.state.outbound_health(name, health);
-            (failures < health.max_failed_times).then_some((
-                member,
-                name,
-                outbound,
-                delay.unwrap_or(u32::MAX),
-            ))
+            let observations = self.state.outbound_observations(name, health);
+            let delay = match self.group.kind {
+                GroupKind::UrlTest => observations.url_test_delay(name),
+                _ => None,
+            };
+            // A ranked leaf has a successful latest probe and zero consecutive failures.
+            if delay.is_none() && observations.status(name).0 >= health.max_failed_times {
+                return None;
+            }
+            Some((member, name, outbound, delay))
         };
         // A concurrent flow may have confirmed an exit during our first attempt.
-        let preferred = previous
-            .as_ref()
-            .filter(|p| p.active(self.revision))
-            .and_then(|p| candidate(p.member));
+        let active = previous.as_deref().filter(|p| p.active(self.revision));
+        let preferred = active.and_then(|p| candidate(p.member));
         let (member, name, outbound, _) = preferred.or_else(|| {
             let mut candidates = (0..self.group.members.len()).filter_map(candidate);
             match self.group.kind {
                 GroupKind::Fallback => candidates.next(),
-                GroupKind::UrlTest => candidates.min_by_key(|(.., delay)| *delay),
+                GroupKind::UrlTest => {
+                    let recent = active.and_then(|p| p.recent_failure(self.group, primary));
+                    candidates.min_by_key(|(_, name, _, delay)| match delay {
+                        None => RetryRank::Unmeasured,
+                        Some(_) if recent.is_some_and(|leaf| leaf.eq_ignore_ascii_case(name)) => {
+                            RetryRank::RecentFailure
+                        }
+                        Some(ms) => RetryRank::Measured(*ms),
+                    })
+                }
                 _ => None,
             }
         })?;
@@ -159,6 +186,7 @@ impl<'a> Retry<'a> {
             name,
             outbound,
             member,
+            failed_member,
             previous,
             reused: preferred.is_some(),
         })
@@ -189,8 +217,9 @@ impl<'a> Retry<'a> {
             // Another retry may have already confirmed a different exit.
             let preference = Preference {
                 member: backup.member,
+                failed_member: backup.failed_member,
                 revision: self.revision,
-                until: Instant::now() + PREFERENCE_TTL,
+                confirmed_at: Instant::now(),
             };
             plan.tcp_preference
                 .compare_and_swap(&backup.previous, Some(Arc::new(preference)));
@@ -375,6 +404,170 @@ rules: ['MATCH,auto']
         engine.health().record("b", None);
         assert!(retry.backup("a").is_none());
         assert!(ordered.backup("a").is_none());
+    }
+
+    #[test]
+    fn url_test_retries_rank_measured_medians_then_keep_group_order() {
+        let engine = Engine::new(config(
+            "  - {name: auto, type: url-test, proxies: [a, web, b, c], max-failed-times: 2}",
+        ))
+        .unwrap();
+        let state = engine.current();
+        let retry = state.resolve_flow_route("auto", None).unwrap().tcp.unwrap();
+        engine.health().record("c", Some(u32::MAX));
+        assert_eq!(retry.backup("a").unwrap().name, "c");
+
+        engine.health().record("c", Some(100));
+        for delay in [320, 320, 1] {
+            engine.health().record("b", Some(delay));
+        }
+        assert_eq!(retry.backup("a").unwrap().name, "c");
+        assert_eq!(engine.delay("b"), Some(1));
+        engine.health().record("b", Some(100));
+        assert_eq!(retry.backup("a").unwrap().name, "b"); // Median tie.
+        engine.health().record("b", None);
+        assert_eq!(retry.backup("a").unwrap().name, "c");
+        engine.health().record("c", None);
+        assert_eq!(retry.backup("a").unwrap().name, "web");
+    }
+
+    #[test]
+    fn url_test_retries_rank_group_overrides_without_activating_the_provider() {
+        let mut config = config(
+            "  - {name: auto, type: url-test, proxies: [a, B, c], url: 'http://group.test/'}",
+        );
+        config.proxy_providers.insert(
+            "sub".into(),
+            xudao_config::ProxyProvider {
+                kind: ProxyProviderKind::File,
+                path: "provider.yaml".into(),
+                url: None,
+                interval_secs: None,
+                headers: BTreeMap::new(),
+                filter: None,
+                exclude_filter: None,
+                additional_prefix: None,
+                health_check: xudao_config::HealthCheckConfig {
+                    enabled: true,
+                    lazy: Some(true),
+                    ..Default::default()
+                },
+                proxy: None,
+                nodes: vec!["b".into()],
+            },
+        );
+        let engine = Engine::new(config).unwrap();
+        let state = engine.current();
+        let retry = state.resolve_flow_route("auto", None).unwrap().tcp.unwrap();
+        engine.health().record("b", Some(1));
+        engine.health().record("c", Some(100));
+        let local = &state.group_health["auto"].observations;
+        assert_eq!(retry.backup("a").unwrap().name, "c");
+        for delay in [320, 320, 1] {
+            local.record("b", Some(delay));
+        }
+        assert_eq!(retry.backup("a").unwrap().name, "c");
+        local.record("b", Some(2));
+        assert_eq!(retry.backup("a").unwrap().name, "b");
+        let provider = state.provider_health["sub"].activation.as_ref().unwrap();
+        assert!(!provider.is_active());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn url_test_avoids_the_failed_leaf_for_30_seconds_from_the_first_reply() {
+        let mut config = config("  - {name: auto, type: url-test, proxies: [A, B, c, web]}");
+        let members = &mut config.groups.get_mut("auto").unwrap().members;
+        members.extend(["a".into(), "b".into()]);
+        let engine = Engine::new(config).unwrap();
+        let state = engine.current();
+        for (name, delay) in [("a", 1), ("b", 5), ("c", 50), ("web", 20)] {
+            engine.health().record(name, Some(delay));
+        }
+        let route = || state.resolve_flow_route("auto", None).unwrap();
+        let retry = route().tcp.unwrap();
+        let backup = retry.backup("a").unwrap();
+        assert_eq!(backup.name, "b");
+        let (stream, mut peer) = duplex(2);
+        let mut remote = retry.observe(
+            backup,
+            Box::new(stream),
+            Instant::now() + OUTBOUND_SETUP_TIMEOUT,
+        );
+        advance(Duration::from_secs(10)).await;
+        assert_eq!(route().outbound_name, "a");
+        peer.write_all(b"ok").await.unwrap();
+        assert_eq!(remote.read_u8().await.unwrap(), b'o');
+        let next = route();
+        assert_eq!(next.outbound_name, "b");
+        let retry = next.tcp.unwrap();
+        assert_eq!(retry.backup(next.outbound_name).unwrap().name, "web");
+        advance(Duration::from_secs(10)).await;
+        assert_eq!(remote.read_u8().await.unwrap(), b'k');
+        advance(Duration::from_millis(19_999)).await;
+        assert_eq!(retry.backup("B").unwrap().name, "web");
+        advance(Duration::from_millis(1)).await;
+        assert_eq!(retry.backup("b").unwrap().name, "a");
+        advance(Duration::from_millis(29_999)).await;
+        assert_eq!(route().outbound_name, "b");
+        advance(Duration::from_millis(1)).await;
+        assert_eq!(route().outbound_name, "a");
+    }
+
+    #[test]
+    fn only_measured_url_test_siblings_can_defer_a_return_to_the_primary() {
+        let engine = Engine::new(config(
+            "  - {name: auto, type: url-test, proxies: [a, b, c], max-failed-times: 2}
+  - {name: pair, type: url-test, proxies: [a, b]}
+  - {name: ordered, type: fallback, proxies: [a, b, c]}",
+        ))
+        .unwrap();
+        let state = engine.current();
+        engine.health().record("a", Some(1));
+        engine.health().record("b", Some(5));
+        engine.health().record("web", Some(1)); // Outside all three groups.
+        let retry = |group| state.resolve_flow_route(group, None).unwrap().tcp.unwrap();
+        for group in ["auto", "pair", "ordered"] {
+            let first = retry(group);
+            first.confirm(&first.backup("a").unwrap());
+            assert_eq!(retry(group).backup("b").unwrap().name, "a");
+        }
+        engine.health().record("c", Some(u32::MAX));
+        assert_eq!(retry("auto").backup("b").unwrap().name, "c");
+        assert_eq!(retry("pair").backup("b").unwrap().name, "a");
+        assert_eq!(retry("ordered").backup("b").unwrap().name, "a");
+        engine.health().record("c", None); // Still live but no longer measured.
+        assert_eq!(retry("auto").backup("b").unwrap().name, "a");
+    }
+
+    #[test]
+    fn only_the_current_confirmation_can_defer_its_own_failed_primary() {
+        let engine = Engine::new(config(
+            "  - {name: auto, type: url-test, proxies: [a, b, c, web]}",
+        ))
+        .unwrap();
+        let state = engine.current();
+        for (name, delay) in [("a", 5), ("b", 1), ("c", 10), ("web", 50)] {
+            engine.health().record(name, Some(delay));
+        }
+        let capture = || state.resolve_flow_route("auto", None).unwrap().tcp.unwrap();
+        engine.health().set_selected("auto", "a");
+        let retry = capture();
+        let first = retry.backup("a").unwrap();
+        engine.health().set_selected("auto", "c");
+        let concurrent = capture().backup("c").unwrap();
+        assert_eq!((first.name, concurrent.name), ("b", "b"));
+        retry.confirm(&first);
+        retry.confirm(&concurrent);
+        assert_eq!(capture().backup("b").unwrap().name, "c");
+
+        engine.health().record("b", None);
+        assert_eq!(retry.backup("c").unwrap().name, "a");
+        engine.health().record("b", Some(1));
+        engine.select_group("auto", "c").unwrap();
+        assert!(retry.backup("b").is_none());
+        engine.health().set_selected("auto", "b");
+        engine.clear_group_selection("auto").unwrap();
+        assert_eq!(capture().backup("b").unwrap().name, "a");
     }
 
     #[test]

@@ -59,6 +59,7 @@ configuration schema, security boundaries, licensing, and dependency choices.
 - [0069: Automatic-group recovery with a fixed preference](0069-automatic-recovery.md)
 - [0070: Local egress policy failures in automatic groups](0070-egress-health.md)
 - [0074: Adaptive QUIC fallback through Hysteria2](0074-adaptive-quic-fallback.md)
+- [0075: Stable URL-test selection and TCP retries](0075-url-test-stability.md)
 
 ## Daemon
 

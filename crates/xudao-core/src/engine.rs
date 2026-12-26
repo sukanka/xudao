@@ -467,6 +467,7 @@ struct GroupHealthPlan {
     /// Provider-owned nodes that require a distinct check for this group.
     overrides: Arc<BTreeSet<String>>,
     observations: HealthState,
+    url_test_refresh: Mutex<()>,
     tcp_preference: arc_swap::ArcSwapOption<tcp::Preference>,
 }
 
@@ -2473,6 +2474,7 @@ impl EngineState {
                     shared_providers,
                     overrides,
                     observations: HealthState::new(),
+                    url_test_refresh: Mutex::new(()),
                     tcp_preference: arc_swap::ArcSwapOption::empty(),
                 },
             );
@@ -3768,13 +3770,22 @@ impl EngineState {
             activate_nested_groups: false,
             ..self.group_health_view(canonical, group)
         };
-        if health
-            .group
-            .and_then(|plan| plan.activation.as_ref())
+        let Some(plan) = health.group else {
+            return;
+        };
+        if plan
+            .activation
+            .as_ref()
             .is_some_and(|activation| !activation.is_active())
         {
             return;
         }
+        // Group and provider rounds can finish together. Compare against the
+        // last published winner without blocking readers during the scan.
+        let _refresh = plan
+            .url_test_refresh
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let active = self
             .generation_active
             .read()
@@ -3783,25 +3794,28 @@ impl EngineState {
             return;
         }
         let selected = self.group_selection.load();
-        let current = self.shared.health.selected(canonical);
-        let mut current_delay = None;
+        let current = self.shared.health.selected_for(canonical, &group.members);
+        let current_delay = current.and_then(|member| {
+            self.member_delay_by(member, 0, health, &selected, HealthState::url_test_delay)
+        });
+        // Only the selected route can keep a nested selector through a missed probe.
+        if current_delay.is_none()
+            && current.is_some_and(|member| self.member_alive(member, 0, health, Some(&selected)))
+        {
+            return;
+        }
+        // Filter at each leaf before taking the minimum, including in nested groups.
+        let rank = |observations: &HealthState, name: &str| {
+            observations.url_test_candidate_delay(name, current_delay)
+        };
         let mut fastest: Option<(&str, u32, usize)> = None;
         for (index, member) in group.members.iter().enumerate() {
-            let saved = current
-                .as_ref()
-                .is_some_and(|name| name.eq_ignore_ascii_case(member));
-            let Some(delay) =
-                self.member_delay_by(member, 0, health, &selected, HealthState::url_test_delay)
-            else {
-                // Only the selected path can keep a nested selector alive through a missed probe.
-                if saved && self.member_alive(member, 0, health, Some(&selected)) {
-                    return;
-                }
+            if current.is_some_and(|name| name.eq_ignore_ascii_case(member)) {
+                continue;
+            }
+            let Some(delay) = self.member_delay_by(member, 0, health, &selected, rank) else {
                 continue;
             };
-            if saved {
-                current_delay = Some(delay);
-            }
             if fastest.is_none_or(|(_, best, _)| delay < best) {
                 fastest = Some((member, delay, index));
             }
@@ -6806,6 +6820,10 @@ rules: ['MATCH,adopted']"
         engine.health().record("REJECT", Some(130));
         engine.health().set_selected("auto", "DIRECT");
         let state = engine.current();
+        state.refresh_url_test("auto");
+        assert_eq!(engine.health().selected("auto").as_deref(), Some("DIRECT"));
+
+        engine.health().record("REJECT", Some(10));
         state.refresh_url_test("auto");
         assert_eq!(engine.health().selected("auto").as_deref(), Some("DIRECT"));
 
