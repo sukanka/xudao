@@ -862,3 +862,153 @@ depends_on = ["XUD-099"]
 write_scopes = []
 acceptance = "Compare one warmed passive window on the installed release with the earlier windows and state what the changes can and cannot show."
 result = "One warmed window starting 13 minutes 45 seconds after restart collected 31 rounds at 20-second intervals over 600.01 s with no browsing-group change, one change across all 11 URLTest groups and no A then B then A, while firstReplies rose by 23 and the anomaly counters, preferences and membership stayed put."
+
+[[tasks]]
+id = "XUD-113"
+title = "Reconcile actual early observations with the selection model"
+owner = "integrator"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Reconcile the installed early observations with the selection model and accept only a scoped candidate."
+result = "Each of the 159 histories matched a unique provider sequence, and the corrected replay showed four provider sources refreshing in batches that trigger two legitimate health promotions, with both segment timings compatible and an early model of 11 VMess, 1 VLESS and 19 Hysteria2 that cannot prove the trigger moment, historical exit identity or site benefit."
+
+[[tasks]]
+id = "XUD-114"
+title = "Reproduce a short-lived switch while a URLTest probe round is incomplete"
+owner = "qa"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Reproduce a temporary switch while a URLTest probe round is incomplete."
+result = "On v0.2.9 a saved member reached its two-failure threshold, and while the fourth probe was pending a new flow and the preview chose the fast latest member, then both chose the better median member when the round completed about 4.6 s later with one delivery each and no retry."
+
+[[tasks]]
+id = "XUD-120"
+title = "Align temporary automatic fallback ranking with completed probe selection"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-114"]
+write_scopes = ["crates/xudao-core/src/engine.rs", "crates/xudao-core/src/engine/udp_route.rs", "crates/xudao-core/src/health.rs"]
+acceptance = "Align the temporary automatic fallback ranking with the completed-probe selection for eligible ordinary Linux URLTest routes."
+result = "5906138 and the follow-up cf628b4 reuse the existing short median for provisional application TCP, preview and the corresponding UDP/443 HTTP reference, copy the winning name once and leave raw history, UDP-specific ordering, manual choices, confirmed backups, ordinary promotions and startup policy unchanged."
+
+[[tasks]]
+id = "XUD-125"
+title = "Independently verify the candidate and decide whether to release"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-113", "XUD-120", "XUD-126", "XUD-130", "XUD-131", "XUD-132", "XUD-133"]
+write_scopes = []
+acceptance = "Independently verify the accepted ranking change and decide whether to prepare the release."
+result = "The integrator accepted cf628b4 after separate TCP and UDP checks on the same optimized binary. At the threshold both chose B before and after the round completed, with two single TCP deliveries and only local UDP routing evidence."
+
+[[tasks]]
+id = "XUD-126"
+title = "Check the installed UDP tunnel client for an isolated ranking replay"
+owner = "qa"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Measure the UDP/443 reference selection on the installed release without privileged ports or external traffic."
+result = "On v0.2.9 one new UDP flow chose C while a probe was pending and another chose B after the round finished. The original per-probe inputs were only partially retained."
+
+[[tasks]]
+id = "XUD-127"
+title = "Prepare v0.2.10 metadata on the accepted product commit"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-125"]
+write_scopes = ["Cargo.toml", "Cargo.lock", "packaging/arch/PKGBUILD", "android/app/build.gradle.kts"]
+acceptance = "Prepare the v0.2.10 version metadata on the accepted product commit."
+result = "Release-only 470642b updated exactly four metadata files to 0.2.10, Arch 0.2.10-1 and Android 0.2.10 with version code 9, with no dependency change and stable release recognition."
+
+[[tasks]]
+id = "XUD-128"
+title = "Verify the final release metadata and existing workspace gates"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-127", "XUD-133"]
+write_scopes = []
+acceptance = "Verify the final release metadata and the existing workspace gates."
+result = "The release tip is the approved product plus version-only changes, and formatting, Clippy and locked tests passed with 1,775 distinct Rust passes, zero failures, 45 ignored, 39 Python checks and the existing packaging and eBPF shell checks."
+
+[[tasks]]
+id = "XUD-129"
+title = "Review and publish the accepted v0.2.10 release"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-125", "XUD-127", "XUD-128"]
+write_scopes = ["crates/xudao-core/src/engine.rs", "crates/xudao-core/src/engine/udp_route.rs", "crates/xudao-core/src/health.rs", "Cargo.toml", "Cargo.lock", "packaging/arch/PKGBUILD", "android/app/build.gradle.kts"]
+acceptance = "Publish the accepted v0.2.10 release and integrate the product into the local master."
+result = "After the candidate CI, Linux and Android checks passed, the integrator published v0.2.10 at 470642b. All three master workflows ultimately succeeded, all nine assets were verified and local master incorporated the product at 4886485."
+
+[[tasks]]
+id = "XUD-130"
+title = "Avoid extra name copies during provisional ranking"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-120"]
+write_scopes = ["crates/xudao-core/src/engine.rs"]
+acceptance = "Keep the provisional ranking winner borrowed and copy its name once."
+result = "The provisional selection loop keeps a borrowed winner and copies the selected name once at return, with comparison, ties, fallback and every routing and health call unchanged."
+
+[[tasks]]
+id = "XUD-131"
+title = "Recheck the temporary HTTP reference on fresh UDP/443 flows"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-126", "XUD-130"]
+write_scopes = []
+acceptance = "Recheck the temporary UDP/443 reference on fresh flows with the final candidate."
+result = "With the final artifact three fresh associations selected A on one failure and B at the second while the round was pending and after it completed, with the fast raw reading still reported and every datagram rejected locally, proving routing only."
+
+[[tasks]]
+id = "XUD-132"
+title = "Verify the final TCP candidate after reducing member copies"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-130"]
+write_scopes = []
+acceptance = "Verify the final TCP candidate after the name-copy reduction."
+result = "After one failure, only the group preview was checked and showed A, and no application TCP flow was sent at that point. After the second failure, the preview and two new TCP flows chose B, one before the slow probe finished and one after, and both returned HTTP 200 in 5.1 and 4.0 ms with one delivery each and no retry."
+
+[[tasks]]
+id = "XUD-133"
+title = "Recheck the exact final candidate and the name-copy correction"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-130"]
+write_scopes = []
+acceptance = "Recheck the exact final candidate and the name-copy correction with the existing gates."
+result = "The exact cf628b4 passed formatting, all-targets Clippy with warnings denied and offline locked tests on the first run with 1,775 distinct Rust passes, zero failures, 45 ignored, 39 Python checks and 19 netns fixtures in the manifest."
+
+[[tasks]]
+id = "XUD-134"
+title = "Preflight the approved Linux upgrade and install only the verified package"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-125", "XUD-127", "XUD-128"]
+write_scopes = []
+acceptance = "Preflight the approved Linux upgrade and install only the verified package."
+result = "Upgraded only the local Arch package from 0.2.9-1 to 0.2.10-1 with one transaction and one requested restart after digest and rollback verification, preserving configuration, manual and fixed selections, both capture paths and dual-stack routes."
+
+[[tasks]]
+id = "XUD-137"
+title = "Observe early and steady selection windows on the installed release"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-125", "XUD-128"]
+write_scopes = []
+acceptance = "Compare an early and a steady passive window on the installed release with the previous version and state what they cannot show."
+result = "Two single passive windows of 31 rounds at 20-second intervals over about 600 s each recorded one browsing change and 6 changes in total in the early window against 2 and 10 previously, and no browsing change with 3 in total in the steady window against 0 and 1 previously, with early UDP detail unknown and steady firstReplies up by 35 while quicStalls and setupFailures rose by 3 each and the other two counters showed no delta."
+
+[[tasks]]
+id = "XUD-138"
+title = "Observe ordinary homepage visibility once on the installed release"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-125", "XUD-128"]
+write_scopes = []
+acceptance = "Observe one ordinary homepage visibility run on the installed release without interacting with gates."
+result = "In the standard headless retest each site was visited once, both stopped at verification gates with no ordinary content, and each window observed only one protocol path, so node identity, cross-protocol consistency and a browsing benefit remain unestablished."
