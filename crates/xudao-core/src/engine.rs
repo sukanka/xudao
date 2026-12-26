@@ -185,6 +185,9 @@ pub(crate) struct EngineState {
     outbounds: BTreeMap<String, RuntimeOutbound>,
     groups: BTreeMap<String, ProxyGroup>,
     member_aliases: HashMap<String, String>,
+    /// Selectors whose configured members are all direct proxy leaves. Cached
+    /// at build time so a routing decision never rescans a large selector.
+    direct_selectors: BTreeSet<String>,
     /// Each route walk pins one revision. Retired snapshots keep their last choices.
     group_selection: ArcSwap<Selections>,
     group_health: BTreeMap<String, GroupHealthPlan>,
@@ -2377,6 +2380,7 @@ impl EngineState {
             outbounds,
             groups,
             member_aliases,
+            direct_selectors: BTreeSet::new(),
             group_selection: ArcSwap::default(),
             group_health: BTreeMap::new(),
             provider_health: BTreeMap::new(),
@@ -2397,6 +2401,7 @@ impl EngineState {
             shared,
         };
         state.build_health_checks()?;
+        state.cache_direct_selectors();
         let state = Arc::new(state);
         // Attach the DNS dialer to its own snapshot so DNS upstream proxying
         // keeps using the routes this resolver was built with.
@@ -2508,6 +2513,24 @@ impl EngineState {
         self.group_selection
             .store(Arc::new(previous.for_groups(&self.groups)));
         self.shared.update_group_counters(&self.groups);
+    }
+
+    fn cache_direct_selectors(&mut self) {
+        let selectors: BTreeSet<String> = self
+            .groups
+            .iter()
+            .filter(|(_, group)| {
+                group.kind == GroupKind::Select
+                    && !group.members.is_empty()
+                    && group.members.iter().all(|member| {
+                        self.find_outbound(member).is_some_and(|(_, outbound)| {
+                            !matches!(outbound, ProxyOutbound::Direct | ProxyOutbound::Reject)
+                        })
+                    })
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        self.direct_selectors = selectors;
     }
 
     fn retire(&self) {
@@ -2986,14 +3009,17 @@ impl EngineState {
                 }
                 Some(best.map_or_else(|| first.clone(), |(member, _)| member.clone()))
             }
-            GroupKind::Fallback => Some(
-                group
-                    .members
-                    .iter()
-                    .find(|member| alive(member))
-                    .unwrap_or(first)
-                    .clone(),
-            ),
+            GroupKind::Fallback => {
+                let picked = group.members.iter().position(|member| alive(member));
+                if let Some(picked) = picked
+                    && let Some(secondary) = self.fallback_nested_secondary(
+                        canonical, group, picked, purpose, health, selected,
+                    )
+                {
+                    return Some(secondary);
+                }
+                Some(picked.map_or_else(|| first.clone(), |picked| group.members[picked].clone()))
+            }
             GroupKind::LoadBalance => {
                 let alive: Vec<&String> = group
                     .members
@@ -3012,6 +3038,83 @@ impl EngineState {
                     .map(|member| (*member).clone())
             }
         }
+    }
+
+    /// In configured order, an unpinned Fallback would pick its first healthy
+    /// member. When that member is a Selector, its reported health is only the
+    /// aggregate of its leaves, so the flow can follow a failed selected leaf
+    /// while a healthy sibling keeps the Selector alive. If a directly pinned
+    /// URL-test follows that Selector, its pinned proxy is the configured
+    /// second choice once the selected leaf reaches this Fallback's own failure
+    /// threshold and that proxy has a current success in both health scopes.
+    /// Only the ordinary application route and its preview qualify; the
+    /// configured chain and both inner selections stay unchanged.
+    fn fallback_nested_secondary(
+        &self,
+        canonical: &str,
+        group: &ProxyGroup,
+        picked: usize,
+        purpose: RoutePurpose,
+        health: HealthView<'_>,
+        selected: &Selections,
+    ) -> Option<String> {
+        if !matches!(purpose, RoutePurpose::Application | RoutePurpose::Preview)
+            || !self.ordinary_daemon()
+            || selected.preference(canonical, group).is_some()
+        {
+            return None;
+        }
+        let selector = &group.members[picked];
+        let (selector, selector_group) = self.find_group(selector)?;
+        let url_test = group.members.get(picked + 1)?;
+        let (url_test, url_test_group) = self.find_group(url_test)?;
+        if selector_group.kind != GroupKind::Select
+            || url_test_group.kind != GroupKind::UrlTest
+            || !self.direct_selectors.contains(selector)
+            || self.implicit_global_member(selector, selected).is_some()
+        {
+            return None;
+        }
+        let url_test_health = self.group_health_view(url_test, url_test_group);
+        if !url_test_health.group.is_some_and(|plan| plan.scoped_backup) {
+            return None;
+        }
+        let pinned = selected.fixed(url_test)?;
+        let (pinned, pinned_outbound) = self.find_outbound(pinned)?;
+        if !self.permits_tcp_alternative(pinned_outbound) {
+            return None;
+        }
+        let selected_leaf = selected.member(selector, selector_group)?;
+        let (selected_leaf, selected_outbound) = self.find_outbound(selected_leaf)?;
+        if matches!(
+            selected_outbound,
+            ProxyOutbound::Direct | ProxyOutbound::Reject
+        ) || selected_leaf.eq_ignore_ascii_case(pinned)
+        {
+            return None;
+        }
+        let observations = self.outbound_observations(selected_leaf, health);
+        if observations.status(selected_leaf).0 < health.max_failed_times {
+            return None;
+        }
+        let fallback_observations = self.outbound_observations(pinned, health);
+        let url_test_observations = self.outbound_observations(pinned, url_test_health);
+        let (failures, delay) = fallback_observations.status(pinned);
+        if delay.is_none() || failures >= health.max_failed_times {
+            return None;
+        }
+        // Both scopes may share one store; keep that read and check both limits.
+        if std::ptr::eq(fallback_observations, url_test_observations) {
+            if failures >= url_test_health.max_failed_times {
+                return None;
+            }
+        } else {
+            let (failures, delay) = url_test_observations.status(pinned);
+            if delay.is_none() || failures >= url_test_health.max_failed_times {
+                return None;
+            }
+        }
+        Some(group.members[picked + 1].clone())
     }
 
     fn balance_index(&self, canonical: &str, rotation: Rotation, advance: bool) -> usize {
