@@ -82,6 +82,13 @@ Rust.
     agent validates each diff (format, lint, tests, docs) before accepting and
     merging it, then removes the worktree and branch.
 
+## Team startup
+
+For team restoration, new development or resumed work, the root agent first
+reads the [team guide](docs/team/README.md) and its three linked records.
+Answer ordinary questions and status requests without dispatching work.
+Subagents never start another team.
+
 ## Where to look
 
 - `docs/architecture.md` — platform/kernel policy, datapath, Android, roadmap.
