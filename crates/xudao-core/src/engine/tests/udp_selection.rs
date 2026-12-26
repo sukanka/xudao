@@ -26,15 +26,23 @@ fn route<'a>(state: &'a EngineState, name: &str) -> Route<'a> {
     state.resolve_udp_route(name, None, 443).unwrap()
 }
 
-async fn confirm_backup(state: &EngineState, name: &str) {
-    let primary = state.resolve_flow_route(name, None).unwrap();
+#[path = "backup_lifetime.rs"]
+mod backup_lifetime;
+
+async fn refused_backup<'a>(primary: &Route<'a>) -> tcp::Backup<'a> {
     let refused = async { Err::<(), _>(ProxyError::Io(io::ErrorKind::ConnectionRefused.into())) };
     let tcp::Attempt::Retry(backup) = tcp::attempt(primary.tcp, primary.outbound_name, refused)
         .await
         .unwrap()
     else {
-        panic!("expected a TCP backup for {name}");
+        panic!("expected a TCP backup for {}", primary.outbound_name);
     };
+    backup
+}
+
+async fn confirm_backup(state: &EngineState, name: &str) {
+    let primary = state.resolve_flow_route(name, None).unwrap();
+    let backup = refused_backup(&primary).await;
     let (stream, mut peer) = tokio::io::duplex(1);
     let mut remote = primary.tcp.unwrap().observe(
         backup,
