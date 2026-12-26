@@ -3001,6 +3001,7 @@ impl EngineState {
         self.walk_tcp(member, depth + 1, selected, purpose, on_group)
     }
 
+    #[cfg(target_os = "linux")]
     fn choose_member(
         &self,
         canonical: &str,
@@ -3871,24 +3872,29 @@ impl EngineState {
 
     fn preview_choice<'a>(
         &'a self,
-        name: &str,
+        canonical: &'a str,
+        group: &'a ProxyGroup,
         selected: &'a Selections,
-    ) -> Option<(&'a str, &'a ProxyGroup, MemberChoice<'a>)> {
-        let (canonical, group) = self.find_group(name)?;
+    ) -> Option<MemberChoice<'a>> {
         let choice =
             self.choose_member_resolved(canonical, group, RoutePurpose::Preview, selected)?;
-        Some((canonical, group, choice))
+        Some(match choice {
+            MemberChoice::Member(member) => {
+                let member = self
+                    .udp_alternative(canonical, group, selected, 1, &member)
+                    .cloned()
+                    .unwrap_or(member);
+                MemberChoice::Member(member)
+            }
+            secondary => secondary,
+        })
     }
 
     fn group_now(&self, name: &str) -> Option<String> {
         let selected = self.group_selection.load();
-        let (canonical, group, choice) = self.preview_choice(name, &selected)?;
-        let member = choice.into_member();
-        Some(
-            self.udp_alternative(canonical, group, &selected, 1, &member)
-                .cloned()
-                .unwrap_or(member),
-        )
+        let (canonical, group) = self.find_group(name)?;
+        self.preview_choice(canonical, group, &selected)
+            .map(MemberChoice::into_member)
     }
 
     /// Control-API preview: the configured member spelling plus the public
@@ -3896,7 +3902,10 @@ impl EngineState {
     /// the existing health-entry and group-delay fallback.
     fn group_preview(&self, name: &str) -> Option<(String, u32, Option<MemberHealth>)> {
         let selected = self.group_selection.load();
-        let Some((canonical, group, choice)) = self.preview_choice(name, &selected) else {
+        // An unknown name is not an empty group. Confirm the group first so a
+        // same-named outbound is never activated by the fallback.
+        let (canonical, group) = self.find_group(name)?;
+        let Some(choice) = self.preview_choice(canonical, group, &selected) else {
             return Some((
                 String::new(),
                 self.preview_fallback_delay(name, &selected),
@@ -3904,11 +3913,7 @@ impl EngineState {
             ));
         };
         match choice {
-            MemberChoice::Member(member) => {
-                let now = self
-                    .udp_alternative(canonical, group, &selected, 1, &member)
-                    .cloned()
-                    .unwrap_or(member);
+            MemberChoice::Member(now) => {
                 let health = self.health_entry(&now);
                 let delay = health
                     .as_ref()
