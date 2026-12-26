@@ -1,6 +1,11 @@
 # Android VPN service library
 
-The `:vpn` library in `android/` connects an unrooted `VpnService` to `AndroidForwarder` on API 24+. The release AAR contains Kotlin classes, resources, the service manifest and JNI consumer rules. A host can supply its own matching JNI libraries or use a release AAR that bundles the three supported ABIs. The host supplies the UI and presents the system consent dialog. The Compose client that consumes this library is described in [Android app](android-app.md). [Build a bundled AAR](#bundle-the-native-libraries)
+The `:vpn` library requires **Android 14 (API 34) or later**. It connects
+`VpnService` to `AndroidForwarder` without root or an additional kernel version
+requirement. The library uses `minSdk = 34` and `compileSdk = 36`.
+[ADR 0077](adr/0077-android-14-minimum.md)
+
+The release AAR contains Kotlin classes, resources, the service manifest and JNI consumer rules. A host can supply its own matching JNI libraries or use a release AAR that bundles the three supported ABIs. The host supplies the UI and presents the system consent dialog. The Compose client that consumes this library is described in [Android app](android-app.md). [Build a bundled AAR](#bundle-the-native-libraries)
 
 ## Consent and startup
 
@@ -26,7 +31,14 @@ The foreground service checks consent again, preflights the private profile, res
 
 Reload and stats operate on the running service in the host process. Use asynchronous continuations for results on a UI thread. `NativeErrorCode.describe(code)` provides English messages. The service executor serializes management across service recreation. Terminal callbacks carry a process-unique generation. A late callback from an earlier generation is discarded.
 
-Kotlin keeps the original PFD open throughout startup. It registers mandatory `VpnService.protect(fd)` and attempts API 29+ UID attribution for the builder's exact addresses before starting Rust. Rust revalidates the profile and duplicates the fd once. A refused protection callback rejects the socket and tells the service to tear down. Registration failure, startup failure, device EOF and worker errors take the same ordered cleanup path for the resources acquired. [Socket protection](android-socket-protection.md) · [UID lookup](android-owner-uid.md) · [Rust forwarding API](android-forwarder.md)
+Kotlin keeps the original PFD open throughout startup. Before starting Rust,
+it registers mandatory `VpnService.protect(fd)` and optional UID lookup for
+the builder's exact addresses. An unavailable UID leaves ordinary routing in
+effect. Rust revalidates the profile and duplicates the fd once. A refused
+protection callback rejects the socket and tells the service to tear down.
+Registration failure, startup failure, device EOF and worker errors take the
+same ordered cleanup path for the resources acquired.
+[Socket protection](android-socket-protection.md) · [UID lookup](android-owner-uid.md) · [Rust forwarding API](android-forwarder.md)
 
 Stop and revoke wake idle packet I/O. After native stop returns, Kotlin unregisters its callbacks, closes its original PFD and removes the service notification. The five-second join deadline begins when the native owner processes stop. Profile I/O and already queued management work can add time before that point. If the join expires, Kotlin still releases its resources and publishes `E_SHUTDOWN_TIMEOUT`. The native owner retains the cancelling worker, refuses a successor and joins it on termination. A callback stalled in platform code can delay retirement. On process death the kernel closes both descriptors and Android releases the VPN. The service returns `START_NOT_STICKY`, opts out of always-on and requires a fresh consent check for the next start.
 
@@ -50,7 +62,7 @@ From the repository root, set `ANDROID_NDK_HOME` to your NDK and `XUDAO_THIRD_PA
 set -eu
 bundle=$(mktemp -d)
 features=jni
-cargo ndk --platform 24 -t arm64-v8a -t armeabi-v7a -t x86_64 \
+cargo ndk --platform 34 -t arm64-v8a -t armeabi-v7a -t x86_64 \
   -o "$bundle/jniLibs" build --locked --release -p xudao-android --features "$features"
 export LLVM_READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
 crates/xudao-android/verify-load-alignment.sh "$bundle"/jniLibs/*/libxudao_android.so
@@ -72,6 +84,11 @@ adb shell am instrument -w -e xudaoTestClient TEST_CLIENT_PACKAGE TEST_APK_PACKA
 
 The runner exercises rejected and accepted startup, protection of an unbound socket through the registered service, stats, rejected and accepted reload and repeated idle stop. End-to-end device traffic, Binder attribution, system revoke, process kill and APK loading on 4 KB and 16 KB systems require device qualification of the consuming APK.
 
-GitHub Actions also runs this fixture, but only on API 24 and API 34 x86_64 emulators: it installs the debug app and test APK, grants the VPN app-op (`ACTIVATE_VPN`, present from API 24) to the instrumentation target application, adds the background foreground-service app-op (`START_FOREGROUND`) only from API 28 where it exists, and requires a passing result. The same two emulator levels also run a real APK/UI/VpnService traffic smoke job; both reuse one debug APK artifact. These gates do not cover other API levels, ABIs, real devices, arm64, 16 KB page systems, battery use or throughput, and an API 24 emulator run is not a real-device minSdk qualification.
+[Android CI](android-app.md#continuous-integration) runs this fixture and a
+separate UI and VPN traffic smoke test only on the API 34 x86_64 emulator.
+Both use the same debug APK artifact. The instrumentation job installs the
+debug app and test APK and grants `ACTIVATE_VPN` and `START_FOREGROUND` to
+the instrumentation target. Physical devices, arm64 execution, 16 KB page
+loading, battery use and throughput still require separate validation.
 
 Simplified Chinese translation pending.

@@ -96,13 +96,15 @@
   快照。需要重启的设置见[重载](cli.md#重载)。
 - `GEOIP` 和 `GEOSITE` 按代码编译成紧凑匹配器，支持 `GEOIP` 的 `no-resolve`、
   `GEOSITE` 的 `@attribute` 过滤和逻辑规则嵌套。
+- [Compose 应用](android-app.md)和 VPN 库要求 Android 14（API 34）或更高版本。
+  `VpnService` 无需 root，也没有额外的内核版本要求。
 - Android 的 Rust 转发器通过同一个 TUN 描述符副本处理 IPv4 和 IPv6 的 TCP、UDP 流量，支持取消读写。
   普通流量按原始源地址、目的地址和端口交给嵌入式引擎。启用 DNS 后，TCP/53 和 UDP/53 通过受保护的套接字访问同一个环回监听端口。
   Kotlin 持有原始描述符。[数据包转发器](../../android-forwarder.md) · [套接字保护及限制](../../android-socket-protection.md)
 - Rust 嵌入式引擎可使用应用私有目录中的 VPN 配置启动和重载。刷新本地提供器时，引擎始终从原目录读取文件。启用 DNS 后，TCP 和 UDP 共用同一个环回端口。
   [VPN 私有配置](android-private-config.md) · [嵌入式引擎生命周期](../../android-native.md#embedded-core-lifecycle)
-- Android API 29 及以上版本支持查询本地 TCP 连接及 UDP 流所属的应用 UID。原生分发器接纳来自 VPN 接口地址的流后，
-  在交给处理器前按原始源地址、源端口、目的地址和目的端口查询一次。无法取得 UID 时继续按常规规则路由。
+- Android 原生 TCP 和 UDP 适配器可以查询来自 VPN 接口地址的本地流量所属的应用 UID。
+  每条符合条件的流按原始源地址、源端口、目的地址和目的端口查询一次。无法取得 UID 时继续按常规规则路由。
   [Android 套接字 UID 归属](../../android-owner-uid.md)
 - Android 宿主应用可使用 Kotlin `:vpn` 服务库处理 VPN 授权、按应用选路和前台服务生命周期。
   服务通过 JNI 启动 TCP、UDP 和 DNS 转发，支持重载应用私有配置和读取汇总统计。
@@ -120,8 +122,8 @@
 - mihomo 独立的 `masque` 出站类型。MASQUE 标准定义了用于传输数据报的 CONNECT-UDP。
   mihomo v1.19.34 通过 CONNECT-IP 隧道承载 UDP。[mihomo 适配器](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/masque.go) · [CONNECT-UDP](https://www.rfc-editor.org/rfc/rfc9298)
 - 其他 VLESS REALITY 模式和 XTLS `flow`、旧版或非 AEAD VMess，以及在一条 VLESS XUDP 连接上复用多个 UDP 流。
-- Android 发布/分发打包、更广泛的设备资格验证，以及真机 16 KB 原生库加载资格验证仍待完成。
-  CI debug APK 和 API 24/API 34 x86_64 模拟器插桩门禁只是测试产物，不能代表产品发布完成或真机覆盖。
+- Android 发布版打包、真机测试、arm64 运行和 16 KB 页面系统上的原生库加载仍待验证。
+  CI 仅在 API 34 x86_64 模拟器上使用调试版 APK 运行冒烟测试和插桩测试。
   保护模式会阻止远程 provider 下载。代理 DNS 要求选定路由的拨号器支持套接字保护。
 - 完整的 Clash 面板兼容。
 

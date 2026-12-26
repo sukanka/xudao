@@ -115,6 +115,8 @@
   with. See [Reload](cli.md#reload) for settings that require a restart.
 - Compact compiled `GEOIP`/`GEOSITE` matchers with `no-resolve`, `GEOSITE`
   `@attribute` filtering, and recursive logical-rule support.
+- The [Compose app](android-app.md) and VPN library require Android 14 (API 34)
+  or later. `VpnService` works without root or an additional kernel version requirement.
 - The Rust Android forwarder handles IPv4 and IPv6 TCP and UDP on one cancellable
   TUN duplicate. Ordinary flows reach the embedded core with their original endpoints.
   With DNS enabled, TCP/53 and UDP/53 use protected sockets to the same loopback
@@ -122,10 +124,10 @@
 - The Rust embedded engine can start and reload an app-private VPN configuration.
   Local providers refresh within the original directory, and optional DNS listens
   on one loopback port for TCP and UDP. [Private VPN configuration](android-private-config.md) · [Embedded lifecycle](android-native.md#embedded-core-lifecycle)
-- On Android API 29+, the native TCP and UDP adapters can attach a UID to an
-  admitted handler flow from an assigned VPN address. Each adapter queries the app's original
-  socket tuple once per flow. An unavailable UID leaves ordinary routing in
-  effect. [Android connection owner UID](android-owner-uid.md)
+- On Android, the native TCP and UDP adapters can look up the socket owner's UID
+  for flows from an assigned VPN address. Each adapter queries the original
+  socket tuple once per eligible flow. If the UID is unavailable, ordinary
+  routing continues. [Android connection owner UID](android-owner-uid.md)
 - Android host apps can use the Kotlin `:vpn` service library for consent,
   per-app routing and foreground lifecycle handling. The service starts the native
   TCP/UDP/DNS forwarder, reloads private profiles and reports aggregate stats.
@@ -146,12 +148,11 @@
   Mihomo v1.19.34 carries UDP in its CONNECT-IP tunnel. [Mihomo adapter](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/masque.go) · [CONNECT-UDP](https://www.rfc-editor.org/rfc/rfc9298)
 - Additional VLESS REALITY modes and XTLS flows, legacy/non-AEAD VMess, and
   sharing one VLESS XUDP connection among multiple UDP flows.
-- Android release/distribution packaging, broader device qualification, and
-  real-device 16 KB native-library loading qualification remain pending. The CI
-  debug APK and API 24/API 34 x86_64 emulator instrumentation gate are test
-  artifacts and do not complete product release or device coverage. Protected
-  mode blocks remote provider downloads. Proxied DNS needs a dialer eligible
-  for the selected route.
+- Android release packaging, physical device testing, arm64 execution and
+  16 KB page loading still need validation. CI runs smoke and instrumentation
+  tests with a debug APK only on the API 34 x86_64 emulator. Protected mode
+  blocks remote provider downloads. Proxied DNS needs a dialer eligible for
+  the selected route.
 - Full Clash dashboard parity.
 
 ## UDP support

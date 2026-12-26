@@ -29,7 +29,7 @@ Rust.
 | License        | GPL-3.0-only; see `LICENSE` and `docs/licensing.md`                                                                             |
 | Config         | Native TOML is canonical; a mihomo-compatible YAML frontend maps into the same model                                            |
 | Linux kernel   | Linux 6.18+; lower versions are unsupported. Use modern networking features such as netkit, `bpf_redirect_peer`, and `bpf_loop` |
-| Android        | Low `minSdk`; no kernel gate for `VpnService`; newer APIs are runtime-guarded                                                   |
+| Android        | Android 14 (API 34) minimum. Set `minSdk` to 34. No kernel gate for `VpnService`. Guard newer APIs at runtime.                  |
 | Rooted Android | eBPF is the primary datapath via a minimal root helper; TPROXY is the fallback                                                  |
 | Language       | English canonical; `README.zh-CN.md` and `docs/i18n/` are translations                                                          |
 

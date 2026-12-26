@@ -4,9 +4,22 @@ The UDP dispatcher and TCP adapter can supply a socket owner's UID in `Connectio
 
 ## Which flows qualify
 
-On API 29 and later, the service registers the exact IPv4 and IPv6 host addresses it passed to `VpnService.Builder.addAddress`. A UDP handler flow qualifies after admission and a TCP connection qualifies after the handshake, when the client address matches one of those addresses. The worker passes the transport number, app source address and port, and original destination address and port to `ConnectivityManager.getConnectionOwnerUid`. Android parses numeric addresses without DNS.
+On [Android 14 (API 34)](adr/0077-android-14-minimum.md) and later, the service
+registers the exact IPv4 and IPv6 host addresses it passed to
+`VpnService.Builder.addAddress`.
+A UDP handler flow qualifies after admission and a TCP connection qualifies
+after the handshake, when the client address matches one of those addresses.
+The worker passes the transport number, app source address and port, and
+original destination address and port to `ConnectivityManager.getConnectionOwnerUid`.
+Android parses numeric addresses without DNS.
 
-UID `0` is valid. API 24–28, forwarded sources, permission denial, a negative Android result, a full queue, a timeout or revocation leave `process` empty and the flow follows ordinary routing. A successful lookup supplies only `ProcessMetadata.uid`. The handler receives the original target and `client_remote` in either case. Captured UDP/53 goes directly to the loopback DNS service. Replies use the original packet destination as their source. [UDP dispatch](android-udp.md)
+UID `0` is valid. Forwarded sources, permission denial, a negative Android
+result, a full queue, a timeout or revocation leave `process` empty and the
+flow follows ordinary routing. A successful lookup supplies only
+`ProcessMetadata.uid`. The handler receives the original target and
+`client_remote` in either case. Captured UDP/53 goes directly to the loopback
+DNS service. Replies use the original packet destination as their source.
+[UDP dispatch](android-udp.md)
 
 ## Worker and service lifetime
 
@@ -25,8 +38,12 @@ Run each command separately from the repository root. The namespace test require
 ```sh
 cargo test --locked -j 1 -p xudao-android --lib --test udp_engine -- --test-threads=1
 cargo test --locked -j 1 -p xudao-android --test udp_netns -- --ignored --test-threads=1
-cargo ndk --platform 24 -t arm64-v8a check --locked -j 1 -p xudao-android --features jni
+cargo ndk --platform 34 -t arm64-v8a check --locked -j 1 -p xudao-android --features jni
 gradle -p android --max-workers=1 :vpn:testDebugUnitTest
 ```
 
-Device qualification requires an active VPN, a known app UID on API 29+, fallback on a lower API, and revoke/restart during a lookup. Simplified Chinese translation pending.
+Device qualification requires an active VPN on Android 14 or later. Verify
+attribution for a known app UID, ordinary routing when lookup fails, and
+revocation and restart during a lookup.
+
+Simplified Chinese translation pending.

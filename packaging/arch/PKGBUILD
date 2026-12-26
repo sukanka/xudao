@@ -14,7 +14,7 @@
 # object is verified with readelf and Python 3 before the host build, and its
 # exact bytes are verified again in the release binary before packaging.
 pkgname=xudao
-pkgver=0.2.7
+pkgver=0.2.8
 pkgrel=1
 pkgdesc="High-performance transparent proxy for Linux and Android"
 arch=('x86_64' 'aarch64')

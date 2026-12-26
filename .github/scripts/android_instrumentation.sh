@@ -66,20 +66,29 @@ else
 fi
 export ANDROID_SERIAL="$serial"
 
-qemu=$(adb shell getprop ro.kernel.qemu | tr -d '\r')
+# Check adb's exit status before stripping carriage returns from its output.
+get_property() {
+    value=$(adb shell getprop "$1") || return 1
+    printf '%s' "$value" | tr -d '\r'
+}
+
+qemu=$(get_property ro.kernel.qemu)
 if [ "$qemu" != 1 ]; then
     echo "Refusing to run on a non-emulator device: ro.kernel.qemu='$qemu'." >&2
     exit 1
 fi
 
-# App-ops differ across the supported API levels, so read the level first.
-sdk=$(adb shell getprop ro.build.version.sdk | tr -d '\r')
+sdk=$(get_property ro.build.version.sdk)
 case "$sdk" in
     '' | *[!0-9]*)
         echo "Could not read the device API level: '$sdk'." >&2
         exit 1
         ;;
 esac
+if ! [ "$sdk" -ge 34 ]; then
+    echo "Android 14 (API 34) or newer is required, got API $sdk." >&2
+    exit 1
+fi
 
 adb install -r -t "$app_apk"
 adb install -r -t "$test_apk"
@@ -117,13 +126,7 @@ fi
 
 # Hosted emulators have no human to accept VPN consent or allow a background
 # foreground-service start. Grant both only to the instrumentation target
-# application.
-#
-# ACTIVATE_VPN backs VpnService.prepare() from API 24, the minimum supported
-# level. START_FOREGROUND only exists from API 28 onward; older levels have no
-# such app-op to grant and need none, and naming the unknown op would fail the
-# command. Verify every grant so a rejected app-op fails here instead of
-# surfacing later as an unexplained consent or start error.
+# application and verify each grant before running the fixture.
 grant_app_op() {
     if ! adb shell appops set "$target" "$1" allow; then
         echo "Failed to grant the $1 app-op to $target." >&2
@@ -136,11 +139,7 @@ grant_app_op() {
 }
 
 grant_app_op ACTIVATE_VPN
-if [ "$sdk" -ge 28 ]; then
-    grant_app_op START_FOREGROUND
-else
-    echo "API $sdk: START_FOREGROUND does not exist before API 28; no grant needed."
-fi
+grant_app_op START_FOREGROUND
 
 output=$(mktemp)
 trap 'rm -f "$output"' EXIT

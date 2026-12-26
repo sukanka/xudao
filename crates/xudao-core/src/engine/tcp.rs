@@ -12,6 +12,7 @@ const STALL: Duration = Duration::from_secs(5);
 const FAILED_PRIMARY_WINDOW: Duration = Duration::from_secs(30);
 const PREFERENCE_TTL: Duration = Duration::from_secs(60);
 
+#[derive(Clone)]
 pub(super) struct Preference {
     member: usize,
     failed_member: usize,
@@ -20,8 +21,29 @@ pub(super) struct Preference {
 }
 
 impl Preference {
-    fn active(&self, revision: u64) -> bool {
-        self.revision == revision && self.confirmed_at.elapsed() < PREFERENCE_TTL
+    pub(super) fn active_member<'g>(
+        &self,
+        state: &EngineState,
+        group: &'g ProxyGroup,
+        health: HealthView<'_>,
+        selected: &Selections,
+    ) -> Option<&'g String> {
+        let plan = health.group?;
+        if self.confirmed_at.elapsed() >= PREFERENCE_TTL
+            || self.revision != plan.backup_revision(&group.name, selected)
+        {
+            return None;
+        }
+        let member = group.members.get(self.member)?;
+        if plan.scoped_backup {
+            let (name, outbound) = state.find_outbound(member)?;
+            if !state.permits_tcp_alternative(outbound)
+                || state.outbound_health(name, health).0 >= health.max_failed_times
+            {
+                return None;
+            }
+        }
+        Some(member)
     }
 
     fn recent_failure<'a>(&self, group: &'a ProxyGroup, primary: &str) -> Option<&'a str> {
@@ -38,16 +60,15 @@ impl Preference {
 /// Use the configured spelling for the dashboard. Both routing paths still
 /// check HTTP health, and UDP checks capability and cooldown as well.
 pub(super) fn preferred<'a>(
+    state: &EngineState,
     group: &'a ProxyGroup,
     health: HealthView<'_>,
     selected: &Selections,
 ) -> Option<&'a String> {
     let preference = health.group?.tcp_preference.load();
-    let preference = preference.as_ref()?;
-    if !preference.active(selected.revision) {
-        return None;
-    }
-    group.members.get(preference.member)
+    preference
+        .as_ref()?
+        .active_member(state, group, health, selected)
 }
 
 impl EngineState {
@@ -162,7 +183,11 @@ impl<'a> Retry<'a> {
             Some((member, name, outbound, delay))
         };
         // A concurrent flow may have confirmed an exit during our first attempt.
-        let active = previous.as_deref().filter(|p| p.active(self.revision));
+        let selected = self.state.group_selection.load();
+        let active = previous.as_deref().filter(|p| {
+            p.active_member(self.state, self.group, health, &selected)
+                .is_some()
+        });
         let preferred = active.and_then(|p| candidate(p.member));
         let (member, name, outbound, _) = preferred.or_else(|| {
             let mut candidates = (0..self.group.members.len()).filter_map(candidate);
@@ -211,6 +236,7 @@ impl<'a> Retry<'a> {
     fn confirm(&self, backup: &Backup<'_>) {
         let health = self.state.group_health_view(self.name, self.group);
         if let Some(plan) = health.group
+            && (!plan.scoped_backup || self.state.permits_tcp_alternative(backup.outbound))
             && self.state.outbound_health(backup.name, health).0 < health.max_failed_times
             && let Some(_active) = self.current()
         {
@@ -218,7 +244,7 @@ impl<'a> Retry<'a> {
             let preference = Preference {
                 member: backup.member,
                 failed_member: backup.failed_member,
-                revision: self.revision,
+                revision: plan.backup_revision(self.name, &self.state.group_selection.load()),
                 confirmed_at: Instant::now(),
             };
             plan.tcp_preference
@@ -636,6 +662,232 @@ rules: ['MATCH,auto']
         assert!(retry.backup("a").is_none());
         retry.confirm(&backup);
         assert!(state.group_health["auto"].tcp_preference.load().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unrelated_edits_preserve_confirmations_only_in_direct_proxy_url_tests() {
+        let mut config = config(
+            "  - {name: auto, type: url-test, proxies: [A, B, c]}
+  - {name: ordered, type: fallback, proxies: [a, b, c]}
+  - {name: nested, type: url-test, proxies: [a, b, other]}
+  - {name: bypass, type: url-test, proxies: [a, b, DIRECT]}
+  - {name: block, type: url-test, proxies: [a, b, REJECT]}
+  - {name: other, type: select, proxies: [a, c]}",
+        );
+        config.groups.get_mut("bypass").unwrap().members[2] = "local".into();
+        config.groups.get_mut("block").unwrap().members[2] = "deny".into();
+        let engine = Engine::new(config).unwrap();
+        let state = engine.current();
+        for (name, delay) in [("a", 1), ("b", 2), ("c", 3)] {
+            engine.health().record(name, Some(delay));
+        }
+        let capture = |name| state.resolve_flow_route(name, None).unwrap().tcp.unwrap();
+        for name in ["auto", "ordered", "nested", "bypass", "block"] {
+            let retry = capture(name);
+            retry.confirm(&retry.backup("a").unwrap());
+            assert_eq!(
+                state.resolve_flow_route(name, None).unwrap().outbound_name,
+                "b"
+            );
+        }
+        let pending = capture("auto");
+        let late = pending.backup("b").unwrap();
+        advance(Duration::from_secs(29)).await;
+        engine.select_group("other", "c").unwrap();
+        assert!(pending.backup("b").is_none());
+        pending.confirm(&late);
+        for name in ["ordered", "nested", "bypass", "block"] {
+            assert_eq!(engine.group_now(name).as_deref(), Some("a"));
+        }
+        assert_eq!(engine.group_now("auto").as_deref(), Some("B"));
+        assert!(capture("auto").backup("a").unwrap().reused);
+        assert_eq!(capture("auto").backup("b").unwrap().name, "c");
+        advance(Duration::from_secs(1)).await;
+        assert_eq!(capture("auto").backup("b").unwrap().name, "a");
+        engine.select_group("other", "a").unwrap();
+        advance(Duration::from_secs(29)).await;
+        assert_eq!(engine.group_now("auto").as_deref(), Some("B"));
+        advance(Duration::from_secs(1)).await;
+        assert_eq!(engine.group_now("auto").as_deref(), Some("A"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn provider_commit_checks_the_probe_source_and_policy_of_every_member() {
+        use super::super::tests::{proxy_provider, server_without_listeners};
+
+        let mut base = config("  - {name: auto, type: url-test, proxies: [a, B, c], lazy: true}");
+        base.proxy_providers.insert(
+            "source".into(),
+            proxy_provider(
+                vec!["c".into()],
+                xudao_config::HealthCheckConfig {
+                    enabled: true,
+                    interval_secs: Some(30),
+                    lazy: Some(true),
+                    ..Default::default()
+                },
+            ),
+        );
+        let mut moved = base.clone();
+        let provider = moved.proxy_providers.remove("source").unwrap();
+        moved.proxy_providers.insert("other".into(), provider);
+        let mut extended = base.clone();
+        extended
+            .proxy_providers
+            .get_mut("source")
+            .unwrap()
+            .nodes
+            .push("web".into());
+        let mut policy = base.clone();
+        policy
+            .proxy_providers
+            .get_mut("source")
+            .unwrap()
+            .health_check
+            .interval_secs = Some(40);
+        let mut recased = base.clone();
+        let node = recased.outbounds.remove("c").unwrap();
+        recased.outbounds.insert("C".into(), node);
+        let with_peer = |member: &str| {
+            let mut config = base.clone();
+            let mut peer = ProxyGroup::new("peer", GroupKind::Fallback, vec![member.into()]);
+            peer.url = Some("http://peer.test/".into());
+            peer.lazy = Some(true);
+            config.groups.insert("peer".into(), peer);
+            config
+        };
+
+        for (case, config, keep) in [
+            ("unchanged", base.clone(), true),
+            ("unrelated provider member", extended, true),
+            ("unrelated group probe", with_peer("web"), true),
+            ("new shared probe source", with_peer("a"), false),
+            ("changed provider", moved, false),
+            ("changed effective interval", policy, false),
+            ("changed canonical identity", recased, false),
+        ] {
+            let engine = Arc::new(Engine::new(base.clone()).unwrap());
+            let server = server_without_listeners(&engine);
+            let old = engine.current();
+            let staged =
+                EngineState::build(config, Arc::clone(&engine.shared), Some(&old)).unwrap();
+            // Confirmation arrived after staging. Only publication can see it.
+            let retry = old.resolve_flow_route("auto", None).unwrap().tcp.unwrap();
+            retry.confirm(&retry.backup("a").unwrap());
+            assert_eq!(engine.group_now("auto").as_deref(), Some("B"));
+            assert!(staged.group_health["auto"].tcp_preference.load().is_none());
+            server.generation.lock().unwrap().install_data_state(
+                &old,
+                &staged,
+                KernelStage::default(),
+            );
+            assert_eq!(
+                staged.group_health["auto"].tcp_preference.load().is_some(),
+                keep,
+                "{case}"
+            );
+            assert_eq!(
+                engine.group_now("auto").as_deref(),
+                Some(if keep { "B" } else { "a" }),
+                "{case}"
+            );
+            assert!(retry.backup("a").is_none());
+            if let Some(peer) = staged.group_health.get("peer") {
+                assert!(!peer.activation.as_ref().unwrap().is_active());
+            }
+            if keep {
+                // A new confirmation must not mutate the retired snapshot's slot.
+                let next = staged
+                    .resolve_flow_route("auto", None)
+                    .unwrap()
+                    .tcp
+                    .unwrap();
+                next.confirm(&next.backup("b").unwrap());
+                assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+            }
+            engine.select_group("auto", "c").unwrap();
+            engine.clear_group_selection("auto").unwrap();
+            assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+            assert_eq!(old.group_now("auto").as_deref(), Some("B"));
+        }
+    }
+
+    #[test]
+    fn restoring_the_same_dead_pin_cannot_resurrect_a_confirmation() {
+        let engine = Engine::new(config(
+            "  - {name: auto, type: url-test, proxies: [a, b, c]}
+  - {name: other, type: select, proxies: [a, b]}",
+        ))
+        .unwrap();
+        let state = engine.current();
+        engine.select_group("auto", "c").unwrap();
+        engine.health().record("c", None);
+        let retry = state.resolve_flow_route("auto", None).unwrap().tcp.unwrap();
+        retry.confirm(&retry.backup("a").unwrap());
+        engine.select_group("other", "b").unwrap();
+        assert_eq!(engine.group_now("auto").as_deref(), Some("b"));
+        engine.clear_group_selection("auto").unwrap();
+        engine.select_group("AUTO", "C").unwrap();
+        assert_eq!(engine.group_fixed("auto").as_deref(), Some("c"));
+        assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn full_and_profile_reloads_discard_confirmed_backups() {
+        for profile in [None, Some(true), Some(false)] {
+            let mut config =
+                config("  - {name: auto, type: url-test, proxies: [a, b], lazy: true}");
+            if profile.is_some() {
+                config.inbounds.clear();
+            }
+            let engine = Arc::new(Engine::new(config.clone()).unwrap());
+            let mut server = super::super::tests::server_without_listeners(&engine);
+            let old = engine.current();
+            let retry = old.resolve_flow_route("auto", None).unwrap().tcp.unwrap();
+            retry.confirm(&retry.backup("a").unwrap());
+            assert_eq!(engine.group_now("auto").as_deref(), Some("b"));
+            if let Some(same) = profile {
+                server.generation.lock().unwrap().embedded = true;
+                server.reload_embedded_profile(config, same).unwrap();
+            } else {
+                server.reload(config).unwrap();
+            }
+            assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+            assert_eq!(old.group_now("auto").as_deref(), Some("b"));
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn revoked_socket_access_disables_backup_reuse_and_confirmation() {
+        let mut config = config("  - {name: auto, type: url-test, proxies: [a, b, c]}");
+        config.inbounds.clear();
+        let slot = Arc::new(xudao_common::net::ProtectorSlot::default());
+        slot.install(|_: std::os::fd::BorrowedFd<'_>| Ok(()))
+            .unwrap();
+        let engine =
+            Engine::new_protected(config, OutboundSockets::protected(Arc::clone(&slot))).unwrap();
+        let state = engine.current();
+        let retry = state.resolve_flow_route("auto", None).unwrap().tcp.unwrap();
+        retry.confirm(&retry.backup("a").unwrap());
+        let pending = retry.backup("b").unwrap();
+        let preference = &state.group_health["auto"].tcp_preference;
+        let original = preference.load_full().unwrap();
+        assert_eq!(engine.group_now("auto").as_deref(), Some("b"));
+        slot.revoke();
+        retry.confirm(&pending);
+        assert!(Arc::ptr_eq(&original, &preference.load_full().unwrap()));
+        assert!(retry.backup("a").is_none());
+        assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+        assert_eq!(
+            state
+                .resolve_udp_route("auto", None, 443)
+                .unwrap()
+                .outbound_name,
+            "a"
+        );
     }
 
     #[tokio::test(start_paused = true)]

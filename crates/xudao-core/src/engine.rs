@@ -69,6 +69,7 @@ use crate::provider_refresh::{ProviderRefreshTask, ProviderUpdates, ReloadNotifi
 use crate::sniffer::SnifferSettings;
 use crate::tracker::{ConnectionInfo, ConnectionNetwork, MAX_TRACKED_CONNECTIONS, Tracker};
 
+mod backup;
 mod domain;
 #[cfg(all(test, target_os = "linux"))]
 mod domain_tests;
@@ -245,6 +246,8 @@ struct SelectorChoice {
 #[derive(Clone, Default)]
 struct Selections {
     groups: HashMap<String, SelectorChoice>,
+    // Keep the last pin edit even after a clear, so an old backup cannot return.
+    pin_revisions: HashMap<String, u64>,
     revision: u64,
     // Overlapping probe rounds must fence user edits, not each other's expirations.
     manual_revision: u64,
@@ -259,13 +262,18 @@ impl Selections {
             .map(|(name, choice)| (name.to_ascii_lowercase(), choice.member.as_str()))
             .collect();
         let mut next = Self {
-            groups: HashMap::new(),
             revision: self.revision,
             manual_revision: self.manual_revision,
+            ..Self::default()
         };
         for (name, group) in groups {
             if group.kind == GroupKind::LoadBalance {
                 continue;
+            }
+            if group.kind == GroupKind::UrlTest
+                && let Some(&version) = self.pin_revisions.get(name)
+            {
+                next.pin_revisions.insert(name.clone(), version);
             }
             let retained = explicit.get(&name.to_ascii_lowercase()).and_then(|member| {
                 group
@@ -468,6 +476,7 @@ struct GroupHealthPlan {
     overrides: Arc<BTreeSet<String>>,
     observations: HealthState,
     url_test_refresh: Mutex<()>,
+    scoped_backup: bool,
     tcp_preference: arc_swap::ArcSwapOption<tcp::Preference>,
 }
 
@@ -495,6 +504,7 @@ pub struct RunningServer {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReloadPolicy {
     Standard,
+    Provider,
     RefreshProfile,
     SwitchProfile,
 }
@@ -854,17 +864,26 @@ impl RunningGeneration {
             KernelStage::default()
         };
         prepared
-            .publish(|| self.install_data_state(current, state, staged))
+            .publish(|| {
+                Self::retire_and_inherit_health(current, state);
+                self.install_state(current, state, staged, ReloadPolicy::Standard);
+            })
             .inspect_err(|_| self.restore_kernel(current, staged))?;
         Ok(true)
     }
 
+    /// Commit a changed provider only after the cache publication has succeeded.
     fn install_data_state(
         &mut self,
         current: &EngineState,
         state: &Arc<EngineState>,
         staged: KernelStage,
     ) {
+        Self::retire_and_inherit_health(current, state);
+        self.install_state(current, state, staged, ReloadPolicy::Provider);
+    }
+
+    fn retire_and_inherit_health(current: &EngineState, state: &EngineState) {
         current.retire();
         // Preserve first-use activation across provider and geo updates.
         for (name, previous) in &current.provider_health {
@@ -895,7 +914,6 @@ impl RunningGeneration {
                     });
             }
         }
-        self.install_state(current, state, staged, ReloadPolicy::Standard);
     }
 
     fn prepare_kernel(
@@ -1109,6 +1127,9 @@ impl RunningGeneration {
             state.initialize_groups(&current.group_selection.load());
         }
         self.engine.shared.retain_health(state, current);
+        if policy == ReloadPolicy::Provider {
+            state.inherit_provider_backups(current);
+        }
         // Retire the old allocator only after all fallible checks and group work.
         // Provider and geo updates already share it, so handoff is a no-op there.
         state.resolver.inherit_fake_ip(&current.resolver);
@@ -2475,6 +2496,7 @@ impl EngineState {
                     overrides,
                     observations: HealthState::new(),
                     url_test_refresh: Mutex::new(()),
+                    scoped_backup: self.can_scope_backup(name, group),
                     tcp_preference: arc_swap::ArcSwapOption::empty(),
                 },
             );
@@ -2907,7 +2929,7 @@ impl EngineState {
         let health = self.group_health_view(canonical, group);
         let backup = match purpose {
             RoutePurpose::Application | RoutePurpose::NestedApplication | RoutePurpose::Preview => {
-                tcp::preferred(group, health, selected)
+                tcp::preferred(self, group, health, selected)
             }
             RoutePurpose::Infrastructure => None,
         };
@@ -3553,6 +3575,14 @@ impl EngineState {
             next.groups.remove(canonical);
         }
         next.manual_revision = next.manual_revision.wrapping_add(1);
+        if self
+            .group_health
+            .get(canonical)
+            .is_some_and(|plan| plan.scoped_backup)
+        {
+            next.pin_revisions
+                .insert(canonical.to_owned(), next.manual_revision);
+        }
         self.publish_selections(next);
         Ok(())
     }
@@ -5262,7 +5292,7 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn server_without_listeners(engine: &Arc<Engine>) -> RunningServer {
+    pub(super) fn server_without_listeners(engine: &Arc<Engine>) -> RunningServer {
         RunningServer::new(
             Vec::new(),
             Vec::new(),
@@ -6318,7 +6348,10 @@ mod tests {
         .expect("test timed out");
     }
 
-    fn proxy_provider(nodes: Vec<String>, health_check: HealthCheckConfig) -> ProxyProvider {
+    pub(super) fn proxy_provider(
+        nodes: Vec<String>,
+        health_check: HealthCheckConfig,
+    ) -> ProxyProvider {
         ProxyProvider {
             kind: ProxyProviderKind::File,
             url: None,

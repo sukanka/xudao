@@ -60,6 +60,7 @@ configuration schema, security boundaries, licensing, and dependency choices.
 - [0070: Local egress policy failures in automatic groups](0070-egress-health.md)
 - [0074: Adaptive QUIC fallback through Hysteria2](0074-adaptive-quic-fallback.md)
 - [0075: Stable URL-test selection and TCP retries](0075-url-test-stability.md)
+- [0076: Lifetime of a confirmed URL-test backup](0076-confirmed-backup-lifetime.md)
 
 ## Daemon
 
@@ -78,6 +79,7 @@ configuration schema, security boundaries, licensing, and dependency choices.
 - [0011: Unrooted Android VpnService vertical slice](0011-android-vpnservice.md)
 - [0067: Native Compose Android client](0067-android-client.md)
 - [0068: Offline Clash profile import on Android](0068-android-profile-import.md)
+- [0077: Android 14 minimum](0077-android-14-minimum.md)
 
 ## Template
 

@@ -36,15 +36,13 @@ internal class ConnectionOwnerLookup(
         private const val TCP = 6
         private const val UDP = 17
 
-        fun forApi(api: Int, install: () -> ConnectionOwnerLookup?): ConnectionOwnerLookup? {
-            if (api < 29) return null
-            return try {
-                install()
-            } catch (_: RuntimeException) {
-                null
-            } catch (_: LinkageError) {
-                null
-            }
+        // UID attribution is optional even when the VPN's socket protector is active.
+        fun installOrNull(install: () -> ConnectionOwnerLookup?): ConnectionOwnerLookup? = try {
+            install()
+        } catch (_: RuntimeException) {
+            null
+        } catch (_: LinkageError) {
+            null
         }
     }
 }

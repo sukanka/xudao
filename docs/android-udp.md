@@ -1,7 +1,7 @@
 # Android UDP and DNS packet path
 
 The service packet path has passed Linux host tests. Android device qualification
-and the Simplified Chinese translation are pending.
+is pending.
 
 `xudao-android` contains the UDP half of the unrooted `VpnService` datapath
 described in [ADR 0011](adr/0011-android-vpnservice.md), sections 3.3 and 3.5.
@@ -229,8 +229,13 @@ when present to turn off checksum offload.
   headers. The unified forwarder sends raw IPv4 and IPv6 TCP packets to the
   TCP adapter and UDP packets to the dispatcher. [Packet forwarder](android-forwarder.md) · [TCP adapter](android-tcp.md)
 - Protected mode blocks remote provider downloads. Use local provider data.
-- The three API 24 shared libraries pass the 16 KB ELF check. CI verifies the
-  APK signature and 16 KB ZIP alignment, and runs real APK/UI/VpnService
-  traffic smoke plus service instrumentation on 4 KB x86_64 emulators at API
-  24 and 34; loading and instrumentation on a 16 KB page system remain
-  pending. [Build and verification](android-native.md#build-and-verify)
+- Build the three JNI libraries for Android 14 (API 34). CI checks the APK
+  signature and 16 KB ELF and ZIP alignment. Traffic smoke and service
+  instrumentation tests run only on the API 34 x86_64 emulator. Loading and
+  instrumentation on a 16 KB page system still need separate validation.
+  [Build and verification](android-native.md#build-and-verify)
+
+**Historical verification.** The three earlier API 24 shared libraries passed
+the 16 KB ELF alignment check. That result applies to those builds only.
+
+Simplified Chinese translation pending.

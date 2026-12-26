@@ -3,7 +3,6 @@ package io.xudao.android.vpn
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.VpnService
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
@@ -51,12 +50,8 @@ class XudaoVpnService : VpnService() {
     private fun promote(): Boolean = try {
         VpnNotifications.ensureChannel(this)
         val notification = VpnNotifications.build(this)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(VpnNotifications.NOTIFICATION_ID, notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(VpnNotifications.NOTIFICATION_ID, notification)
-        }
+        startForeground(VpnNotifications.NOTIFICATION_ID, notification,
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         true
     } catch (_: RuntimeException) {
         false

@@ -5,7 +5,6 @@ import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.pm.PackageManager
 import android.graphics.Color
-import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -89,9 +88,8 @@ class MainActivity : ComponentActivity() {
             XudaoTheme(state.preferences) {
                 val light = MaterialTheme.colorScheme.background.luminance() > 0.5f
                 LaunchedEffect(light) {
-                    // Android 7 needs a dark navigation scrim for its always-white buttons.
                     val style = if (light) {
-                        SystemBarStyle.light(Color.TRANSPARENT, 0xCC0C1419.toInt())
+                        SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
                     } else SystemBarStyle.dark(Color.TRANSPARENT)
                     enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
                 }
@@ -234,7 +232,7 @@ private fun rememberConnect(vm: AppViewModel): () -> Unit {
     var askedNotifications by rememberSaveable { mutableStateOf(false) }
     var awaitingStart by rememberSaveable { mutableStateOf(false) }
     val notifications = rememberLauncherForActivityResult(RequestPermission()) {}
-    if (Build.VERSION.SDK_INT >= 33 && awaitingStart && !askedNotifications) {
+    if (awaitingStart && !askedNotifications) {
         val owner = LocalLifecycleOwner.current
         LaunchedEffect(owner, vm) {
             owner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
@@ -250,7 +248,7 @@ private fun rememberConnect(vm: AppViewModel): () -> Unit {
     }
     fun start() {
         vm.start()
-        awaitingStart = Build.VERSION.SDK_INT >= 33 && !askedNotifications
+        awaitingStart = !askedNotifications
     }
     val consent = rememberLauncherForActivityResult(StartActivityForResult()) {
         if (it.resultCode == Activity.RESULT_OK) start() else vm.consentDenied()

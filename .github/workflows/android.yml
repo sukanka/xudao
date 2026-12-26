@@ -86,12 +86,12 @@ jobs:
         run: |
           gradle -p android --no-daemon --max-workers=2 :app:collectDebugNoticesInputs
           python3 .github/scripts/android_notices.py target/android
-      - name: Build optimized API 24 libraries and verify 16 KB ELF alignment
+      - name: Build optimized API 34 libraries and verify 16 KB ELF alignment
         run: |
           cargo install --locked --version 4.1.2 cargo-ndk
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
           export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME" ANDROID_NDK="$ANDROID_NDK_HOME"
-          cargo ndk --platform 24 -t arm64-v8a -t armeabi-v7a -t x86_64 -o "$JNI_DIR" \
+          cargo ndk --platform 34 -t arm64-v8a -t armeabi-v7a -t x86_64 -o "$JNI_DIR" \
             build --locked --release -p xudao-android --features jni
           export LLVM_READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
           bash crates/xudao-android/verify-load-alignment.sh "$JNI_DIR"/*/libxudao_android.so
@@ -134,6 +134,14 @@ jobs:
                       raise SystemExit('androidTest APK is missing the x86_64 JNI library')
           PY
           sha256sum xudao-debug.apk > xudao-debug.apk.sha256
+      - name: Verify packaged Android SDK levels
+        run: |
+          aapt="$ANDROID_HOME/build-tools/35.0.0/aapt"
+          app=$("$aapt" dump badging xudao-debug.apk)
+          fixture=$("$aapt" dump badging xudao-vpn-debug-androidTest.apk)
+          printf '%s\n' "$app" | grep -Fx "sdkVersion:'34'"
+          printf '%s\n' "$app" | grep -Fx "targetSdkVersion:'36'"
+          printf '%s\n' "$fixture" | grep -Fx "sdkVersion:'34'"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: xudao-android-debug
@@ -146,20 +154,10 @@ jobs:
           retention-days: 7
 
   smoke:
-    name: smoke (API ${{ matrix.api }})
+    name: smoke (API 34)
     needs: apk
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    strategy:
-      # Report both levels even when one fails.
-      fail-fast: false
-      matrix:
-        include:
-          - api: 24
-            # Explicit software GPU mode for the older system image.
-            gpu: swiftshader_indirect
-          - api: 34
-            gpu: swiftshader
     steps:
       - *checkout
       - *jdk
@@ -172,49 +170,36 @@ jobs:
         run: sha256sum -c xudao-debug.apk.sha256
       - name: Grant the runner access to KVM
         run: sudo chown "$(id -u)" /dev/kvm
-      - name: Smoke test on API ${{ matrix.api }} (x86_64, SELinux enforcing)
+      - name: Smoke test on API 34 (x86_64, SELinux enforcing)
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         timeout-minutes: 20
         with:
-          api-level: ${{ matrix.api }}
+          api-level: 34
           target: default
           arch: x86_64
           profile: pixel_6
           emulator-boot-timeout: 360
           disable-linux-hw-accel: false
-          emulator-options: -accel on -no-window -gpu ${{ matrix.gpu }} -no-snapshot -noaudio -no-boot-anim -skin 1080x1920
+          emulator-options: -accel on -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -skin 1080x1920
           # The runner waits for boot and sets ANDROID_SERIAL for each command.
           script: |
             test "$(timeout 15s adb shell getenforce | tr -d '\r')" = Enforcing
-            test "$(timeout 15s adb shell getprop ro.build.version.sdk | tr -d '\r')" = "${{ matrix.api }}"
+            test "$(timeout 15s adb shell getprop ro.build.version.sdk | tr -d '\r')" = 34
             test "$(timeout 15s adb shell getprop ro.product.cpu.abi | tr -d '\r')" = x86_64
             # Allow one minute for cleanup after the script's six-minute deadline.
-            timeout 7m python3 .github/scripts/android_smoke.py --api "${{ matrix.api }}" target/android/xudao-debug.apk
+            timeout 7m python3 .github/scripts/android_smoke.py --api 34 target/android/xudao-debug.apk
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
-          name: android-smoke-screenshots-api${{ matrix.api }}
+          name: android-smoke-screenshots-api34
           path: target/android-smoke
           retention-days: 7
 
   instrumentation:
-    name: instrumentation (API ${{ matrix.api }})
+    name: instrumentation (API 34)
     needs: apk
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    strategy:
-      # Report both levels even when one fails.
-      fail-fast: false
-      matrix:
-        # Qualification stays deliberately narrow: x86_64 emulators only.
-        # API 24 is the provisional minimum; API 34 covers the foreground
-        # service type and notification-permission behavior.
-        include:
-          - api: 24
-            # Explicit software GPU mode for the older system image.
-            gpu: swiftshader_indirect
-          - api: 34
-            gpu: swiftshader
     steps:
       - *checkout
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -228,21 +213,20 @@ jobs:
           test -s xudao-vpn-debug-androidTest.apk
       - name: Grant the runner access to KVM
         run: sudo chown "$(id -u)" /dev/kvm
-      - name: Run instrumentation on API ${{ matrix.api }} (x86_64)
+      - name: Run instrumentation on API 34 (x86_64, SELinux enforcing)
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         timeout-minutes: 20
         with:
-          api-level: ${{ matrix.api }}
+          api-level: 34
           target: default
           arch: x86_64
           profile: pixel_6
           emulator-boot-timeout: 360
           disable-linux-hw-accel: false
-          emulator-options: -accel on -no-window -gpu ${{ matrix.gpu }} -no-snapshot -noaudio -no-boot-anim -skin 1080x1920
+          emulator-options: -accel on -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -skin 1080x1920
           # The runner waits for boot and sets ANDROID_SERIAL for each command.
           script: |
             test "$(timeout 15s adb shell getenforce | tr -d '\r')" = Enforcing
-            test "$(timeout 15s adb shell getprop ro.build.version.sdk | tr -d '\r')" = "${{ matrix.api }}"
+            test "$(timeout 15s adb shell getprop ro.build.version.sdk | tr -d '\r')" = 34
             test "$(timeout 15s adb shell getprop ro.product.cpu.abi | tr -d '\r')" = x86_64
-            echo "Instrumentation scope: API ${{ matrix.api }} x86_64 only."
             sh .github/scripts/android_instrumentation.sh target/android/xudao-debug.apk target/android/xudao-vpn-debug-androidTest.apk io.xudao.android

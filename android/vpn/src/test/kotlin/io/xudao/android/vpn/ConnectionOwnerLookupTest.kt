@@ -43,14 +43,13 @@ class ConnectionOwnerLookupTest {
     }
 
     @Test
-    fun optionalRegistrationIsGuardedBeforeCallingThePlatform() {
-        for (api in listOf(24, 28)) {
-            assertNull(ConnectionOwnerLookup.forApi(api) { throw AssertionError("API 29 call on $api") })
-        }
+    fun optionalRegistrationPreservesSuccessAndToleratesUnavailableLookup() {
         val provider = lookup { _, _, _ -> 1 }
-        assertSame(provider, ConnectionOwnerLookup.forApi(29) { provider })
-        assertNull(ConnectionOwnerLookup.forApi(29) { throw SecurityException() })
-        assertNull(ConnectionOwnerLookup.forApi(29) { throw UnsatisfiedLinkError() })
+        assertSame(provider, ConnectionOwnerLookup.installOrNull { provider })
+        assertNull(ConnectionOwnerLookup.installOrNull { null })
+        assertNull(ConnectionOwnerLookup.installOrNull { throw SecurityException() })
+        assertNull(ConnectionOwnerLookup.installOrNull { throw IllegalArgumentException() })
+        assertNull(ConnectionOwnerLookup.installOrNull { throw UnsatisfiedLinkError() })
     }
 
     @Test

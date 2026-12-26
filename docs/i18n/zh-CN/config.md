@@ -15,7 +15,7 @@
 ## 按功能查找
 
 - **监听与访问：**[原生 TOML 表](../../config.md#4-native-toml) · [控制接口与代理端口](#控制接口与代理端口的访问控制) · [TCP 准入](#linux-tcp-准入)
-- **分流：**[出站协议](../../config.md#proxy-types-and-transports) · [规则](../../config.md#routing-rules) · [规则提供者](../../config.md#rule-providers) · [节点订阅与代理组](../../config.md#proxy-providers-and-groups) · [Linux 域名路由](#linux-域名路由) · [隔离路径策略](#隔离路径策略) · [进程与 UID](#linux-进程归属)
+- **分流：**[出站协议](../../config.md#proxy-types-and-transports) · [规则](../../config.md#routing-rules) · [规则提供者](../../config.md#rule-providers) · [节点订阅与代理组](../../config.md#proxy-providers-and-groups) · [Linux 域名路由](#linux-域名路由) · [隔离路径策略](#隔离路径策略) · [Linux 进程与 UID](#linux-进程归属) · [Android 应用 UID](#android-vpn-应用-uid)
 - **DNS 与数据：**[严格 DNS](#严格-dns) · [上游路由](#dns-上游路由) · [应答缓存](#dns-应答缓存) · [地理数据](geosite.md) · [提供者缓存](#提供者缓存路径)
 - **Linux 网络：**[出站接口](#linux-出站接口) · [UDP 队列](#linux-透明-udp-队列) · [TUN 与 DNS 劫持](#linux-混合-tun-与-dns-劫持) · [eBPF](#ebpf-快速路径)
 - **应用配置：**[离线检查](#离线检查) · [重载或重启](#linux-配置重载) · [控制 API](control-api.md)
@@ -222,6 +222,13 @@ ASCII 大小写。自动分组按配置顺序展开为候选列表。`select` �
 # Linux 进程归属
 
 `find-process-mode` 控制新连接和 UDP 流的进程查询时机。默认的 `strict` 在规则执行到进程或 UID 条件时查询，`always` 也为面板查询可执行文件，`off` 关闭查询。[Linux 连接进程归属](linux-process.md)
+
+# Android VPN 应用 UID
+
+在 Android 14（API 34）及更高版本上，VPN 服务为分配给 VPN 接口的地址注册 UID 查询。
+对于符合条件的本地 TCP 连接和 UDP 流，转发器使用原始套接字地址和端口调用一次
+`getConnectionOwnerUid`。该查询仅提供应用 UID，无法获取进程名或路径。查询失败时，
+`UID` 条件不匹配，继续按常规规则选路。[Android UID 查询](../../android-owner-uid.md) · [VPN 服务库](../../android-service.md)
 
 # Hysteria2 证书固定
 
@@ -541,6 +548,19 @@ proxy-groups:
 在 `url-test` 组确认 B 后的前 30 秒内，若**另一条新连接**在 B 上建连时触发重试，
 会优先选择有成功探测结果且排名最高的合格第三个节点。若没有这样的节点（例如组内只有两个节点），
 仍可选择 A。满 30 秒后恢复常规重试排序。[ADR 0075](../../adr/0075-url-test-stability.md)
+
+**确认后的变更。** 若 `url-test` 组的成员全部是直接列出的代理节点，发生下列变更后仍可保留对 B 的偏好。
+含有其他组、`DIRECT`、`REJECT` 或其别名的组不适用。
+
+- 修改其他组的选择会保留该偏好。在本组设置、更换或清除固定成员会使原有的备用节点偏好失效。
+  即使重新固定原成员，也不会恢复原偏好。
+- [单独更新代理或规则提供者](provider-live-updates.md)时，xudao 只有在确认组名、组定义、成员顺序和
+  固定选择均未改变后，才会保留该偏好。每个节点的标识、完整出站配置、探测来源和实际生效的探测设置
+  也都必须保持不变。哪些流量使用该组仍由更新后的规则决定。
+
+优先选择第三个节点的 30 秒和优先使用 B 的 60 秒都从最初确认 B 时起算，多次更新也不会重新计时。
+完整重载配置（`SIGHUP`）、更新地理数据或切换配置会使该偏好失效。若在确认备用节点前修改任一组的选择
+或替换路由快照，该次重试就无法再确认备用节点。[ADR 0076](../../adr/0076-confirmed-backup-lifetime.md)
 
 若路径上的第一个自动组是 `url-test`，且没有生效的固定成员（未固定，或固定成员已被
 HTTP 健康检查判为失效），则检查常规 TCP 节点（含首选备用节点）。若该节点仍在冷却期，

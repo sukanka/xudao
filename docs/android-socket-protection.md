@@ -55,6 +55,12 @@ The Rust packet dispatcher accepts a caller-provided DNS socket factory. The Kot
 
 `cargo test --locked -p xudao-android --test udp_engine` also drives a DNS packet through a factory using the protector. Refusal and revocation each leave the listener and the packet peer without a datagram.
 
-The integrated JNI release library was cross-linked with NDK r27d at API 24 for `arm64-v8a`, `armeabi-v7a`, and `x86_64`. The repository's ELF verifier confirmed 16 KB load-segment alignment for each ABI. Loading the library in an app and exercising the real service callback require Android instrumentation. [Native build and ELF verification](android-native.md#build-and-verify)
+Current JNI builds target Android 14 (API 34) as the minimum. Loading the
+library in an app and exercising the real service callback require Android
+instrumentation. [Native build and ELF verification](android-native.md#build-and-verify)
+
+**Historical verification.** The integrated JNI release library was cross-linked
+with NDK r27d at API 24 for `arm64-v8a`, `armeabi-v7a` and `x86_64`. The
+repository's ELF verifier confirmed 16 KB load-segment alignment for each ABI.
 
 Simplified Chinese translation pending.

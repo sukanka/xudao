@@ -108,10 +108,11 @@ XUDAO_EBPF_OBJECT=target/ebpf/xudao-ebpf-gki.o cargo build --locked -p xudao --t
 sh packaging/common/verify-ebpf-object.sh embedded target/ebpf/xudao-ebpf-gki.o target/gki/debug/xudao
 ```
 
-Build the Android TCP/UDP/DNS forwarder and its JNI lifecycle with `cargo ndk`
-and `--features jni`. Check 16 KB `PT_LOAD` alignment for each ABI before
-bundling the libraries into the Kotlin `:vpn` release AAR. The service lifecycle
-has JVM tests. Host APK integration and Android device qualification are pending.
+Build the Android TCP/UDP/DNS forwarder with `cargo ndk --platform 34` and
+`--features jni`. Check 16 KB `PT_LOAD` alignment for each ABI before bundling
+the libraries into the Kotlin `:vpn` release AAR. JVM tests cover the service
+lifecycle. CI exercises the debug APK on an API 34 x86_64 emulator. Physical
+devices and 16 KB page loading still need separate validation.
 [Service AAR](android-service.md#bundle-the-native-libraries) · [Native build and verification](android-native.md#build-and-verify)
 
 ## 3. Rust and `unsafe`
@@ -256,11 +257,15 @@ generic object with `cargo xtask ebpf build` and check both nested ELFs with
 - Kotlin owns the `VpnService` lifecycle and the TUN fd; Rust must not close a
   descriptor it does not own.
 - Every outbound socket is protected before use.
-- Rooted mode is explicit and uses a root helper; the main app never assumes root.
-- `minSdk` is low (24 provisional); guard newer APIs with
-  `Build.VERSION.SDK_INT` instead of raising the floor.
-- Build with NDK r27+, arm64-v8a primary; support armeabi-v7a and x86_64 where
-  practical.
+- The unrooted `VpnService` has no extra kernel version requirement. The
+  separate rooted Android design uses a minimal root helper, a GKI 6.1 eBPF
+  baseline and a TPROXY fallback. The main app never assumes root.
+- Require Android 14 (API 34) or later. Both `:app` and `:vpn` use `minSdk = 34`
+  and `compileSdk = 36`. The app uses `targetSdk = 36`. Guard APIs introduced
+  after API 34 with `Build.VERSION.SDK_INT`. [ADR 0077](adr/0077-android-14-minimum.md)
+- Build JNI libraries with NDK r27+ and `cargo ndk --platform 34` for `arm64-v8a`,
+  `armeabi-v7a` and `x86_64`. Keep 16 KB page compatibility.
+  [Native build](android-native.md#build-and-verify)
 - Keep the foreground service notification and wake-lock policy honest.
 
 ## 12. Testing
@@ -661,11 +666,13 @@ Non-`master` pushes, tags, pull requests and manual CI dispatch still run
   nightly or stable publishing. It runs on relevant pushes and pull requests,
   or by manual dispatch. The zh-CN translation of this cross-build matrix entry
   is pending.
-- Nightly fuzzing and broader Android emulator and device coverage are
-  planned CI jobs. The Android workflow builds the ABI libraries, runs the
-  Kotlin/JVM tests, assembles the APK, and runs instrumentation on API 24 and
-  API 34 x86_64. The instrumentation script grants `ACTIVATE_VPN` on both and
-  `START_FOREGROUND` only from API 28, where that app-op exists.
+- The [Android workflow](android-app.md#continuous-integration) builds all three
+  JNI libraries, runs the Kotlin/JVM tests and verifies the debug APK's minimum
+  and target SDKs, signature, packaged libraries and 16 KB ELF and ZIP alignment.
+  Smoke and instrumentation tests run only on the API 34 x86_64 emulator.
+  The instrumentation script grants `ACTIVATE_VPN` and `START_FOREGROUND` to
+  the test target. Broader Android coverage and nightly fuzzing remain planned.
+  Simplified Chinese translation of the Android build and CI guidance is pending.
 - Performance: criterion microbenchmarks are compile-checked in CI. The
   independent `.github/workflows/ebpf-benchmark.yml` workflow runs a fixed ABI 3
   benchmark profile weekly and by manual dispatch on the trusted `xudao-netns`

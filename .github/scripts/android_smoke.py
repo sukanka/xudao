@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """GitHub CI-only smoke test for the integrated Xudao Android APK.
 
-Expects an already-running isolated Android x86_64 emulator reachable through
+Expects an isolated Android 14 or newer x86_64 emulator reachable through
 adb. The expected API level defaults to 34 and can be overridden with the
 XUDAO_EXPECTED_API environment variable or --api. The caller selects the
 emulator with ANDROID_SERIAL or leaves exactly one emulator device. The script
@@ -32,8 +32,7 @@ SHOTS: set[str] = set()
 ADB = ""
 SERIAL = ""
 DEADLINE = 0.0
-EXPECTED_API = "34"
-ACTUAL_API = ""
+MIN_API = 34
 SDIR = Path()
 SCREEN_W, SCREEN_H = 1080, 1920
 FIXTURE_PORT = 0
@@ -89,10 +88,8 @@ VPN_ADDR = "10.111.0.1"
 
 # dumpsys connectivity reports a "Current Networks:" section whose
 # NetworkAgentInfo blocks carry the interface name, link addresses and
-# transports, including on API 24. If a dump omits that section, the caller
-# falls back to ip addr; a missing section is never proof that no VPN exists.
-# When neither source is usable, vpn_state reports an error instead of
-# absence.
+# transports. If a dump omits that section, fall back to ip addr. When neither
+# source is usable, vpn_state reports an error instead of absence.
 def _current_networks(output: str) -> str:
     start = output.find("Current Networks:")
     if start < 0:
@@ -407,12 +404,18 @@ def select_serial() -> str:
     raise SmokeError("set ANDROID_SERIAL to the one ready emulator")
 
 
-def validate() -> None:
-    global ACTUAL_API
-    ACTUAL_API = getprop("ro.build.version.sdk").strip()
-    if ACTUAL_API != EXPECTED_API:
+def supported_api(level: str) -> bool:
+    try:
+        return level.isascii() and level.isdecimal() and int(level) >= MIN_API
+    except ValueError:
+        return False
+
+
+def validate(expected_api: str) -> None:
+    actual_api = getprop("ro.build.version.sdk")
+    if not supported_api(actual_api) or actual_api != expected_api:
         raise SmokeError(
-            f"emulator is API {ACTUAL_API or 'unknown'}; expected API {EXPECTED_API}")
+            f"emulator is API {actual_api or 'unknown'}; expected API {expected_api}")
     if getprop("ro.product.cpu.abi") != "x86_64":
         raise SmokeError("emulator is not x86_64")
     if getprop("ro.kernel.qemu") != "1":
@@ -426,21 +429,21 @@ def parse_args(args: list[str]) -> tuple[Path, str]:
         description="Run the CI-only Xudao Android traffic smoke test.")
     parser.add_argument(
         "--api", metavar="LEVEL",
-        default=(os.environ.get("XUDAO_EXPECTED_API") or "34").strip(),
-        help="expected Android API level (default: XUDAO_EXPECTED_API or 34)")
+        default=os.environ.get("XUDAO_EXPECTED_API") or str(MIN_API),
+        help=f"expected Android API level (minimum {MIN_API}, "
+             f"default: XUDAO_EXPECTED_API or {MIN_API})")
     parser.add_argument("apk", type=Path, help="debug APK to install")
     parsed = parser.parse_args(args)
     expected = parsed.api.strip()
-    if not re.fullmatch(r"[0-9]+", expected):
-        parser.error("--api must be a non-negative integer")
+    if not supported_api(expected):
+        parser.error(f"--api must be an integer of at least {MIN_API}")
     return parsed.apk, expected
 
 
 def main(argv: list[str] | None = None) -> int:
     global ADB, SERIAL, DEADLINE, SDIR, SCREEN_W, SCREEN_H, FIXTURE_PORT
-    global EXPECTED_API
     argv = sys.argv if argv is None else argv
-    apk_arg, EXPECTED_API = parse_args(argv[1:])
+    apk_arg, expected_api = parse_args(argv[1:])
     if os.environ.get("GITHUB_ACTIONS") != "true":
         print("GITHUB_ACTIONS=true is required for this CI-only smoke test",
               file=sys.stderr)
@@ -462,18 +465,22 @@ def main(argv: list[str] | None = None) -> int:
     server.daemon_threads = True
     FIXTURE_PORT = server.server_address[1]
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    installed = False
     try:
         SERIAL = select_serial()
-        validate()
+        validate(expected_api)
+        existing = run(["shell", "pm", "path", PACKAGE], timeout=20)
+        if "package:" in (existing.stdout or ""):
+            raise SmokeError("APK already installed; use a fresh emulator")
+        # pm path returns 1 with no output for a missing package.
+        if existing.returncode not in (0, 1) or text(existing).strip():
+            raise SmokeError("could not verify a fresh emulator")
+        result = must(run(["install", "-r", "-t", str(apk)], timeout=180), "adb install")
+        if "Success" not in text(result).splitlines():
+            raise SmokeError("APK install did not report Success")
+        installed = True
         SCREEN_W, SCREEN_H = screen_size()
         shell("wm", "density", "300", timeout=20)
-        existing = run(["shell", "pm", "path", PACKAGE], timeout=20)
-        if existing.returncode == 0 and "package:" in (existing.stdout or ""):
-            raise SmokeError("APK already installed; use a fresh emulator")
-        installed = run(["install", "-r", "-t", str(apk)], timeout=180)
-        must(installed, "adb install")
-        if "Success" not in text(installed):
-            raise SmokeError("APK install did not report Success")
         run(["shell", "am", "force-stop", PACKAGE], timeout=20)
         run(["shell", "am", "start", "-W", "-n", f"{PACKAGE}/{ACTIVITY}"],
             timeout=60)
@@ -543,21 +550,22 @@ def main(argv: list[str] | None = None) -> int:
         wait("Disconnected", 30)
         screenshot("disconnected.png")
         wait_vpn("absent", 30)
-        print(f"PASS: Android {ACTUAL_API} x86_64 smoke test")
+        print(f"PASS: Android API {expected_api} x86_64 smoke test")
         return 0
     except Exception as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
-        try:
-            screenshot("failure.png")
-        except Exception:
-            pass
+        if installed:
+            try:
+                screenshot("failure.png")
+            except Exception:
+                pass
         return 1
     finally:
-        try:
-            if SERIAL:
+        if installed:
+            try:
                 run(["shell", "am", "force-stop", PACKAGE], timeout=20)
-        except Exception:
-            pass
+            except Exception:
+                pass
         server.shutdown()
         server.server_close()
 

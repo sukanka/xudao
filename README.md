@@ -9,12 +9,13 @@ native TOML and [a subset of mihomo YAML](docs/config.md#5-mihomo-yaml-frontend)
 
 **Early development.** Linux supports HTTP and SOCKS5 listeners, transparent TCP
 and UDP, fake-IP DNS, rule-based routing and optional eBPF. Outbounds include
-Shadowsocks, Trojan, VLESS, VMess AEAD, Hysteria2 and TUIC v5. Android runs
-through the unrooted `VpnService` library; the native Compose client UI is
-implemented. CI runs narrow real APK/UI/VpnService traffic smoke and
-instrumentation gates on API 24 and API 34 x86_64 emulators; broader emulator,
-real-device, arm64, 16 KB page, battery and throughput qualification is still
-pending — see [Android app](docs/android-app.md).
+Shadowsocks, Trojan, VLESS, VMess AEAD, Hysteria2 and TUIC v5.
+
+The [Android app](docs/android-app.md) requires **Android 14 (API 34) or later**.
+The native Compose client uses `VpnService` without root or an additional
+kernel version requirement. CI runs traffic smoke and instrumentation tests
+only on the API 34 x86_64 emulator. Broader emulator coverage, physical devices,
+arm64 execution, 16 KB page loading, battery use and throughput still need validation.
 
 [Install](INSTALL.md) · [Choose a configuration](#choose-a-configuration) · [Migrate from mihomo](#migrate-from-mihomo-and-enable-ebpf) · [Build and run](docs/cli.md) · [Features and limits](docs/features.md)
 

@@ -548,7 +548,7 @@ impl<'a, 's> Planner<'a, 's> {
         let health = self.state.group_health_view(name, group);
         let url_test = group.kind == GroupKind::UrlTest;
         let backup = if self.application_443 && (url_test || group.kind == GroupKind::Fallback) {
-            tcp::preferred(group, health, self.selected).filter(|_| {
+            tcp::preferred(self.state, group, health, self.selected).filter(|_| {
                 self.state
                     .live_preference(name, group, self.selected)
                     .is_none()
