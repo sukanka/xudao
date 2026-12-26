@@ -72,6 +72,19 @@ pub(super) fn preferred<'a>(
 }
 
 impl EngineState {
+    /// The ordinary daemon owns configured inbounds; embedded servers reject
+    /// them, and isolated execution keeps its own setup path.
+    pub(super) fn ordinary_daemon(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            !self.config.inbounds.is_empty() && !self.shared.isolated_exec
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
     pub(super) fn permits_tcp_alternative(&self, outbound: &ProxyOutbound) -> bool {
         // Native transports open their own sockets even for TCP streams.
         // Actual socket creation still requires per-descriptor approval.
@@ -217,6 +230,43 @@ impl<'a> Retry<'a> {
         })
     }
 
+    /// The ordinary ordered backup, only when it also has a current successful
+    /// measurement. Deferring a live primary needs a measured healthy exit.
+    fn measured_backup(&self, primary: &str) -> Option<Backup<'a>> {
+        let backup = self.backup(primary)?;
+        let health = self.state.group_health_view(self.name, self.group);
+        let measured = self
+            .state
+            .outbound_observations(backup.name, health)
+            .url_test_delay(backup.name)
+            .is_some();
+        measured.then_some(backup)
+    }
+
+    /// A silence origin or a silent-session guard is limited to an ordinary
+    /// Linux daemon's unpinned direct-proxy URLTest first hop under the
+    /// captured snapshot. Retry capture also admits fallback groups and groups
+    /// whose stored fixed member is no longer live, so check the whole scope
+    /// here before sampling, before recording and last at the decision. The
+    /// returned guard keeps the active generation pinned for the synchronous
+    /// caller; it must never be held across an await.
+    fn silence_guard(&self) -> Option<std::sync::RwLockReadGuard<'a, bool>> {
+        if !self.state.ordinary_daemon() {
+            return None;
+        }
+        let active = self.state.generation_active.try_read().ok()?;
+        let selected = self.state.group_selection.load();
+        (*active
+            && selected.revision == self.revision
+            && selected.fixed(self.name).is_none()
+            && self
+                .state
+                .group_health
+                .get(self.name)
+                .is_some_and(|plan| plan.scoped_backup))
+        .then_some(active)
+    }
+
     pub(super) fn observe(
         self,
         backup: Backup<'a>,
@@ -336,21 +386,114 @@ pub(super) enum Attempt<'a, T> {
     Retry(Backup<'a>),
 }
 
+/// Ordinary setup attempt. Focused tests use this shape for paths that have no
+/// cached Hysteria2 session.
+#[cfg(test)]
 pub(super) async fn attempt<'a, T>(
     retry: Option<Retry<'a>>,
     primary: &str,
+    connect: impl Future<Output = xudao_proxy::Result<T>>,
+) -> xudao_proxy::Result<Attempt<'a, T>> {
+    attempt_with_session(
+        retry,
+        primary,
+        Instant::now() + OUTBOUND_SETUP_TIMEOUT,
+        None,
+        connect,
+    )
+    .await
+}
+
+/// Setup attempt that may defer one eligible first hop off a cached session.
+pub(super) async fn attempt_with_session<'a, T>(
+    retry: Option<Retry<'a>>,
+    primary: &str,
+    deadline: Instant,
+    session: Option<(&Hysteria2Outbound, &Dialer)>,
     connect: impl Future<Output = xudao_proxy::Result<T>>,
 ) -> xudao_proxy::Result<Attempt<'a, T>> {
     let Some(retry) = retry else {
         return connect.await.map(Attempt::Connected);
     };
     tokio::pin!(connect);
-    let result = match tokio::time::timeout(STALL, &mut connect).await {
-        Ok(result) => result,
-        // Timing out a borrow leaves the original setup intact if there is no backup.
-        Err(_) => match retry.backup(primary) {
-            Some(backup) => return Ok(Attempt::Retry(backup)),
-            None => connect.await,
+    // One lazy pre-open sample. Only a configured Hysteria2 first hop is
+    // sampled, and the local generation guard stays held until the synchronous
+    // session read finishes. No await happens while it is held.
+    let sample = |settings: &Hysteria2Outbound, dialer: &Dialer| {
+        let _active = retry.silence_guard()?;
+        settings.session(dialer)
+    };
+    // Only an ordinary daemon's unpinned direct-proxy URLTest first hop may
+    // become or use a silence origin; other flows keep the ordinary path and
+    // leave no record for later automatic flows.
+    let mut record = session.and_then(|(settings, dialer)| {
+        sample(settings, dialer).map(|session| (settings, dialer, session))
+    });
+    let t1 = Instant::now();
+    // A later flow may wait out the existing stall window instead of handing
+    // bytes to a cached session that stayed silent since its last submission.
+    // Everything else keeps the ordinary path below unchanged.
+    let guarded = match record.take() {
+        Some((settings, dialer, session))
+            if deadline.saturating_duration_since(t1) >= STALL
+                && settings.silent_since(&session, t1, STALL) =>
+        {
+            match retry.measured_backup(primary) {
+                Some(entry) => Some((settings, dialer, session, entry.member)),
+                None => {
+                    // No ordered measured backup: keep the ordinary record base.
+                    record = Some((settings, dialer, session));
+                    None
+                }
+            }
+        }
+        other => {
+            record = other;
+            None
+        }
+    };
+    let result = match guarded {
+        Some((settings, dialer, session, entry_member)) => {
+            let stall_at = t1 + STALL;
+            // `true` only when the cached session moved before the window ended;
+            // the untouched setup then keeps just the time that window has left.
+            let released = match settings.hold_silent(&session, stall_at).await {
+                None => true,
+                Some(framed) => {
+                    let backup = framed
+                        .then(|| retry.measured_backup(primary))
+                        .flatten()
+                        .filter(|backup| backup.member == entry_member);
+                    if let Some(backup) = backup
+                        && let Some(_active) = retry.silence_guard()
+                    {
+                        return Ok(Attempt::Retry(backup));
+                    }
+                    false
+                }
+            };
+            // This protected flow returns to the untouched setup: replace its
+            // record with a fresh pre-open sample, including when none remains.
+            record = sample(settings, dialer).map(|session| (settings, dialer, session));
+            if released && Instant::now() < stall_at {
+                match tokio::time::timeout_at(stall_at, &mut connect).await {
+                    Ok(result) => result,
+                    Err(_) => match retry.backup(primary) {
+                        Some(backup) => return Ok(Attempt::Retry(backup)),
+                        None => connect.await,
+                    },
+                }
+            } else {
+                connect.await
+            }
+        }
+        None => match tokio::time::timeout(STALL, &mut connect).await {
+            Ok(result) => result,
+            // Timing out a borrow leaves the original setup intact if there is no backup.
+            Err(_) => match retry.backup(primary) {
+                Some(backup) => return Ok(Attempt::Retry(backup)),
+                None => connect.await,
+            },
         },
     };
     if let Err(error) = &result
@@ -359,7 +502,20 @@ pub(super) async fn attempt<'a, T>(
     {
         return Ok(Attempt::Retry(backup));
     }
-    result.map(Attempt::Connected)
+    match result {
+        Ok(remote) => {
+            // Record the pre-open counters only after the stream opened, while
+            // the scoped flow is still eligible. The local generation guard
+            // never crosses an await.
+            if let Some((settings, _, session)) = record.as_ref()
+                && let Some(_active) = retry.silence_guard()
+            {
+                settings.note_submission(session);
+            }
+            Ok(Attempt::Connected(remote))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(test)]

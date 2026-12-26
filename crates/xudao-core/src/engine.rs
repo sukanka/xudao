@@ -4283,7 +4283,21 @@ impl EngineState {
                 // The dialer setup future is large; box it so idle tracked flows
                 // keep a pointer instead of inlining that state in this future.
                 let connect = Box::pin(route.outbound.connect(target, &self.dialer));
-                let setup = setup_until(deadline, tcp::attempt(first, outbound, connect));
+                // A later flow may defer a silent cached Hysteria2 first hop on
+                // the ordinary daemon. The snapshot is taken at the attempt,
+                // before any byte reaches it and only for a scoped group flow.
+                let session = if self.ordinary_daemon() {
+                    first.and(match route.outbound {
+                        ProxyOutbound::Hysteria2(settings) => Some((settings, &self.dialer)),
+                        _ => None,
+                    })
+                } else {
+                    None
+                };
+                let setup = setup_until(
+                    deadline,
+                    tcp::attempt_with_session(first, outbound, deadline, session, connect),
+                );
                 let Some(result) =
                     tcp::while_open(tracked.as_ref(), close_all.as_mut(), setup).await
                 else {
