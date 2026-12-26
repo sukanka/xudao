@@ -29,20 +29,23 @@ checks and API 34 emulator results before XUD-041 publication, XUD-042 upgrade
 and XUD-043 observation.
 
 XUD-054 is updating existing local role preferences on `chore/xud054-team-models`
-from `78c916c`. Check the model catalog before assigning work. Only GPT-6.3
-Astra was available. The requested Mistral AI DeepSeek V4.1 Flash preference
-has not been used.
+from `78c916c`. The `magpie` provider lists Mistral AI DeepSeek V4.1 Flash
+(`rv/mistral/deepseek-v4-1-flash-1017`), but the subagent allowlist excludes
+that route. Only GPT-6.3 Astra was authorized for subagents. Check the
+authorized catalog before assigning work.
 
 ### Rust build disk usage
 
 Rust 1.101 stabilized `rustc -Cembed-metadata=no`. Stable Cargo 1.101 did
-not enable it by default. Both tested 1.103 nightlies, including the
-[pinned CI toolchain](../engineering.md#1-toolchain-and-repository), passed
-`-Z embed-metadata=no` automatically for eligible library builds (XUD-051).
-The older 1.88, 1.89 and 1.98 compatibility builds lack this feature.
+not enable it by default. Only the local 1.103 nightly was tested (XUD-051).
+It automatically passed `-Z embed-metadata=no` for eligible library builds.
+Upstream version and default policy suggest the same behavior for the
+[pinned CI toolchain](../engineering.md#1-toolchain-and-repository)
+(`nightly-2026-12-10`), which was not measured. The older 1.88, 1.89 and
+1.98 compatibility builds lack this feature.
 
-XUD-052 compared isolated offline builds with the same `debug=0` and
-`incremental=0` settings. Sizes are apparent bytes from `du -sb`.
+XUD-052 compared isolated offline builds on that local nightly with the same
+`debug=0` and `incremental=0` settings. Sizes are apparent bytes from `du -sb`.
 
 | Sample | Libraries using split metadata | Forced embedding | Default | Reduction |
 | --- | ---: | ---: | ---: | ---: |

@@ -521,7 +521,7 @@ status = "done"
 depends_on = []
 write_scopes = []
 acceptance = "Distinguish the stable compiler option from Cargo defaults across supported toolchains."
-result = "Rust 1.101 stabilized rustc -Cembed-metadata=no, while stable Cargo 1.101 did not enable it by default and both tested 1.103 nightlies did."
+result = "Rust 1.101 stabilized rustc -Cembed-metadata=no without enabling it by default in stable Cargo 1.101. Only the local 1.103 nightly was tested. The CI default is inferred from upstream policy."
 
 [[tasks]]
 id = "XUD-052"
@@ -531,7 +531,7 @@ status = "done"
 depends_on = []
 write_scopes = []
 acceptance = "Compare default metadata splitting with forced embedding in otherwise identical offline builds."
-result = "Nightly passed -Z embed-metadata=no for 32/32 xudao-common and 37/37 xudao-rules library builds, reducing sample du -sb sizes by 25.12% and 26.47% respectively."
+result = "Local Cargo 1.103 nightly passed -Z embed-metadata=no for 32/32 xudao-common and 37/37 xudao-rules library builds, reducing sample du -sb sizes by 25.12% and 26.47% respectively."
 
 [[tasks]]
 id = "XUD-053"
