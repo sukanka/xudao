@@ -2951,14 +2951,35 @@ impl EngineState {
                 {
                     return Some(member.clone());
                 }
+                // A fresh ordinary daemon flow has no stored pin, confirmed
+                // backup or live saved winner here, so rank the provisional
+                // choice by the same HTTP median that periodic selection uses
+                // instead of the latest raw sample.
+                let short_rank =
+                    matches!(purpose, RoutePurpose::Application | RoutePurpose::Preview)
+                        && self.ordinary_daemon()
+                        && dead_pin.is_none()
+                        && backup.is_none()
+                        && health.group.is_some_and(|plan| plan.scoped_backup);
+                let rank = |member: &str| {
+                    if short_rank {
+                        self.member_delay_by(
+                            member,
+                            0,
+                            health,
+                            selected,
+                            HealthState::url_test_delay,
+                        )
+                    } else {
+                        self.member_delay(member, 0, health, selected)
+                    }
+                };
                 let mut best: Option<(String, u32)> = None;
                 for member in &group.members {
                     if !alive(member) {
                         continue;
                     }
-                    let delay = self
-                        .member_delay(member, 0, health, selected)
-                        .unwrap_or(u32::MAX);
+                    let delay = rank(member).unwrap_or(u32::MAX);
                     if best.as_ref().is_none_or(|(_, current)| delay < *current) {
                         best = Some((member.clone(), delay));
                     }
