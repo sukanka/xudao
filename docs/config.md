@@ -1234,6 +1234,26 @@ successful measurement. A remains an option if none qualifies, including in
 a two-member group. At 30 seconds normal retry ranking resumes.
 [ADR 0075](adr/0075-url-test-stability.md)
 
+**Changes after confirmation.** Only `url-test` groups whose members are all
+directly listed proxies can keep B's preference across the changes below.
+Groups containing other groups, `DIRECT`, `REJECT` or their aliases are excluded.
+
+- Changing another group's selection keeps the preference. Setting, changing
+  or clearing this group's pin discards it. Restoring the old pin cannot
+  revive the preference.
+- When a [proxy or rule provider update](provider-live-updates.md) takes
+  effect, xudao keeps the preference only if it can verify that the group
+  name, definition, member order and pin are unchanged. Every member must
+  also retain its identity, full outbound configuration, probe source and
+  effective probe settings. Updated rules still decide which flows use the group.
+
+The 30-second priority for a third proxy and the 60-second preference for B
+both run from B's original confirmation, even after repeated updates. Full
+configuration reloads (`SIGHUP`), geo updates and profile changes discard the
+preference. Any selector edit or routing snapshot replacement still prevents
+a pending retry from confirming a backup.
+[ADR 0076](adr/0076-confirmed-backup-lifetime.md)
+
 If the first automatic group is a `url-test` with no live stored pin, it checks
 its usual TCP choice, including any preferred backup. While that outbound is
 cooling and **at least two distinct UDP/443 sessions** on it have failed in the
