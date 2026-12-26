@@ -2,10 +2,10 @@
 
 ## Current checkpoint · 2026-12-26
 
-Linux `v0.2.8` (`e1f18a5`, Arch `0.2.8-1`) is published, installed and serving.
-The release is Latest with nine assets, and the `master` Linux cross-build and
-Android workflows passed. All nine product commits retained their reviewed file
-trees after attribution updates. Keep the [board](board.toml) and handoff local.
+Linux `v0.2.9` (`e89eb9c`, Arch `0.2.9-1`) is published, installed and serving.
+The release is Latest with nine assets, and the candidate CI, Android and Linux
+cross-build workflows and the master Release, Android and Linux cross-build
+workflows passed. Keep the [board](board.toml) and handoff local.
 
 ### Android 14 minimum
 
@@ -128,9 +128,9 @@ choices were preserved. No rollback was required.
 | Unpinned group used for browsing | 2 | 1 | 0 | 0 |
 | Sum across all `url-test` groups | 7 | 7 | 4 | 1 |
 
-The `v0.2.8` column comes from XUD-061. Cold start, network variation and
-different stopping points limit comparison, and a preview change cannot
-establish a public IP change.
+The `v0.2.8` column comes from XUD-061. The `v0.2.9` windows are recorded
+separately below. Cold start, network variation and different stopping points
+limit comparison, and a preview change cannot establish a public IP change.
 
 ### Browsing after v0.2.8
 
@@ -147,7 +147,7 @@ content, so HTTP success is not content success. Single visits cannot establish
 a public IP change or a browsing improvement, and site names, paths and
 identifiers are not recorded.
 
-### Passive selection observation
+### Passive selection observation (v0.2.8)
 
 XUD-061 first discarded a window where a group type was compared as `UrlTest`
 instead of `URLTest`. Its topology, pin and UDP figures agreed with the retained
@@ -184,29 +184,127 @@ edits and 24 local provider refreshes (12 rule and 12 proxy). TCP, UDP/443 and
 preview agreed in 631 samples in the main scenario. The 30- and 60-second
 boundaries held. These checks predate the combined release `e1f18a5`.
 
-### Loopback transport observations
+## Proxy refusal observations
 
-XUD-066 read the released selection path, and XUD-067 and XUD-068 measured it
-offline. On a loopback-only installed `v0.2.8` instance with three healthy
-SOCKS5 members, stopping the first two synthetic listeners made two new
-connections repeat A then B before the next probe. The healthy third member
-stayed unselected, a separate local control connection succeeded, and repeated
-refusals took 3 to 5 ms without reproducing a prolonged page stall. A second
-fixture used only two VMess to VLESS endpoints and again repeated the refused
-pair. A local syscall trace showed `SO_ERROR=ECONNREFUSED`. With live endpoints,
-target refusal and bad authentication both appeared as an early EOF, and a
-silent endpoint timed out. The trace separates socket phases in that fixture,
-but production error attribution, an eligible third member for both protocols
-and real-site causality remain unproven.
+XUD-066 read the released selection path, and XUD-067 and XUD-068 measured
+refusal handling offline on `v0.2.8`. With three SOCKS5 members whose probes
+were healthy, stopping the first two synthetic listeners made two new
+connections repeat A then B, while the healthy third stayed unselected.
+Repeated refusals took 3 to 5 ms. A second fixture with two VMess to VLESS
+endpoints repeated the pair, and a syscall trace showed
+`SO_ERROR=ECONNREFUSED`. With live endpoints, target refusal and bad
+authentication both appeared as an early EOF, so production attribution
+remains unproven.
 
-No new switching policy was implemented. XUD-064 ranked a possible later step
-only after explicit transient setup failures on both members, keeping the
-primary, pin authority, the existing 5- and 30-second budgets, one retry and no
-replay. Existing tests cover the safety boundaries but do not demonstrate a
-second failed pair. XUD-065 limited any later discussion to a definite proxy
-endpoint refusal on a new direct connection, and successful confirmations still
-win, while site verification, Hysteria2 failures and unknown errors stay out of
-scope.
+XUD-069 repeated the check on real loopback VMess, SOCKS5 and VLESS members.
+Two flows one second apart again tried A then B with refusals in 3.8 and 5.9 ms
+and did not dial the healthy C, while a control connection succeeded through it.
+
+XUD-079 then counted eligible endpoints in the installed browsing group from
+local non-secret metadata only. All 13 VMess and VLESS members used hostnames
+and the other 23 used Hysteria2, so the literal-IP refusal condition had no
+coverage there. XUD-078 closed that unshipped draft without a rollout or
+release. It was never merged and is unrelated to the shipped Hysteria2
+recovery, which does not use the literal-IP path.
+
+## Hysteria2 session recovery
+
+XUD-081 paused a disposable local Hysteria2 primary on `v0.2.8`. The next new
+flow stayed on the cached session, saw no retry and no response bytes, and
+failed after about 26.73 s, with delayed delivery possible. XUD-085 started two
+flows six seconds apart before the cached QUIC client closed. Both waited, and
+each marked request reached the local target once after resumption, the second
+after 15.386674 s. A flow that may already have sent application data is never
+replayed.
+
+XUD-091 accepted `2a798c2` after architecture review and independent
+acceptance. The recovery is limited to an ordinary Linux daemon, an unpinned
+URLTest group that lists proxies directly, one cached authenticated Hysteria2
+session showing framed activity without receive progress, and an eligible
+measured alternative. It protects later TCP flows before any application
+payload reaches the primary. Existing flows, manual preferences and UDP stay
+unchanged, the existing 5- and 30-second budgets and the single retry still
+apply, and no flow is replayed.
+
+XUD-088 confirmed the change in an optimized build. While the warmed primary
+stayed paused, the second new flow retried once after 5 s and received HTTP 200
+with 403 bytes through the measured backup in 5.008797 s. The next flow used
+the backup directly. The first flow remained on the primary and completed after
+resumption in 29.941753 s, and each marker appeared once. XUD-092 checked two
+negative controls. A slow local destination and a mid-window primary recovery
+both kept traffic on the primary, the two windows were 10.162416 s apart without
+overlap, and the health control ran after the second flow's full five-second
+interval. No guard-specific evidence proved direct engagement, and the
+experiment cannot be extrapolated to real sites.
+
+The first stalled request may still wait, intervals without further transmit
+evidence can be missed, and recovery detection can lag about one second.
+
+## v0.2.9 release and upgrade
+
+XUD-094 prepared `e89eb9c` as a version-only change over `2a798c2`. It updates
+four metadata files, all 13 workspace versions, Arch `0.2.9-1` and Android
+`0.2.9` with version code 8, with no dependency change. XUD-095 accepted and
+published it. The candidate CI, Android and Linux cross-build workflows and the
+master Release, Android and Linux cross-build workflows passed, and all nine
+assets matched their official digests. Local master integrated the product at
+`40c6b8a`.
+
+XUD-090 and XUD-101 passed formatting, all-targets Clippy with warnings denied,
+1,775 distinct Rust passes with 45 ignored and 39 Python tests, plus 19 netns
+manifest checks that were listed, not run privileged. The local Arch 1.103
+nightly was used, not the CI-pinned toolchain. Physical Android and privileged
+network-namespace checks remain outside these gates.
+
+XUD-096 upgraded only the local Arch package from `0.2.8-1` to `0.2.9-1` with
+one restart, after root-only backups and a verified rollback path. All 25
+package files matched, the controller reported 0.2.9, and the configuration,
+manual and fixed choices, TCP and UDP capture and dual-stack routes were
+preserved. No rollback was needed.
+
+## Observations after v0.2.9
+
+### Browser visits
+
+XUD-105 used one fresh temporary profile and one normal navigation per site
+after the upgrade, with no retry or interaction. One site redirected once and
+ended at an HTTP 403 challenge, so no route evidence was captured. The other
+returned HTTP 200 with TTFB 926 ms and first contentful paint 2,992 ms, but its
+DOM matched a verification gate and only the TCP path was observed. Neither
+site displayed ordinary content. The visits cannot establish the same exit
+leaf, a public IP change, a browsing improvement or any causal link to the
+release, and site names and paths are not recorded.
+
+### Early passive window
+
+XUD-099 sampled the installed controller passively from about 1 minute 47
+seconds after the restart while a browsing retest ran, so the window was early
+and busy. It collected 31 rounds at 20-second intervals over 600.01 s with 0
+fetch errors and version 0.2.9 throughout. The unpinned browsing group was
+identified by its shape rather than an old index. It changed twice, and all
+URLTest groups changed 10 times, against 0 and 1 in the earlier warm `v0.2.8`
+window. `firstReplies` rose by 28. `quicStalls`, `relayFailures` and
+`setupFailures` stayed at zero and `unansweredInitials` stayed at its existing
+1. Fixed preferences and membership did not change and no restart occurred.
+The catalog moved from 163 to 161 leaves, so old indices do not identify
+members. Flips shorter than the sampling interval stay invisible, and the
+window gives no evidence that the protection engaged or that the public IP
+changed.
+
+### Warm passive window
+
+XUD-106 sampled a warmed window beginning 13 minutes 45 seconds after the
+restart. It collected 31 rounds at 20-second intervals over 600.01 s. The
+unpinned 36-member browsing candidate was sampled throughout and did not
+change. All 11 URLTest groups changed once in total, and no A then B then A
+return was observed. `firstReplies` rose by 23. The four anomaly classes had no
+delta, `unansweredInitials` stayed at its existing 1, and membership and fixed
+choices did not change.
+
+The early window showed 2 and 10 changes, and this warm window shows 0 and 1
+like the warm `v0.2.8` window. A 20-second cadence can miss short round trips,
+so the data cannot prove that the protection engaged, that the release caused
+a selection difference, or that the public IP or browsing experience improved.
 
 ## Other roadmap items
 
