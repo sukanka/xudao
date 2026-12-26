@@ -88,3 +88,222 @@ In a fresh worktree at the XUD-007 commit, run python3 -B -m unittest discover -
 Independently simulate two emulators with API 34 expected. For API 35, verify nonzero exit, \
 read-only checks and zero screenshots. For API 34, verify final force-stop after a successful install. \
 Report the commit, test results and observed calls to the lead before integration."""
+
+[[tasks]]
+id = "XUD-009"
+title = "Define Linux browsing stability criteria"
+owner = "pm"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Define observable measures for stalls, exit changes and safe recovery."
+result = "Prioritized fewer unnecessary switches and timely recovery while preserving manual choices and probe schedules."
+
+[[tasks]]
+id = "XUD-010"
+title = "Audit automatic selection and exit consistency"
+owner = "architect"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Review refresh, reload and backup decisions for TCP and eligible UDP flows."
+result = "Identified where unstable rankings can change exits and documented limits on retries, pins and UDP alignment."
+
+[[tasks]]
+id = "XUD-011"
+title = "Trace weak-link selection and TCP recovery"
+owner = "dev"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Find a reproducible selection problem and propose a bounded change."
+result = "Traced the difference between periodic median ranking and TCP backup selection by the latest probe."
+
+[[tasks]]
+id = "XUD-012"
+title = "Establish the offline selector baseline"
+owner = "qa"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Run focused selection tests and reproduce avoidable changes on v0.2.6."
+result = "Alternating delays produced six switches and brief recoveries produced four in the baseline traces."
+
+[[tasks]]
+id = "XUD-013"
+title = "Record the Linux browsing and route baseline"
+owner = "qa"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Observe two ordinary navigations and passively sample the automatic group for ten minutes."
+result = "Both used the same unpinned group over TCP, with two preview changes in 31 samples, one unresolved redirect and one HTTP 403."
+
+[[tasks]]
+id = "XUD-014"
+title = "Review stable release and Arch upgrade requirements"
+owner = "dev"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Identify the publication, package verification, deployment and rollback checks."
+result = "Reviewed the release workflow and Arch packaging without changing the running service."
+
+[[tasks]]
+id = "XUD-015"
+title = "Define URL-test promotion and recovery policy"
+owner = "architect"
+status = "done"
+depends_on = ["XUD-009", "XUD-010", "XUD-011"]
+write_scopes = ["docs/adr/0075-url-test-stability.md", "docs/adr/README.md"]
+acceptance = "Specify periodic switching, immediate failover, retry limits and regression cases before implementation."
+result = "ADR 0075 records the policy and synthetic traces in a86add1."
+
+[[tasks]]
+id = "XUD-016"
+title = "Keep a healthy URL-test choice through isolated fast probes"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-015", "XUD-012"]
+write_scopes = ["crates/xudao-core/src/health.rs", "crates/xudao-core/src/engine.rs", "crates/xudao-core/src/engine/tests/auto_choice.rs"]
+acceptance = "Require two faster probes on the same candidate and a ranked gain above tolerance without delaying failover."
+result = "Commit 1b1c9ca added the promotion checks and regression cases for noisy and sustained changes."
+
+[[tasks]]
+id = "XUD-017"
+title = "Choose steadier TCP backups"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-015", "XUD-012"]
+write_scopes = ["crates/xudao-core/src/engine/tcp.rs"]
+acceptance = "Rank URL-test backups by recent probes and avoid the failed primary when a measured third proxy qualifies."
+result = "Commit c66506f uses the short median and gives a measured alternative priority for 30 seconds after backup confirmation."
+
+[[tasks]]
+id = "XUD-018"
+title = "Document group stability and TCP recovery in both languages"
+owner = "pm"
+status = "done"
+depends_on = ["XUD-015"]
+write_scopes = ["docs/config.md", "docs/i18n/zh-CN/config.md", "docs/releases/v0.2.7.md", "docs/i18n/zh-CN/releases/v0.2.7.md"]
+acceptance = "Keep English and Simplified Chinese guidance and v0.2.7 highlights consistent with ADR 0075."
+result = "Commit d069900 documents the rules and limits, with both generated highlights and all 14 release script tests verified."
+
+[[tasks]]
+id = "XUD-019"
+title = "Verify backup selection over loopback TCP"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-015", "XUD-012"]
+write_scopes = ["crates/xudao-core/tests/tcp_auto.rs"]
+acceptance = "Check the chosen chain, single delivery and backup confirmation after a refused primary."
+result = "Commit 53fe7ed covers a stable backup competing with one unusually fast sample, and all six loopback tests passed in 30 runs."
+
+[[tasks]]
+id = "XUD-020"
+title = "Verify the v0.2.6 Arch rollback package"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-014"]
+write_scopes = []
+acceptance = "Compare the official package digest, checksum manifest and installed executable."
+result = "The archive matched both digests and its executable matched the installed v0.2.6 binary byte for byte."
+
+[[tasks]]
+id = "XUD-021"
+title = "Verify the integrated Linux selection candidate"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-016", "XUD-017", "XUD-018", "XUD-019"]
+write_scopes = []
+acceptance = "Run offline workspace checks and compare selection traces, recovery and route consistency."
+result = "Candidate e4456d6 passed 1,760 Rust tests with 45 ignored, 33 Python tests, formatting and Clippy, with zero switches on both noise traces."
+
+[[tasks]]
+id = "XUD-022"
+title = "Prepare v0.2.7 version metadata locally"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-014", "XUD-015"]
+write_scopes = ["Cargo.toml", "Cargo.lock", "packaging/arch/PKGBUILD", "android/app/build.gradle.kts"]
+acceptance = "Verify workspace versions, lockfile, Arch release number, Android version code and release detection."
+result = "Commit e4456d6 completed the local product candidate and passed stable channel detection."
+
+[[tasks]]
+id = "XUD-023"
+title = "Publish and verify Linux v0.2.7"
+owner = "lead"
+status = "in_progress"
+depends_on = ["XUD-021", "XUD-022", "XUD-024", "XUD-030"]
+write_scopes = []
+acceptance = "Verify the release workflow, tag and official assets for product commit e4456d6 pushed from release/xudao-0.2.7 to remote master."
+
+[[tasks]]
+id = "XUD-024"
+title = "Independently review the Linux candidate"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-016", "XUD-017", "XUD-018", "XUD-019", "XUD-022"]
+write_scopes = []
+acceptance = "Check ADR compliance, isolation, concurrency, test coverage, attribution and release metadata against v0.2.6."
+result = "Independent review of the assembled e4456d6 candidate passed."
+
+[[tasks]]
+id = "XUD-025"
+title = "Upgrade Arch with a verified rollback path"
+owner = "dev"
+status = "blocked"
+depends_on = ["XUD-020", "XUD-023", "XUD-029"]
+write_scopes = []
+acceptance = "Verify the official package and backups, preflight the upgrade, then check version, service, selections and capture after restart."
+blocker = "XUD-023 must verify the published release and official package."
+
+[[tasks]]
+id = "XUD-026"
+title = "Compare Linux browsing after deployment"
+owner = "qa"
+status = "blocked"
+depends_on = ["XUD-013", "XUD-025"]
+write_scopes = []
+acceptance = "Repeat the two single navigations and ten-minute passive sample, comparing outcomes and observed TCP and UDP routes without extra probes."
+blocker = "XUD-025 must verify the installed version and service health."
+
+[[tasks]]
+id = "XUD-027"
+title = "Replay recent probe histories against both policies"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-015"]
+write_scopes = []
+acceptance = "Compare ranking rules at several tolerances using existing anonymized observations in memory."
+result = "At 50 ms tolerance, modeled switches fell from three to one across 18 transitions in three groups, with mean selected probe delay up 5.61 ms."
+
+[[tasks]]
+id = "XUD-028"
+title = "Review backup invalidation across unrelated updates"
+owner = "architect"
+status = "done"
+depends_on = ["XUD-010", "XUD-012", "XUD-015"]
+write_scopes = []
+acceptance = "Assess whether unrelated selections or data refreshes can preserve a valid backup without extending its lifetime."
+result = "The review proposed invalidating confirmed backups per group while retaining global checks for pending confirmations, beyond v0.2.7."
+
+[[tasks]]
+id = "XUD-029"
+title = "Rehearse the Arch package preflight"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-020", "XUD-022"]
+write_scopes = []
+acceptance = "Run an offline check with the verified previous binary under the service account and compare capture state."
+result = "The check exited 0 with four existing warnings and no change to capture ownership or routes."
+
+[[tasks]]
+id = "XUD-030"
+title = "Exercise a 161-member synthetic URL-test group"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-016", "XUD-017", "XUD-022"]
+write_scopes = []
+acceptance = "Exercise the real selector offline with noise, sustained improvements, threshold failures and manual pin recovery."
+result = "Across 2,400 rounds with 161 synthetic SOCKS5 proxies, there were no unwanted switches and all 2,451 TCP, UDP/443 and preview comparisons agreed."
