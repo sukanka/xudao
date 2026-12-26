@@ -2,10 +2,10 @@
 
 ## Current checkpoint · 2026-12-26
 
-Linux `v0.2.10` (`470642b`, Arch `0.2.10-1`) is published, installed and serving.
+Linux `v0.2.11` (`aa0b2c4`, Arch `0.2.11-1`) is published, installed and serving.
 The release is Latest with nine assets, and the candidate CI, Linux and Android
-workflows and the master Release, Linux and Android workflows passed. Keep the
-[board](board.toml) and handoff local.
+workflows passed before publication while all three master workflows also
+succeeded. Keep the [board](board.toml) and handoff local.
 
 ### Android 14 minimum
 
@@ -396,6 +396,96 @@ XUD-138 ran one standard headless retest visit per site with a fresh temporary
 profile. Both stopped at verification gates with no ordinary content, and each
 window observed only one protocol path. The retest cannot establish node
 identity, cross-protocol consistency or a browsing benefit.
+
+## QUIC stall observer
+
+XUD-146 took one follow-up snapshot of the installed `v0.2.10` controller and
+compared aggregate counters with the previous warm window only under the
+same-process assumption. `firstReplies` rose by 116 while the stall, setup,
+unanswered and relay counters did not change. It is one snapshot, not a
+ten-minute window, and these are events rather than request or page outcomes.
+
+XUD-150 ran a loopback test on `v0.2.10`. A cold application UDP setup timed out
+after about ten seconds without forwarding the first datagram. Only a later
+independent new flow chose the backup, which rejected the target locally, so
+target receipt, same-flow success and a five-second cutoff are not established.
+`v0.2.11` leaves cold setup unchanged. XUD-153 and XUD-154 considered a
+narrowly scoped alternative after a confirmed setup timeout. No five-second
+cutoff or initial retry shipped.
+
+Earlier confirmation came from one controlled loopback run, and the existing
+public error does not carry the connect-stage provenance the design would
+require.
+
+XUD-158 through XUD-166 covered the post-reply stall correction. The accepted
+`82e34da` changes only the shared QUIC post-first-reply observer. It keeps one
+latest qualifying successor only while the initial span is under 1 s, requires
+send spacing of at least 200 ms and a three-send span of at least 1 s but under
+4 s, keeps already armed deadlines, reports at most once per session and adds no
+initial handshake retry, migration or replay. XUD-161 and XUD-164 supplied the
+timestamped traces and optimized replays, XUD-162 the two-expiry and short-span
+controls, and XUD-163 and XUD-165 the gates and semantics.
+
+XUD-166 approved `82e34da` for version preparation. In the loopback controls,
+H1 reported one stall on both builds and H4 reported none. With an extra earlier
+send (H2), `v0.2.10` missed the stall and its next flow kept the primary. The fix
+reported one stall and the next independent flow used the backup. When the first
+two samples expired together and the third remained fresh (H3), the result also
+changed from zero to one. In H2 and H3, the fixed build reported about 4.40 s
+and 4.80 s after each case's extra post-reply starting sample, respectively.
+Both deadlines fell four seconds after the first retained send. These are
+single-run estimates from local peer system calls. Denser schedules can still
+be missed. Existing automatic health and optional adaptive fallback policies
+may receive additional events.
+
+## v0.2.11 release and upgrade
+
+XUD-167 prepared `aa0b2c4` as a version-only change over `82e34da`. Four
+metadata files move to 0.2.11, all 13 internal packages, Arch `0.2.11-1` and
+Android version code 10, with no dependency change and no nested routing
+change. XUD-168 passed formatting, Clippy and locked tests with 1,775 distinct
+Rust passes, zero failures, 45 ignored, 39 Python checks and 19 manifest
+fixtures, with no privileged run. XUD-169 published it after the candidate
+checks passed, with all six candidate and master workflows succeeding on the
+first attempt and all nine assets matching, and integrated the product into
+local master at `2acecb32`. XUD-186 used a temporary fixed-target transport that
+was removed after use.
+
+XUD-170 verified the installed package, rollback media and protected backups
+read-only. XUD-171 upgraded only the local Arch package to `0.2.11-1` with one
+transaction and one requested restart, verified all 25 new package files
+intact, and kept configuration, manual and fixed selections, both capture paths
+and dual-stack routes, with no automatic restart and no rollback.
+
+## Observations after v0.2.11
+
+XUD-172 sampled the installed release once, starting 1 minute 51 seconds after
+restart. It collected 31 rounds at 20-second intervals over 600.01 s. The
+shape-matched unpinned browsing candidate changed 4 times and all 11 URLTest
+groups changed 9 times in total, against 1 and 6 on `v0.2.10` and 2 and 10 on
+`v0.2.9`. The four changes were concentrated within about a minute and involved
+five different members, with no two-step return to the same member. One
+reported latest delay moved from 302 to 1130 ms, but the public latest reading
+need not represent a health source or a ranking input, so no cause is
+attributed. Membership and fixed choices did not change.
+
+The same-shape outer Fallback pointed to the first group in all 31 rounds with
+a public delay of 0, which is neither 31 independent failures nor evidence of
+reaching a threshold. `firstReplies` rose by 43, `quicStalls` and
+`unansweredInitials` each rose by 1, `setupFailures` and `relayFailures` had no
+delta, and queue drops stayed 0. Those are different events and cannot be added
+into request or page failures. The previous early window lacked UDP data, so
+availability cannot be compared. One window with a 20-second cadence has blind
+spots and cannot show that new logic engaged, or identify a node, public IP or
+site experience.
+
+## Unreleased nested observation
+
+XUD-189 recorded an independent local demonstration on `v0.2.10` only. The
+outer fallback's private health reached its threshold while it still used the
+inner manual selection that failed, so this does not establish the actual
+anomaly's cause, and no nested fix is part of `v0.2.11`. Unstable candidates are
+not recorded.
 
 ## Other roadmap items
 

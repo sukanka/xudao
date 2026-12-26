@@ -1012,3 +1012,203 @@ depends_on = ["XUD-125", "XUD-128"]
 write_scopes = []
 acceptance = "Observe one ordinary homepage visibility run on the installed release without interacting with gates."
 result = "In the standard headless retest each site was visited once, both stopped at verification gates with no ordinary content, and each window observed only one protocol path, so node identity, cross-protocol consistency and a browsing benefit remain unestablished."
+
+[[tasks]]
+id = "XUD-146"
+title = "Inspect aggregate UDP evidence on the installed release"
+owner = "qa"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Take one passive aggregate snapshot of the installed release and compare it with the previous window without assuming traffic identity."
+result = "One follow-up snapshot matched the recorded group shape and, only under the same-process assumption, firstReplies rose by 116 while quicStalls, setupFailures, unansweredInitials and relayFailures stayed unchanged, so it is not a ten-minute window."
+
+[[tasks]]
+id = "XUD-150"
+title = "Measure a silent initial UDP setup on the released Hysteria2 path"
+owner = "qa"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Measure whether a silent uncached Hysteria2 setup can consume its timeout before a later independent flow uses the measured backup."
+result = "On v0.2.10 a loopback test showed a cold application UDP setup timing out after about ten seconds without forwarding the first datagram, and only a later independent new flow chose the backup, which rejected the target locally, so target receipt, same-flow success and a five-second cutoff are not established and v0.2.11 does not change that setup."
+
+[[tasks]]
+id = "XUD-153"
+title = "Assess the actual QUIC recovery gaps and evidence"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-146", "XUD-150"]
+write_scopes = []
+acceptance = "Compare the observed counters with the released code and the isolated setup and post-reply cases and approve or reject a narrow next step."
+result = "Independent assessment substantiated the ten-second setup gap, approved only a controlled feasibility check for one sequential alternative and rejected a fixed five-second cutoff, with no site or latency claim."
+
+[[tasks]]
+id = "XUD-154"
+title = "Design a single bounded pre-forward Hysteria2 UDP setup alternative"
+owner = "architect"
+status = "done"
+depends_on = ["XUD-150"]
+write_scopes = []
+acceptance = "Decide whether one eligible Linux application UDP flow can use a measured backup before delivering its original first datagram."
+result = "The unimplemented design would allow one optional sequential alternative only after a genuine ten-second Hysteria2 setup timeout in the identified QUIC connect phase, before authentication, on the same tracked flow with the original deadline and no reroute after success."
+
+[[tasks]]
+id = "XUD-158"
+title = "Assess the QUIC stall rollover evidence and minimum safe correction"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-153"]
+write_scopes = []
+acceptance = "Reconcile the controlled rollover evidence with the released code and define the minimum safe correction and its misses."
+result = "Independent review confirmed one stall on the first controlled schedule and none on the extra-send schedule and accepted only a bounded single-successor retention that can still miss other schedules."
+
+[[tasks]]
+id = "XUD-160"
+title = "Keep a qualifying set of QUIC stall samples across an expired first send"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-158"]
+write_scopes = ["crates/xudao-proxy/src/udp.rs"]
+acceptance = "Retain one bounded latest qualifying successor so a qualifying stall survives expiry of the first sample."
+result = "The candidate changes only the shared QUIC post-reply observer to keep one bounded latest qualifying successor while send spacing stays at least 200 ms and the span stays under 4 s, with armed deadlines, at most one stall per session and no migration or replay unchanged."
+
+[[tasks]]
+id = "XUD-161"
+title = "Establish a timestamped baseline for the two observed schedules"
+owner = "qa"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Repeat both observed schedules with timestamped local traces and record the resulting routes."
+result = "Timestamped local traces reproduced one stall and a fresh backup flow on the first schedule and no stall with a fresh primary flow on the extra-send schedule, with syscall times that are not wire captures."
+
+[[tasks]]
+id = "XUD-162"
+title = "Validate both-expired and nonqualifying QUIC sampling controls"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-161"]
+write_scopes = []
+acceptance = "Repeat the both-expired series and a deliberately nonqualifying short-span control on the release and the candidate."
+result = "The corrected both-expired series produced one event on the candidate and none on the release, while the short-span control stayed silent on both, isolating the sample retained across the first expiry."
+
+[[tasks]]
+id = "XUD-163"
+title = "Check the final observer diff and existing workspace tests"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-160"]
+write_scopes = []
+acceptance = "Run the existing locked offline gates and confirm the candidate changes only the UDP observer."
+result = "The exact candidate changed one production file and passed formatting, warnings-denied Clippy and the existing suites with 1,775 distinct Rust passes, zero failures, 45 ignored and 39 Python checks."
+
+[[tasks]]
+id = "XUD-164"
+title = "Replay extra-send and suffix control on the optimized observer build"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-160", "XUD-161"]
+write_scopes = []
+acceptance = "Replay both schedules on the optimized candidate and record the resulting routes and counters."
+result = "On the optimized candidate both the suffix and extra-send schedules reported once and a later independent flow used the backup, with expected datagram lengths, no other failure events and one run per condition."
+
+[[tasks]]
+id = "XUD-165"
+title = "Check QUIC rollover semantics and shared-platform scope independently"
+owner = "architect"
+status = "done"
+depends_on = ["XUD-160"]
+write_scopes = []
+acceptance = "Review the candidate against the accepted single-successor design and record remaining limits."
+result = "Static review found constant work, no early report or lost armed deadline, unchanged reset and deduplication behavior and at most one stall per session without migration, while noting the bounded sample limit and the shared Linux and Android scope."
+
+[[tasks]]
+id = "XUD-166"
+title = "Independently accept the bounded UDP stall correction"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-158", "XUD-160", "XUD-161", "XUD-162", "XUD-163", "XUD-164", "XUD-165"]
+write_scopes = []
+acceptance = "Independently verify the exact candidate against both schedule pairs, the two-expiry case and a negative control."
+result = "The integrator approved version preparation after H2 and H3 rose from zero to one stall per run, with H1 unchanged at one and H4 unchanged at zero."
+
+[[tasks]]
+id = "XUD-167"
+title = "Prepare v0.2.11 metadata on the verified observer correction"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-166"]
+write_scopes = ["Cargo.toml", "Cargo.lock", "android/app/build.gradle.kts", "packaging/arch/PKGBUILD"]
+acceptance = "Prepare only the version metadata update on the accepted candidate."
+result = "Release-only aa0b2c4 updated exactly four metadata files to 0.2.11, all 13 internal packages, Arch 0.2.11-1 and Android version code 10, with no dependency change and no nested routing change."
+
+[[tasks]]
+id = "XUD-168"
+title = "Run the existing release-tip gates on v0.2.11"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-167", "XUD-163"]
+write_scopes = []
+acceptance = "Run the existing gates on the exact release tip and confirm the delta from the accepted candidate."
+result = "The release tip differs from the accepted candidate by only the four version files and passed formatting, warnings-denied Clippy and the existing suites with 1,775 distinct Rust passes, zero failures, 45 ignored, 39 Python checks and 19 manifest fixtures, with no privileged run."
+
+[[tasks]]
+id = "XUD-169"
+title = "Verify the official product release and integrate locally"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-166", "XUD-167", "XUD-168"]
+write_scopes = ["crates/xudao-proxy/src/udp.rs", "Cargo.toml", "Cargo.lock", "android/app/build.gradle.kts", "packaging/arch/PKGBUILD"]
+acceptance = "Verify the exact release head, publish the approved product and integrate it locally without private history."
+result = "Published aa0b2c4 as v0.2.11 after the candidate checks passed, with all six candidate and master workflows succeeding on the first attempt and all nine assets matching, and integrated the product into local master at 2acecb32."
+
+[[tasks]]
+id = "XUD-170"
+title = "Verify current rollback media without changing service state"
+owner = "dev"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Check the installed package, rollback media and protected backups read-only before the upgrade."
+result = "Read-only checks confirmed the installed package and an active service, and verified the rollback package, its manifest and the protected backups before the upgrade."
+
+[[tasks]]
+id = "XUD-171"
+title = "Preflight and deploy only the official Arch release after approval"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-166", "XUD-167", "XUD-168", "XUD-170", "XUD-186"]
+write_scopes = []
+acceptance = "Preflight the approved package and deploy it with one package transaction and one requested restart."
+result = "One package transaction upgraded only the local Arch package to 0.2.11-1 with a single requested restart, verified all 25 new package files intact, and kept configuration, manual and fixed selections, both capture paths and dual-stack routes with no automatic restart."
+
+[[tasks]]
+id = "XUD-172"
+title = "Observe the early selection window on the installed v0.2.11 release"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-168", "XUD-170", "XUD-186"]
+write_scopes = []
+acceptance = "Compare one early passive window on the installed release with the earlier windows and state what its changes can and cannot show."
+result = "One early window starting 1 minute 51 seconds after restart on the installed release collected 31 rounds at 20-second intervals over 600.01 s, showing 4 changes in the shape-matched unpinned browsing candidate and 9 across the 11 URLTest groups against 1 and 6 on v0.2.10, with unchanged membership and fixed choices, firstReplies up by 43, one stall and one unanswered counter up by 1, no setup or relay delta, no queue drops and no outer-fallback threshold proof."
+
+[[tasks]]
+id = "XUD-186"
+title = "Prepare a single-destination local transport using only the declared backup"
+owner = "dev"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Operate a temporary fixed-target local transport for the release checks using only the declared backup and remove it afterwards."
+result = "A temporary loopback-only transport matched the configured fallback to the declared backup with no direct rule or global effect, kept credentials out of arguments and logs, and was removed after use while the main service stayed unchanged."
+
+[[tasks]]
+id = "XUD-189"
+title = "Verify explicit selection at first failure, threshold and recovery"
+owner = "qa"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "In a controlled local demonstration check which path the outer fallback uses while its private health fails."
+result = "In a controlled v0.2.10 local demonstration the outer fallback's private health reached its threshold while it still used the inner manual selection that failed, and no nested fix is included in v0.2.11."
