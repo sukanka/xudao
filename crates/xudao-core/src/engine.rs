@@ -2559,7 +2559,9 @@ impl EngineState {
 
     /// On a successful provider publication, drop the saved automatic winner
     /// only when its full definition changed and a measured same-source sibling
-    /// survived. This preserves ordinary missed-probe tolerance everywhere else.
+    /// survived. A stable group may now be backed by several unchanged eager
+    /// sources, but only members owned by the replaced provider can witness;
+    /// this preserves ordinary missed-probe tolerance everywhere else.
     fn drop_replaced_winner(
         &self,
         previous: &EngineState,
@@ -2620,10 +2622,9 @@ impl EngineState {
             || !old_plan.targets.is_empty()
             || !plan.overrides.is_empty()
             || !old_plan.overrides.is_empty()
-            || plan.shared_providers.len() != 1
-            || old_plan.shared_providers.len() != 1
+            || plan.shared_providers.is_empty()
+            || plan.shared_providers != old_plan.shared_providers
             || !plan.shared_providers.contains(provider)
-            || !old_plan.shared_providers.contains(provider)
         {
             return;
         }
@@ -2669,6 +2670,23 @@ impl EngineState {
         // and the ordered witness search.
         if group.members != old_group.members {
             return;
+        }
+        // Multiple sources are admitted only while every directly listed
+        // member keeps its provider ownership; a re-owned group cannot expose
+        // a stale winner with a sibling witness from the wrong source.
+        for member in &group.members {
+            let Some((member_canonical, _)) = self.find_outbound(member) else {
+                return;
+            };
+            let Some((old_canonical, _)) = previous.find_outbound(member) else {
+                return;
+            };
+            if member_canonical != old_canonical
+                || self.provider_nodes.get(member_canonical)
+                    != previous.provider_nodes.get(member_canonical)
+            {
+                return;
+            }
         }
         let health = self.group_health_view(name, group);
         for member in &group.members {
