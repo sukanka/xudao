@@ -320,6 +320,90 @@ impl EngineState {
         })
     }
 
+    /// Whether a live TCP confirmation recorded after the winner's latest UDP
+    /// failure keeps that winner for a new first hop instead of aligning it to
+    /// the exact leaf it failed over from. The planner has already proposed a
+    /// qualified direct candidate; this only vetoes the alignment for the first
+    /// ordinary unpinned direct-proxy application decision.
+    fn confirmed_peer_supersedes_alignment(
+        &self,
+        name: &str,
+        group: &ProxyGroup,
+        selected: &Selections,
+        winner: &str,
+        planned: &Candidate<'_>,
+        health: HealthView<'_>,
+    ) -> bool {
+        let Some(plan) = health.group else {
+            return false;
+        };
+        if !self.ordinary_daemon()
+            || !plan.scoped_backup
+            || selected.fixed(name).is_some()
+            || planned.verified
+        {
+            return false;
+        }
+        let Some(preference) = plan.tcp_preference.load_full() else {
+            return false;
+        };
+        if !preference
+            .active_member(self, group, health, selected)
+            .is_some_and(|active| active.eq_ignore_ascii_case(winner))
+        {
+            return false;
+        }
+        let Some((winner_name, winner_leaf)) = self.find_runtime(winner) else {
+            return false;
+        };
+        if winner_name.eq_ignore_ascii_case(planned.name) {
+            return false;
+        }
+        let (failures, delay) = self
+            .outbound_observations(winner_name, health)
+            .status(winner_name);
+        if failures != 0 || !delay.is_some_and(|delay| delay > 0) {
+            return false;
+        }
+        let Some(udp) = winner_leaf.udp.as_ref() else {
+            return false;
+        };
+        let now = self.udp_now();
+        if !udp.repeatedly_failing(now) {
+            return false;
+        }
+        let last_failure = udp.last_failure.load(Ordering::Relaxed);
+        let Some(failed) =
+            preference.confirmed_recent_failure(group, winner, self.shared.udp_epoch, last_failure)
+        else {
+            return false;
+        };
+        let Some((failed_name, _)) = self.find_outbound(failed) else {
+            return false;
+        };
+        if !failed_name.eq_ignore_ascii_case(planned.name) {
+            return false;
+        }
+        let Some(peer) = planned.leaf.udp.as_ref() else {
+            return false;
+        };
+        if peer.baseline(now).1 || peer.status(now) != (Availability::Ready, false) {
+            return false;
+        }
+        // Final concurrency boundary: the compared confirmation must still occupy
+        // the slot and no newer UDP failure may have superseded its timestamp.
+        if udp.last_failure.load(Ordering::Relaxed) != last_failure {
+            return false;
+        }
+        let Some(current) = plan.tcp_preference.load_full() else {
+            return false;
+        };
+        if !Arc::ptr_eq(&preference, &current) {
+            return false;
+        }
+        self.secondary_generation_current(selected)
+    }
+
     /// Check the actual application UDP winner without activating probes, taking
     /// a rotation, or publishing a preference that could outlive the cooldown.
     pub(super) fn udp_alternative<'a>(
@@ -356,6 +440,12 @@ impl EngineState {
             || !self.permits_tcp_alternative(&next.leaf.proxy)
             || self.outbound_health(next.name, health).0 >= health.max_failed_times
         {
+            return None;
+        }
+        // Keep the just-confirmed winner for a new first hop when its UDP faults
+        // predate the confirmation and the peer has no positive UDP evidence.
+        // Actual UDP selection is unchanged.
+        if self.confirmed_peer_supersedes_alignment(name, group, selected, winner, &next, health) {
             return None;
         }
         group

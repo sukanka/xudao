@@ -362,6 +362,11 @@ pub(crate) struct SharedState {
     health_task_peak: std::sync::atomic::AtomicUsize,
 }
 
+struct RetainedHealth {
+    outbounds: BTreeSet<String>,
+    changed_provider: Option<String>,
+}
+
 impl SharedState {
     fn new() -> Self {
         Self {
@@ -414,23 +419,52 @@ impl SharedState {
     }
 
     /// Drop runtime health state for proxies and groups that no longer exist.
-    fn retain_health(&self, state: &EngineState, previous: &EngineState) {
+    fn retain_health(
+        &self,
+        state: &EngineState,
+        previous: &EngineState,
+        track_provider: bool,
+    ) -> RetainedHealth {
         let mut outbounds = BTreeSet::new();
+        let mut changed_provider = None;
+        let mut ambiguous = false;
         for (name, config) in &state.config.outbounds {
-            if previous.config.outbounds.get(name) == Some(config) {
-                outbounds.insert(name.clone());
-                // Copy at publication. Late feedback stays on the retired snapshot.
-                if let Some(next) = state.outbounds.get(name).and_then(|leaf| leaf.udp.as_ref())
-                    && let Some(old) = previous
-                        .outbounds
-                        .get(name)
-                        .and_then(|leaf| leaf.udp.as_ref())
-                {
-                    next.inherit(old);
+            match previous.config.outbounds.get(name) {
+                Some(old) if old == config => {
+                    outbounds.insert(name.clone());
+                    // Copy at publication. Late feedback stays on the retired snapshot.
+                    if let Some(next) = state.outbounds.get(name).and_then(|leaf| leaf.udp.as_ref())
+                        && let Some(old) = previous
+                            .outbounds
+                            .get(name)
+                            .and_then(|leaf| leaf.udp.as_ref())
+                    {
+                        next.inherit(old);
+                    }
                 }
+                Some(_) if track_provider => {
+                    match (
+                        state.provider_nodes.get(name),
+                        previous.provider_nodes.get(name),
+                    ) {
+                        (Some(new_owner), Some(old_owner)) if new_owner == old_owner => {
+                            match &changed_provider {
+                                Some(owner) if owner != new_owner => ambiguous = true,
+                                Some(_) => {}
+                                None => changed_provider = Some(new_owner.clone()),
+                            }
+                        }
+                        _ => ambiguous = true,
+                    }
+                }
+                _ => {}
             }
         }
         self.health.retain(&outbounds, &state.groups);
+        RetainedHealth {
+            outbounds,
+            changed_provider: if ambiguous { None } else { changed_provider },
+        }
     }
 }
 
@@ -1129,9 +1163,15 @@ impl RunningGeneration {
             // callers have fenced writes to the retiring generation.
             state.initialize_groups(&current.group_selection.load());
         }
-        self.engine.shared.retain_health(state, current);
+        let retained =
+            self.engine
+                .shared
+                .retain_health(state, current, policy == ReloadPolicy::Provider);
         if policy == ReloadPolicy::Provider {
             state.inherit_provider_backups(current);
+            if let Some(provider) = retained.changed_provider.as_deref() {
+                state.drop_replaced_winner(current, &retained.outbounds, provider);
+            }
         }
         // Retire the old allocator only after all fallible checks and group work.
         // Provider and geo updates already share it, so handoff is a no-op there.
@@ -2515,6 +2555,146 @@ impl EngineState {
         self.group_selection
             .store(Arc::new(previous.for_groups(&self.groups)));
         self.shared.update_group_counters(&self.groups);
+    }
+
+    /// On a successful provider publication, drop the saved automatic winner
+    /// only when its full definition changed and a measured same-source sibling
+    /// survived. This preserves ordinary missed-probe tolerance everywhere else.
+    fn drop_replaced_winner(
+        &self,
+        previous: &EngineState,
+        retained: &BTreeSet<String>,
+        provider: &str,
+    ) {
+        if !self.ordinary_daemon() || !previous.ordinary_daemon() {
+            return;
+        }
+        let Some(plan) = self.provider_health.get(provider) else {
+            return;
+        };
+        let Some(old_plan) = previous.provider_health.get(provider) else {
+            return;
+        };
+        if plan.settings != old_plan.settings || plan.settings.lazy {
+            return;
+        }
+        for name in &plan.url_test_groups {
+            self.reconcile_replaced_winner(previous, retained, provider, name);
+        }
+    }
+
+    fn reconcile_replaced_winner(
+        &self,
+        previous: &EngineState,
+        retained: &BTreeSet<String>,
+        provider: &str,
+        name: &str,
+    ) {
+        let Some(group) = self.groups.get(name) else {
+            return;
+        };
+        let Some(old_group) = previous.groups.get(name) else {
+            return;
+        };
+        if group.kind != GroupKind::UrlTest
+            || old_group.kind != GroupKind::UrlTest
+            || group.members.len() != old_group.members.len()
+        {
+            return;
+        }
+        let max_failed_times = group_max_failed_times(group);
+        if max_failed_times <= 1 || max_failed_times != group_max_failed_times(old_group) {
+            return;
+        }
+        let Some(plan) = self.group_health.get(name) else {
+            return;
+        };
+        let Some(old_plan) = previous.group_health.get(name) else {
+            return;
+        };
+        if !plan.scoped_backup
+            || !old_plan.scoped_backup
+            || plan.settings != old_plan.settings
+            || plan.settings.lazy
+            || !plan.targets.is_empty()
+            || !old_plan.targets.is_empty()
+            || !plan.overrides.is_empty()
+            || !old_plan.overrides.is_empty()
+            || plan.shared_providers.len() != 1
+            || old_plan.shared_providers.len() != 1
+            || !plan.shared_providers.contains(provider)
+            || !old_plan.shared_providers.contains(provider)
+        {
+            return;
+        }
+        let selected = self.group_selection.load();
+        let old_selected = previous.group_selection.load();
+        if selected.fixed(name).is_some() || old_selected.fixed(name).is_some() {
+            return;
+        }
+        // The retained set already compared definitions. Resolve the saved
+        // identity once, allowing only the spelling case retained across the
+        // earlier publication.
+        let Some((index, saved, winner)) = self
+            .shared
+            .health
+            .selected_alias_indexed(name, &group.members)
+        else {
+            return;
+        };
+        let Some(old_member) = old_group.members.get(index) else {
+            return;
+        };
+        if old_member != winner {
+            return;
+        }
+        let Some((canonical, _)) = self.find_outbound(winner) else {
+            return;
+        };
+        if !self.config.outbounds.contains_key(canonical)
+            || !previous.config.outbounds.contains_key(canonical)
+            || retained.contains(canonical)
+        {
+            return;
+        }
+        if !previous
+            .find_outbound(old_member)
+            .is_some_and(|(old, _)| old == canonical)
+            || self.provider_nodes.get(canonical).map(String::as_str) != Some(provider)
+            || previous.provider_nodes.get(canonical).map(String::as_str) != Some(provider)
+        {
+            return;
+        }
+        // Only a confirmed replaced winner reaches the full membership check
+        // and the ordered witness search.
+        if group.members != old_group.members {
+            return;
+        }
+        let health = self.group_health_view(name, group);
+        for member in &group.members {
+            let Some((member, _)) = self.find_outbound(member) else {
+                continue;
+            };
+            if member == canonical
+                || !retained.contains(member)
+                || self.provider_nodes.get(member).map(String::as_str) != Some(provider)
+                || previous.provider_nodes.get(member).map(String::as_str) != Some(provider)
+            {
+                continue;
+            }
+            let (failures, delay, rank) = self
+                .outbound_observations(member, health)
+                .routing_status(member);
+            if failures == 0
+                && delay.is_some_and(|delay| delay > 0)
+                && rank.is_some_and(|rank| rank > 0 && rank != u32::MAX)
+            {
+                self.shared
+                    .health
+                    .remove_selected_if(name, saved.as_str(), Some(index));
+                break;
+            }
+        }
     }
 
     fn cache_direct_selectors(&mut self) {

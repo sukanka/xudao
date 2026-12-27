@@ -245,6 +245,17 @@ impl HealthState {
         resolve_selected(selection, members).and_then(|index| members.get(index))
     }
 
+    /// Remove only the saved record that still matches the inspected one.
+    pub(crate) fn remove_selected_if(&self, group: &str, name: &str, index: Option<usize>) {
+        let mut selected = write_lock(&self.selected);
+        if selected
+            .get(group)
+            .is_some_and(|saved| saved.name.as_str() == name && saved.index == index)
+        {
+            selected.remove(group);
+        }
+    }
+
     /// The saved automatic winner through its recorded index and original
     /// name. Contention, a missing index and a name mismatch are rejected;
     /// this never falls back to a linear search.
@@ -258,6 +269,23 @@ impl HealthState {
         let index = selection.index?;
         let member = members.get(index)?;
         (member.as_str() == selection.name.as_str()).then_some((index, member))
+    }
+
+    /// Publication-only saved identity that also permits a retained spelling
+    /// case difference. Returns the original spelling, corrected index and the
+    /// current member spelling at that index.
+    pub(crate) fn selected_alias_indexed<'a>(
+        &self,
+        group: &str,
+        members: &'a [String],
+    ) -> Option<(usize, String, &'a String)> {
+        let selected = self.selected.try_read().ok()?;
+        let selection = selected.get(group)?;
+        let index = selection.index?;
+        let member = members.get(index)?;
+        member
+            .eq_ignore_ascii_case(selection.name.as_str())
+            .then(|| (index, selection.name.clone(), member))
     }
 
     /// Carry forward group-specific observations for surviving probe targets.

@@ -55,6 +55,29 @@ impl Preference {
         }
         Some(group.members.get(self.failed_member)?.as_str())
     }
+
+    /// The exact recent failed peer this confirmation still avoids, but only
+    /// when the confirmation was recorded strictly after the leaf's latest UDP
+    /// failure on the shared monotonic UDP epoch in whole milliseconds. Equal,
+    /// missing or newer-failure evidence keeps the original behavior.
+    pub(super) fn confirmed_recent_failure<'a>(
+        &self,
+        group: &'a ProxyGroup,
+        primary: &str,
+        udp_epoch: Instant,
+        last_failure_ms: i64,
+    ) -> Option<&'a str> {
+        let confirmed_ms = i64::try_from(
+            self.confirmed_at
+                .saturating_duration_since(udp_epoch)
+                .as_millis(),
+        )
+        .ok()?;
+        if last_failure_ms < 0 || confirmed_ms <= last_failure_ms {
+            return None;
+        }
+        self.recent_failure(group, primary)
+    }
 }
 
 /// Use the configured spelling for the dashboard. Both routing paths still
@@ -169,7 +192,16 @@ impl<'a> Retry<'a> {
             .then_some(active)
     }
 
+    /// The single allowed retry after a real first-hop failure. Only here may a
+    /// measured runner-up replace an original retry whose canonical definition
+    /// duplicates the failed first hop.
     fn backup(&self, primary: &str) -> Option<Backup<'a>> {
+        self.ranked_backup(primary, true)
+    }
+
+    /// One ranking pass. `distinct` is false only for the silent Hysteria2
+    /// guard, which must keep the original order.
+    fn ranked_backup(&self, primary: &str, distinct: bool) -> Option<Backup<'a>> {
         // A saved HTTP winner can outlive changes to the group in another snapshot.
         let failed_member = self
             .group
@@ -202,23 +234,76 @@ impl<'a> Retry<'a> {
                 .is_some()
         });
         let preferred = active.and_then(|p| candidate(p.member));
-        let (member, name, outbound, _) = preferred.or_else(|| {
-            let mut candidates = (0..self.group.members.len()).filter_map(candidate);
-            match self.group.kind {
-                GroupKind::Fallback => candidates.next(),
+        // The distinct runner-up is limited to the real retry of an ordinary
+        // daemon's pinned-free direct-proxy URLTest with at least three members
+        // and no active confirmation. An inactive pin still counts as a pin.
+        let distinct = distinct
+            && active.is_none()
+            && self.group.kind == GroupKind::UrlTest
+            && self.group.members.len() >= 3
+            && self.state.ordinary_daemon()
+            && health.group.is_some_and(|plan| plan.scoped_backup)
+            && selected.fixed(self.name).is_none();
+        let reused = preferred.is_some();
+        let ranked = match preferred {
+            Some(preferred) => preferred,
+            None => match self.group.kind {
+                GroupKind::Fallback => {
+                    (0..self.group.members.len()).filter_map(candidate).next()?
+                }
                 GroupKind::UrlTest => {
                     let recent = active.and_then(|p| p.recent_failure(self.group, primary));
-                    candidates.min_by_key(|(_, name, _, delay)| match delay {
-                        None => RetryRank::Unmeasured,
-                        Some(_) if recent.is_some_and(|leaf| leaf.eq_ignore_ascii_case(name)) => {
-                            RetryRank::RecentFailure
+                    // One pass keeps the first and second candidates in the
+                    // existing order, so no second member scan is needed.
+                    let mut best = None;
+                    let mut runner_up = None;
+                    for member in 0..self.group.members.len() {
+                        let Some(candidate) = candidate(member) else {
+                            continue;
+                        };
+                        let key = match candidate.3 {
+                            None => RetryRank::Unmeasured,
+                            Some(_)
+                                if recent
+                                    .is_some_and(|leaf| leaf.eq_ignore_ascii_case(candidate.1)) =>
+                            {
+                                RetryRank::RecentFailure
+                            }
+                            Some(ms) => RetryRank::Measured(ms),
+                        };
+                        if best.as_ref().is_none_or(|(best_key, _)| key < *best_key) {
+                            if distinct {
+                                runner_up = best.take();
+                            }
+                            best = Some((key, candidate));
+                        } else if distinct
+                            && runner_up
+                                .as_ref()
+                                .is_none_or(|(runner_key, _)| key < *runner_key)
+                        {
+                            runner_up = Some((key, candidate));
                         }
-                        Some(ms) => RetryRank::Measured(*ms),
-                    })
+                    }
+                    let (_, best) = best?;
+                    // Only two positively measured candidates may substitute,
+                    // and only when the runner-up's canonical definition
+                    // differs from an original retry that duplicates the hop.
+                    match runner_up {
+                        Some((_, runner))
+                            if distinct
+                                && best.3.is_some_and(|ms| ms > 0)
+                                && runner.3.is_some_and(|ms| ms > 0)
+                                && self.distinct_runner_up(primary, best.1, runner.1) =>
+                        {
+                            runner
+                        }
+                        _ => best,
+                    }
                 }
-                _ => None,
-            }
-        })?;
+                _ => return None,
+            },
+        };
+        let (member, name, outbound, _) = ranked;
         let _active = self.current()?;
         Some(Backup {
             name,
@@ -226,14 +311,29 @@ impl<'a> Retry<'a> {
             member,
             failed_member,
             previous,
-            reused: preferred.is_some(),
+            reused,
         })
+    }
+
+    /// Whether the runner-up's canonical definition differs from an original
+    /// retry that duplicates the actual failed first hop. Three keyed lookups
+    /// and two structural comparisons on the immutable snapshot.
+    fn distinct_runner_up(&self, primary: &str, best: &str, runner_up: &str) -> bool {
+        let outbounds = &self.state.config.outbounds;
+        let (Some(first), Some(chosen), Some(runner)) = (
+            outbounds.get(primary),
+            outbounds.get(best),
+            outbounds.get(runner_up),
+        ) else {
+            return false;
+        };
+        first == chosen && chosen != runner
     }
 
     /// The ordinary ordered backup, only when it also has a current successful
     /// measurement. Deferring a live primary needs a measured healthy exit.
     fn measured_backup(&self, primary: &str) -> Option<Backup<'a>> {
-        let backup = self.backup(primary)?;
+        let backup = self.ranked_backup(primary, false)?;
         let health = self.state.group_health_view(self.name, self.group);
         let measured = self
             .state
