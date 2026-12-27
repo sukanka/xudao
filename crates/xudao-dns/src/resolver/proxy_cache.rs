@@ -1,0 +1,216 @@
+use std::collections::{BTreeMap, HashMap};
+use std::net::IpAddr;
+use std::sync::Mutex;
+use std::time::Instant;
+
+use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+use hickory_proto::rr::{DNSClass, Name, RecordType};
+
+use super::answer_address;
+
+/// Bound the dedicated proxy-server cache independently of the ordinary DNS
+/// response cache. A full cache evicts its oldest entry; it never refuses a new
+/// name because an earlier entry has a long remaining lifetime.
+pub(super) const MAX_PROXY_CACHE_ENTRIES: usize = 256;
+/// Caching a response with more addresses is pointless for a proxy endpoint and
+/// must not truncate the actual answer returned to the caller.
+pub(super) const MAX_PROXY_CACHE_ADDRESSES: usize = 16;
+/// A short outage should keep a healthy named proxy usable, without extending
+/// the authoritative TTL. An upstream TTL above this is capped, never raised.
+pub(super) const MAX_PROXY_CACHE_TTL_SECS: u32 = 60;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct ProxyCacheKey {
+    name: Name,
+    qtype: u16,
+    set_id: u64,
+}
+
+impl ProxyCacheKey {
+    pub(super) fn new(mut name: Name, qtype: RecordType, set_id: u64) -> Self {
+        // Hickory's Name equality and hashing already handle ASCII case and
+        // label boundaries. Keep the parsed labels instead of formatting them
+        // through a display form that can fold escaped and unescaped dots.
+        name.set_fqdn(true);
+        Self {
+            name,
+            qtype: u16::from(qtype),
+            set_id,
+        }
+    }
+}
+
+struct Entry {
+    addresses: Vec<IpAddr>,
+    expires: Instant,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct State {
+    entries: HashMap<ProxyCacheKey, Entry>,
+    order: BTreeMap<u64, ProxyCacheKey>,
+    next_seq: u64,
+}
+
+/// Positive-only cache for the dedicated proxy-server resolution path.
+///
+/// It is deliberately not a second response cache: it stores validated address
+/// lists for one `(question, qtype, nameserver set)` only, preserves answer
+/// order, expires on the original TTL, and is cleared by the ordinary cache
+/// flush. Construction from a new resolver starts empty.
+pub(super) struct ProxyCache {
+    capacity: usize,
+    state: Mutex<State>,
+}
+
+impl ProxyCache {
+    pub(super) fn new(cache_size: usize) -> Self {
+        Self {
+            capacity: cache_size.min(MAX_PROXY_CACHE_ENTRIES),
+            state: Mutex::default(),
+        }
+    }
+
+    pub(super) fn enabled(&self) -> bool {
+        self.capacity > 0
+    }
+
+    pub(super) fn get(&self, key: &ProxyCacheKey) -> Option<Vec<IpAddr>> {
+        if !self.enabled() {
+            return None;
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = state.entries.get(key)?;
+        if entry.expires <= Instant::now() {
+            let seq = entry.seq;
+            state.entries.remove(key);
+            state.order.remove(&seq);
+            return None;
+        }
+        Some(entry.addresses.clone())
+    }
+
+    pub(super) fn insert(&self, key: ProxyCacheKey, addresses: &[IpAddr], expires: Instant) {
+        if !self.enabled() || addresses.is_empty() {
+            return;
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(old) = state.entries.remove(&key) {
+            state.order.remove(&old.seq);
+        }
+        while state.entries.len() >= self.capacity {
+            let Some((_, oldest)) = state.order.pop_first() else {
+                break;
+            };
+            state.entries.remove(&oldest);
+        }
+        let seq = state.next_seq;
+        state.next_seq = state.next_seq.wrapping_add(1);
+        state.order.insert(seq, key.clone());
+        state.entries.insert(
+            key,
+            Entry {
+                addresses: addresses.to_vec(),
+                expires,
+                seq,
+            },
+        );
+    }
+
+    pub(super) fn clear(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.entries.clear();
+        state.order.clear();
+        state.next_seq = 0;
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .len()
+    }
+}
+
+/// Validate one complete ordinary positive answer for the proxy-server path
+/// and return its cache lifetime in seconds.
+///
+/// The caller has already extracted `addresses` once. Equal answer and address
+/// counts prove the extraction did not skip another record type. Every answer
+/// must still belong to one IN-class owner matching the echoed single question.
+/// CNAME, mixed, malformed, truncated, negative and zero-TTL answers are not
+/// cacheable. The shortest answer TTL is capped at [`MAX_PROXY_CACHE_TTL_SECS`];
+/// entries never refresh or go stale.
+pub(super) fn cacheable_ttl(
+    request: &Message,
+    response: &Message,
+    addresses: &[IpAddr],
+) -> Option<u32> {
+    if request.metadata.message_type != MessageType::Query
+        || request.metadata.op_code != OpCode::Query
+    {
+        return None;
+    }
+    let [query] = request.queries.as_slice() else {
+        return None;
+    };
+    if query.query_class != DNSClass::IN
+        || !matches!(query.query_type, RecordType::A | RecordType::AAAA)
+    {
+        return None;
+    }
+    if response.metadata.id != request.metadata.id
+        || response.metadata.message_type != MessageType::Response
+        || response.metadata.op_code != OpCode::Query
+        || response.metadata.truncation
+        || response.metadata.response_code != ResponseCode::NoError
+    {
+        return None;
+    }
+    let [echo] = response.queries.as_slice() else {
+        return None;
+    };
+    if echo.query_class != DNSClass::IN
+        || echo.query_type != query.query_type
+        || !echo.name().eq_ignore_root(query.name())
+    {
+        return None;
+    }
+    if response.answers.is_empty()
+        || response.answers.len() > MAX_PROXY_CACHE_ADDRESSES
+        || addresses.len() != response.answers.len()
+    {
+        return None;
+    }
+    let mut ttl = u32::MAX;
+    for record in &response.answers {
+        if record.dns_class != DNSClass::IN
+            || !record.name.eq_ignore_root(query.name())
+            || record.ttl == 0
+            // RFC 2181 section 8 treats a TTL with the high bit set as zero.
+            // Hickory exposes the raw u32, so reject it instead of caching it
+            // as the 60-second cap.
+            || record.ttl > i32::MAX as u32
+            || answer_address(record, query.query_type).is_none()
+        {
+            return None;
+        }
+        ttl = ttl.min(record.ttl);
+    }
+    Some(ttl.min(MAX_PROXY_CACHE_TTL_SECS))
+}
+
+#[cfg(test)]
+mod tests;
