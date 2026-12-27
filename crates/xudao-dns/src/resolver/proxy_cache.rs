@@ -64,6 +64,51 @@ struct State {
     inflight: HashMap<ProxyCacheKey, Arc<InFlight>>,
 }
 
+impl State {
+    fn get_fresh(&mut self, key: &ProxyCacheKey, now: Instant) -> Option<Vec<IpAddr>> {
+        let entry = self.entries.get(key)?;
+        if entry.expires <= now {
+            let seq = entry.seq;
+            self.entries.remove(key);
+            self.order.remove(&seq);
+            return None;
+        }
+        Some(entry.addresses.clone())
+    }
+
+    fn store(
+        &mut self,
+        capacity: usize,
+        key: ProxyCacheKey,
+        addresses: &[IpAddr],
+        expires: Instant,
+    ) {
+        if expires <= Instant::now() {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&key) {
+            self.order.remove(&old.seq);
+        }
+        while self.entries.len() >= capacity {
+            let Some((_, oldest)) = self.order.pop_first() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.order.insert(seq, key.clone());
+        self.entries.insert(
+            key,
+            Entry {
+                addresses: addresses.to_vec(),
+                expires,
+                seq,
+            },
+        );
+    }
+}
+
 struct InFlight {
     key: ProxyCacheKey,
     deadline: TokioInstant,
@@ -91,10 +136,37 @@ pub(super) struct Owner<'a> {
 
 impl Owner<'_> {
     pub(super) fn complete(mut self, addresses: &[IpAddr], expires: Instant) {
-        self.cache
-            .insert(self.lease.key.clone(), addresses, expires);
+        let notify = {
+            let mut state = self
+                .cache
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current = state
+                .inflight
+                .get(&self.lease.key)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.lease));
+            let fresh = state.get_fresh(&self.lease.key, Instant::now());
+            // Publish only when no fresh answer exists and either this lease is
+            // still current or it was removed without a replacement (a flush).
+            // A replaced lease must never publish over or retire the new one.
+            if fresh.is_none() && (current || !state.inflight.contains_key(&self.lease.key)) {
+                state.store(
+                    self.cache.capacity,
+                    self.lease.key.clone(),
+                    addresses,
+                    expires,
+                );
+            }
+            if current {
+                state.inflight.remove(&self.lease.key);
+            }
+            self.lease.notify.clone()
+        };
         self.done = true;
-        self.cache.finish(&self.lease);
+        // Wake this lease's waiters even if it was already removed by a
+        // flush or superseded; pointer identity above protects newer state.
+        let _ = notify.send(true);
     }
 }
 
@@ -137,18 +209,12 @@ impl ProxyCache {
         if !self.enabled() {
             return Begin::Bypass;
         }
-        let now = Instant::now();
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = state.entries.get(&key) {
-            if entry.expires > now {
-                return Begin::Hit(entry.addresses.clone());
-            }
-            let seq = entry.seq;
-            state.entries.remove(&key);
-            state.order.remove(&seq);
+        if let Some(addresses) = state.get_fresh(&key, Instant::now()) {
+            return Begin::Hit(addresses);
         }
         if let Some(lease) = state.inflight.get(&key) {
             let deadline = lease.deadline;
@@ -162,6 +228,10 @@ impl ProxyCache {
                 }
                 return Begin::Bypass;
             }
+            // A live registration whose window or waiter budget is exhausted
+            // must not reopen a second window. Only its own completion or
+            // cancellation can free the key.
+            return Begin::Bypass;
         }
         if state.inflight.len() >= self.capacity {
             return Begin::Bypass;
@@ -209,17 +279,12 @@ impl ProxyCache {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = state.entries.get(key)?;
-        if entry.expires <= Instant::now() {
-            let seq = entry.seq;
-            state.entries.remove(key);
-            state.order.remove(&seq);
-            return None;
-        }
-        Some(entry.addresses.clone())
+        state.get_fresh(key, Instant::now())
     }
 
-    pub(super) fn insert(&self, key: ProxyCacheKey, addresses: &[IpAddr], expires: Instant) {
+    /// Publish an independent answer. A fresh entry for the same key always
+    /// wins; the caller still returns its own upstream answer.
+    pub(super) fn publish(&self, key: ProxyCacheKey, addresses: &[IpAddr], expires: Instant) {
         if !self.enabled() || addresses.is_empty() {
             return;
         }
@@ -227,26 +292,10 @@ impl ProxyCache {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(old) = state.entries.remove(&key) {
-            state.order.remove(&old.seq);
+        if state.get_fresh(&key, Instant::now()).is_some() {
+            return;
         }
-        while state.entries.len() >= self.capacity {
-            let Some((_, oldest)) = state.order.pop_first() else {
-                break;
-            };
-            state.entries.remove(&oldest);
-        }
-        let seq = state.next_seq;
-        state.next_seq = state.next_seq.wrapping_add(1);
-        state.order.insert(seq, key.clone());
-        state.entries.insert(
-            key,
-            Entry {
-                addresses: addresses.to_vec(),
-                expires,
-                seq,
-            },
-        );
+        state.store(self.capacity, key, addresses, expires);
     }
 
     pub(super) fn clear(&self) {

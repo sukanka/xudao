@@ -203,8 +203,9 @@ async fn early_completion_wakes_a_waiter_and_a_drop_cancels() {
 async fn sharing_uses_one_absolute_window_and_separate_keys() {
     let cache = ProxyCache::new(MAX_PROXY_CACHE_ENTRIES);
     let cache_key = key(NAME, 1);
-    let Begin::Owner(_owner) = cache.begin(cache_key.clone()) else {
-        panic!("expected owner");
+    let owner = match cache.begin(cache_key.clone()) {
+        Begin::Owner(owner) => owner,
+        _ => panic!("expected owner"),
     };
     let Begin::Wait {
         mut receiver,
@@ -220,6 +221,72 @@ async fn sharing_uses_one_absolute_window_and_separate_keys() {
         "the first registration's window is absolute"
     );
     assert!(cache.get(&cache_key).is_none());
+    assert!(matches!(cache.begin(cache_key.clone()), Begin::Bypass));
+    assert!(matches!(cache.begin(cache_key.clone()), Begin::Bypass));
+    drop(owner);
+    assert!(matches!(cache.begin(cache_key), Begin::Owner(_)));
+}
+
+#[tokio::test]
+async fn late_owner_cannot_replace_newer_answers_or_leases() {
+    let cache = ProxyCache::new(MAX_PROXY_CACHE_ENTRIES);
+    let cache_key = key(NAME, 1);
+    let Begin::Owner(owner) = cache.begin(cache_key.clone()) else {
+        panic!("expected owner");
+    };
+    cache.publish(
+        cache_key.clone(),
+        &[IpAddr::V4(OTHER)],
+        Instant::now() + Duration::from_secs(30),
+    );
+    owner.complete(
+        &[IpAddr::V4(ADDRESS)],
+        Instant::now() + Duration::from_secs(30),
+    );
+    assert_eq!(cache.get(&cache_key), Some(vec![IpAddr::V4(OTHER)]));
+
+    cache.clear();
+    let Begin::Owner(refill) = cache.begin(cache_key.clone()) else {
+        panic!("expected refill owner");
+    };
+    cache.clear();
+    refill.complete(
+        &[IpAddr::V4(ADDRESS)],
+        Instant::now() + Duration::from_secs(30),
+    );
+    assert_eq!(cache.get(&cache_key), Some(vec![IpAddr::V4(ADDRESS)]));
+
+    cache.clear();
+    let Begin::Owner(old) = cache.begin(cache_key.clone()) else {
+        panic!("expected old owner");
+    };
+    cache.clear();
+    let Begin::Owner(new) = cache.begin(cache_key.clone()) else {
+        panic!("expected new owner");
+    };
+    old.complete(
+        &[IpAddr::V4(ADDRESS)],
+        Instant::now() + Duration::from_secs(30),
+    );
+    assert!(cache.get(&cache_key).is_none());
+    assert!(matches!(cache.begin(cache_key), Begin::Wait { .. }));
+    drop(new);
+}
+
+#[tokio::test]
+async fn the_waiter_budget_bypasses_without_a_second_window() {
+    let cache = ProxyCache::new(MAX_PROXY_CACHE_ENTRIES);
+    let cache_key = key(NAME, 1);
+    let Begin::Owner(owner) = cache.begin(cache_key.clone()) else {
+        panic!("expected owner");
+    };
+    for _ in 0..MAX_SHARED_WAITERS {
+        assert!(matches!(cache.begin(cache_key.clone()), Begin::Wait { .. }));
+    }
+    assert!(matches!(cache.begin(cache_key.clone()), Begin::Bypass));
+    assert!(matches!(cache.begin(cache_key.clone()), Begin::Bypass));
+    drop(owner);
+    assert!(matches!(cache.begin(cache_key), Begin::Owner(_)));
 }
 
 #[tokio::test]
@@ -446,7 +513,7 @@ fn cacheable_ttl_requires_one_complete_positive_answer() {
 fn a_full_cache_evicts_oldest_and_zero_disables() {
     let cache = ProxyCache::new(MAX_PROXY_CACHE_ENTRIES);
     for index in 0..=MAX_PROXY_CACHE_ENTRIES {
-        cache.insert(
+        cache.publish(
             key(
                 &format!("node{index}.test."),
                 u64::try_from(index).expect("set"),
@@ -466,7 +533,7 @@ fn a_full_cache_evicts_oldest_and_zero_disables() {
             .is_some()
     );
     let disabled = ProxyCache::new(0);
-    disabled.insert(
+    disabled.publish(
         key(NAME, 1),
         &[IpAddr::V4(ADDRESS)],
         std::time::Instant::now() + Duration::from_secs(60),

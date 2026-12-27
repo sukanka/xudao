@@ -667,7 +667,6 @@ impl Resolver {
         qtypes: &[RecordType],
     ) -> Result<Vec<IpAddr>, DnsError> {
         let mut last_error = None;
-        let mut coalesced = false;
         for qtype in qtypes {
             let matching: Vec<_> = addresses
                 .iter()
@@ -701,9 +700,8 @@ impl Resolver {
                     .as_ref()
                     .map(|name| ProxyCacheKey::new(name.clone(), *qtype, set.id()));
                 let mut owner = None;
-                if !coalesced && *qtype == RecordType::A && set_index == 0 {
+                if *qtype == RecordType::A && set_index == 0 {
                     if let Some(key) = &key {
-                        coalesced = true;
                         match self.proxy_cache.begin(key.clone()) {
                             Begin::Hit(addresses) => return Ok(addresses),
                             Begin::Wait {
@@ -712,10 +710,7 @@ impl Resolver {
                             } => {
                                 // One absolute window from the first
                                 // registration; recheck exactly once.
-                                let _ = timeout_at(deadline, async move {
-                                    let _ = receiver.changed().await;
-                                })
-                                .await;
+                                let _ = timeout_at(deadline, receiver.changed()).await;
                                 if let Some(addresses) = self.proxy_cache.get(key) {
                                     return Ok(addresses);
                                 }
@@ -735,25 +730,22 @@ impl Resolver {
                 {
                     Ok((_, message)) => {
                         let addresses = extract_addresses(&message, *qtype);
-                        if let Some(owner) = owner {
-                            let received_at = Instant::now();
+                        let received_at = Instant::now();
+                        if let Some(key) = key {
                             if let Some(ttl) = cacheable_ttl(&request, &message, &addresses)
                                 && self.cache_addresses_are_real(&addresses)
                             {
-                                owner.complete(
-                                    &addresses,
-                                    received_at + Duration::from_secs(u64::from(ttl)),
-                                );
+                                let expires = received_at + Duration::from_secs(u64::from(ttl));
+                                if let Some(owner) = owner {
+                                    owner.complete(&addresses, expires);
+                                } else {
+                                    self.proxy_cache.publish(key, &addresses, expires);
+                                }
+                            } else {
+                                drop(owner);
                             }
-                        } else if let Some(key) = key
-                            && let Some(ttl) = cacheable_ttl(&request, &message, &addresses)
-                            && self.cache_addresses_are_real(&addresses)
-                        {
-                            self.proxy_cache.insert(
-                                key,
-                                &addresses,
-                                Instant::now() + Duration::from_secs(u64::from(ttl)),
-                            );
+                        } else {
+                            drop(owner);
                         }
                         #[cfg(target_os = "linux")]
                         if let Ok(alias) = (_original != host)
