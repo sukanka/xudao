@@ -2,7 +2,7 @@
 
 ## Current checkpoint · 2026-12-27
 
-Linux `v0.2.13` (`ecfcb36`, Arch `0.2.13-1`) is published, installed and serving.
+Linux `v0.2.14` (`8a8d09c`, Arch `0.2.14-1`) is published, installed and serving.
 The release is Latest with nine assets, all six official workflows succeeded on
 their first attempt, and the approved package was verified and installed with
 one controlled restart. Keep the [board](board.toml) and handoff local.
@@ -705,6 +705,74 @@ from its stored pin. None showed S, U on its pin or an unknown state. S's
 selection and membership and U's pin stayed unchanged. The earlier Git
 snapshots showed S. These observations cannot establish application egress, a
 persistent identity for C or a cause.
+
+## v0.2.14 corrections and verification
+
+With three independent health sources on `v0.2.13`, XUD-267 saw zero delay and
+empty history on F even when B or C delivered. XUD-273, XUD-279 and XUD-285
+(`3288e6e`, `84aa0ed`, `b9954e4`) use the public history of B or C only when one
+preview resolves that nested secondary. Ordinary and empty-member behavior stays
+intact without waking a lazy provider. XUD-288 approved this base. An earlier
+UDP UID check in XUD-282 failed once and passed on rerun. Its cause remains
+unknown.
+
+In XUD-291 all four endpoints agreed within each stage on the final candidate.
+A, B, C, B and A each delivered one HTTP 200 in sequence. After a provider
+failure, B showed `[3,4,0]` and F showed `[3,4,0,0]` about six seconds later.
+These were separate observations. A manual choice kept its aggregate delay and
+empty history.
+
+XUD-272 violated the static-only constraint by leaving one high-port simulator
+running with a local rejection rule. There was no evidence of a low-port send
+and no packet capture. This run is excluded from delivery evidence. In XUD-281
+on `v0.2.13`, A failed setup twice and B stalled after its first reply. C
+preceded B at equal delay. About 50 seconds after that reply, TCP chose B, which
+deliberately rejected the request. Direct C returned 200. At 64 seconds the
+group used C successfully.
+
+XUD-284 and XUD-294 (`91ae8f7`, `de8ff7c`) preserve the signed baseline and let
+only its original winner trigger a second pass. The exception requires a first
+ordinary Linux application URLTest containing only direct proxy members, no pin
+or active confirmation and a saved HTTP-live A cooling in the baseline. B must
+be measured, HTTP-live and the only member at its priority with a positive
+baseline reply, out of application cooldown but unverified after a later
+failure. A permitted, ready, measured C from the same pass can then win on lower
+raw delay or earlier order at equal delay. An already authorized reselection
+can use this order. No probe, retry or migration was added.
+
+XUD-297 confirmed the second-pass guard. On `de8ff7c`, XUD-292 delivered once
+via C, C and A at about 50, 64 and 74 seconds after B's reply. One UDP run
+established direction only. Ambiguous associations were dropped in another. In
+a separate fully static XUD-303 control, C received one datagram at 50 seconds.
+A fresh B reply in another control moved the preview from C to B without TCP
+corroboration. XUD-295 approved version preparation only.
+
+## v0.2.14 release and observations
+
+XUD-299 prepared `8a8d09c`. XUD-300 passed the release checks on the first run,
+including formatting, Clippy, packaging and the object verifier. The namespace
+manifest listed 19 cases. Privileged runs were skipped. An ordinary SSH read
+timed out after 28.003 seconds for an unknown reason. XUD-302 published through
+restricted transport. All six workflows passed on the first attempt and all
+nine downloads were verified. Both temporary links were retired before XUD-304
+upgraded one package and restarted once. All 25 files were intact.
+Configuration, 26 manual selections, 17 automatic groups, two pins, eight
+protected backups and dual-stack TCP and UDP capture were preserved.
+
+XUD-305 and XUD-311 each took 31 local `/proxies` snapshots 20 seconds apart
+over 600 seconds without retries or connection reads. Starting about two
+minutes after restart, the browsing group changed once with no three-sample
+return and the 11 URLTest groups changed six times in total. The `v0.2.13`
+early counts were lost. The steady window began about 1,177 seconds after
+restart. It and the comparable XUD-265 window both had zero browsing changes
+and zero short returns. Total URLTest changes were five versus two on
+`v0.2.13`, providing no evidence of fewer switches overall.
+
+In each window F showed S in all 31 snapshots, with empty history and some zero
+delays. No secondary history comparison applied. U matched its unchanged pin
+in 31 early and 16 steady snapshots. These previews cannot establish actual
+egress or causation. Sites were not revisited and no browsing benefit was
+established.
 
 ## Other roadmap items
 

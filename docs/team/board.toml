@@ -1672,3 +1672,93 @@ depends_on = ["XUD-258", "XUD-259", "XUD-261"]
 write_scopes = []
 acceptance = "Collect 31 anonymous snapshots over 600 seconds without reading connections or replacing the lost early window."
 result = "The browsing group had no switches or short returns, all 11 URLTest groups changed twice in total and F showed U with a choice different from its pin in all 31 snapshots."
+
+[[tasks]]
+id = "XUD-273"
+title = "Show public health for the resolved nested proxy"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-257", "XUD-258"]
+write_scopes = ["crates/xudao-api/src/lib.rs", "crates/xudao-core/src/engine.rs"]
+acceptance = "Use a single preview and preserve ordinary group behavior."
+result = "Automatic nested fallback now shows the resolved proxy's public delay and history without another election or probe activation."
+
+[[tasks]]
+id = "XUD-284"
+title = "Limit the priority of a superseded UDP reply"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-273", "XUD-258"]
+write_scopes = ["crates/xudao-core/src/engine/udp_route.rs"]
+acceptance = "Preserve the baseline choice and its authority over the second pass."
+result = "An eligible measured alternative can displace a stale reply advantage after cooldown without changing retry eligibility."
+
+[[tasks]]
+id = "XUD-295"
+title = "Review the combined Linux corrections"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-273", "XUD-284"]
+write_scopes = []
+acceptance = "Check the exact preview and routing controls and their limitations."
+result = "Independent review approved de8ff7c for version preparation after checking the final display, TCP and separate static UDP evidence."
+
+[[tasks]]
+id = "XUD-299"
+title = "Prepare the v0.2.14 metadata"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-295"]
+write_scopes = ["Cargo.toml", "Cargo.lock", "android/app/build.gradle.kts", "packaging/arch/PKGBUILD"]
+acceptance = "Update only the four version files."
+result = "Commit 8a8d09c updated 13 internal packages, Arch 0.2.14-1 and Android code 13 without changing dependencies or the API 34 minimum."
+
+[[tasks]]
+id = "XUD-300"
+title = "Verify the v0.2.14 release commit"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-299"]
+write_scopes = []
+acceptance = "Run the existing locked offline release checks."
+result = "The first full run passed with 1,775 distinct Rust passes, zero failures, 45 ignored, 39 Python checks and 21 compatibility cases."
+
+[[tasks]]
+id = "XUD-302"
+title = "Publish and verify v0.2.14"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-295", "XUD-299", "XUD-300"]
+write_scopes = ["crates/xudao-api/src/lib.rs", "crates/xudao-core/src/engine.rs", "crates/xudao-core/src/engine/udp_route.rs", "Cargo.toml", "Cargo.lock", "android/app/build.gradle.kts", "packaging/arch/PKGBUILD"]
+acceptance = "Verify the public branch, tag, workflows and downloads."
+result = "The branch and tag matched 8a8d09c, all six official workflows passed on their first attempt and all nine assets were verified."
+
+[[tasks]]
+id = "XUD-304"
+title = "Upgrade the verified Arch package"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-258", "XUD-302"]
+write_scopes = []
+acceptance = "Preserve preferences, rollback media and dual-stack capture."
+result = "One offline package upgrade and one controlled restart left 25 package files intact, eight protected backups and no automatic restart."
+
+[[tasks]]
+id = "XUD-305"
+title = "Observe the early v0.2.14 window"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-304"]
+write_scopes = []
+acceptance = "Sample anonymous previews for 600 seconds without reading connections."
+result = "The browsing group changed once without a short return and all 11 URLTest groups recorded six changes in total."
+
+[[tasks]]
+id = "XUD-311"
+title = "Compare steady windows at similar service ages"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-265", "XUD-304"]
+write_scopes = []
+acceptance = "Keep steady and early measurements separate."
+result = "Both steady windows had zero browsing changes or short returns, with five total URLTest changes on v0.2.14 and two on v0.2.13."
