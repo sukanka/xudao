@@ -1852,3 +1852,63 @@ depends_on = ["XUD-356"]
 write_scopes = []
 acceptance = "Keep the missed early window and the interrupted attempt separate."
 result = "Across 61 snapshots the browsing group never switched and the 11 URLTest groups changed twice in total with no short returns."
+
+[[tasks]]
+id = "XUD-363"
+title = "Support standalone and logical DOMAIN-REGEX rules"
+owner = "dev"
+status = "done"
+depends_on = []
+write_scopes = ["crates/xudao-rules/src/rule.rs", "crates/xudao-rules/src/rule/domain.rs", "crates/xudao-config/src/native.rs"]
+acceptance = "Bound compilation and preserve Linux routing decisions when the hostname is missing."
+result = "b7f06e6 precompiles the same bounded hostname matcher for mihomo and native TOML and treats a missing name as unknown in Linux policy evaluation."
+
+[[tasks]]
+id = "XUD-366"
+title = "Prepare v0.2.16 version metadata"
+owner = "dev"
+status = "done"
+depends_on = []
+write_scopes = ["Cargo.toml", "Cargo.lock", "android/app/build.gradle.kts", "packaging/arch/PKGBUILD"]
+acceptance = "Align package versions without changing dependencies or SDK levels."
+result = "ab78136 updated 13 internal packages, Arch 0.2.16-1 and Android version code 15."
+
+[[tasks]]
+id = "XUD-370"
+title = "Compile guarded mihomo YAML SUB-RULE blocks"
+owner = "dev"
+status = "done"
+depends_on = []
+write_scopes = ["crates/xudao-config/src/mihomo.rs"]
+acceptance = "Preserve rule order, scope MATCH to the guard and continue after a miss."
+result = "03ff7d3 expands blocks locally into ordered And rules with limits on rule count and bytes. Nested SUB-RULE and rule provider references inside blocks remain unsupported."
+
+[[tasks]]
+id = "XUD-367"
+title = "Review and assemble v0.2.16"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-363", "XUD-366", "XUD-370"]
+write_scopes = []
+acceptance = "Review the product changes independently and verify the exact stable release revision."
+result = "Three commits changed eight files from 3175b2f. Formatting, Clippy with warnings denied, 21 focused offline tests and stable release detection passed at ab78136."
+
+[[tasks]]
+id = "XUD-368"
+title = "Verify the unmodified profile offline"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-363", "XUD-370"]
+write_scopes = []
+acceptance = "Recheck the original failure and both rule forms with the release binary and existing caches."
+result = "The binary built from ab78136 compiled 69 source rules into 72 rules with six existing warnings. All six focused matching checks passed."
+
+[[tasks]]
+id = "XUD-369"
+title = "Publish and verify v0.2.16"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-367", "XUD-368"]
+write_scopes = []
+acceptance = "Fast-forward public master with product changes only and verify the official tag, Latest status and asset checksums."
+result = "Public master advanced to ab78136. GitHub marked v0.2.16 as Latest and the tag matched that commit. Release run 52061272520 and Linux cross-builds passed. The downloaded SHA256SUMS matched its GitHub digest and all eight entries matched the GitHub asset digests."
