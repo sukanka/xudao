@@ -505,6 +505,12 @@ fn has_local_decision(error: &DnsError) -> bool {
         let Some(current) = next else {
             return false;
         };
+        // A proxy DNS error keeps its source behind `Arc<dyn Error>`, whose
+        // own `source()` already skips the wrapped error, so unwrap it here.
+        let current = match current.downcast_ref::<Arc<dyn std::error::Error + Send + Sync>>() {
+            Some(wrapped) => &**wrapped as &(dyn std::error::Error + 'static),
+            None => current,
+        };
         let dns = current.downcast_ref::<DnsError>().or_else(|| {
             current
                 .downcast_ref::<Box<DnsError>>()

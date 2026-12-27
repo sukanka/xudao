@@ -242,6 +242,11 @@ fn local_decisions_stay_hard_while_unmarked_transient_errors_are_answered() {
             upstream(nested(DnsError::Io(marked())), true),
             false,
         ),
+        (
+            "proxied nested pending route",
+            upstream(nested(pending()), true),
+            false,
+        ),
         ("pending route", pending(), false),
         ("refused", DnsError::Refused("label".into()), false),
         (
