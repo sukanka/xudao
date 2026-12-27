@@ -2,15 +2,76 @@
 
 ## Current checkpoint · 2026-12-28
 
-GitHub marked `v0.2.17` as Latest. Public `master` and the tag point to
-`0430d02d2d935de302a1e2c3c8a5969442e0a1f5` (XUD-385). The private merge is
-`45c9bf5`. Keep the [board](board.toml) and handoff local.
+GitHub marked `v0.2.18` as Latest at 06:22:53 (UTC+8). Public `master` and
+the tag point to `260ecffc02172eee9607d7d71bca9025ff15552b` (XUD-464).
+The private merge is `c57a526`. Keep the [board](board.toml) and handoff local.
 
-Arch `0.2.17-1` is running. A fresh anonymous Chrome visit stopped at an
-HTTP/2 403 challenge on the home page (XUD-388). No category was clicked.
-Signed-in category switching remains unverified.
+XUD-479 upgraded Arch `0.2.17-1` to `0.2.18-1` and restarted the service once
+at 06:35:54 (UTC+8). TOML, included YAML and manual selections were unchanged.
+All 67 controller samples over 33 minutes succeeded, with no errors or automatic
+restarts (XUD-480). Separately, warnings appeared at 07:13:04 and 07:18:14
+during automatic downloads of managed geo data. The profile still loaded
+successfully offline.
 
-### Category challenge and Linux UDP/443 policy
+The anonymous category API GET still returned HTTP/2 403 with
+`cf-mitigated: challenge` (XUD-481). Signed-in category switching remains
+unverified.
+
+### v0.2.18 controlled comparisons
+
+Under probe slot contention (XUD-462), the median upper bound on the time to
+publish a completed probe fell from 2,006.1 ms to 1.3 ms. New connection
+failures fell from 121/426 to 4/426. After one eligible two-provider update,
+time to the first HTTP response byte after sending the GET over the established
+CONNECT tunnel fell from 5.154 s to 0.152 s with one delivery. Both comparisons
+use `v0.2.17` as the baseline.
+
+The separate proxy server cache keeps validated positive answers for their
+TTL, capped at 60 s. Concurrent lookups may share the first nameserver set's
+initial A query for up to 250 ms. XUD-467 counted successful connections
+under matching loopback DNS faults.
+
+| Proxy DNS condition | v0.2.17 | v0.2.18 | mihomo 1.19.36 |
+| --- | ---: | ---: | ---: |
+| Only the first query answered at 150 ms | 3/24 | 24/24 | 24/24 |
+| Brief outage after a successful warm-up | 0/15 | 15/15 | 15/15 |
+| Only the first query answered at 150 ms, TTL zero | 3/24 | 3/24 | 24/24 |
+
+`v0.2.18` excludes zero-TTL answers from sharing. Losing the first reply
+cost the other seven callers about 250 ms in the burst test (XUD-437).
+With a cold cache and a silent first resolver, p95 completion time was about
+5 s for both xudao versions with sequential fallback and 5 ms for mihomo
+with parallel queries.
+
+In XUD-468 the old endpoint stopped two seconds into a 15 s TTL.
+Without a backup, `v0.2.18` failed new connections for about 13 s while
+`v0.2.17` resolved the new address immediately. With a healthy automatic
+backup, each of the three builds completed 72/72 connections.
+
+### Verification and limits
+
+XUD-435 (`f368f8b`) fixed a port collision in the DoQ test helper. XUD-465
+passed 65 wire interoperability cases and skipped HTTP/2 PUT because the
+reference lacked a compatible peer. XUD-451 passed 11 DNS redirect cases in
+a private network namespace. The full privileged suite did not run. An early
+unpublished cache test could have sent synthetic names to an implicit public
+resolver. Actual transmission is unknown. The revised tests used explicit
+local resolvers in a network namespace without external access.
+
+The Linux reload tests passed 1,200 cycles in 5 h on `v0.2.17` (XUD-403) and
+840 in 3.5 h on `v0.2.18` (XUD-453). Across 99 address changes in 2.5 h,
+all 1,089 new connections during DNS faults succeeded (XUD-452). A test relay
+timeout invalidated the persistent stream samples from that run. A separate
+corrected run passed 103/103 stream checks. One 65-minute comparison found
+`Pss_Anon` about 3.6 MiB higher on `v0.2.18` (XUD-472). Shorter runs at a
+different reload interval did not reproduce the gap (XUD-478). Neither test
+showed sustained memory or descriptor growth after warm-up.
+
+### v0.2.17 category challenge and Linux UDP/443 policy
+
+XUD-385 published `v0.2.17` at `0430d02d2d935de302a1e2c3c8a5969442e0a1f5`.
+The private merge was `45c9bf5`. A fresh anonymous Chrome visit stopped at
+an HTTP/2 403 challenge on the home page before any category click (XUD-388).
 
 One anonymous category API GET returned HTTP/2 403, `text/html` and
 `cf-mitigated: challenge` (XUD-374). For one client, the site and verification
@@ -31,7 +92,8 @@ TOML changed to enable the option for one domain. The included YAML stayed
 intact. The profile loaded with 73 rules, 42 groups and six existing warnings.
 XUD-386 replaced Arch `0.2.15-1`, which had a locally substituted `0.2.16`
 binary, and restarted the service once at 23:58:52 local time on 2026-12-27.
-Rollback requires both the original TOML and a compatible `0.2.16` package.
+Rolling back that upgrade required the original TOML and a compatible
+`0.2.16` package.
 
 ### v0.2.16 offline profile compatibility
 
