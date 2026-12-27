@@ -151,6 +151,41 @@ impl EngineState {
         sniff::sniff_stream(stream, &protocols, sniff::DEFAULT_TIMEOUT).await
     }
 
+    /// Reject a new application UDP/443 flow for a configured exact site when
+    /// the routing name is authoritative: an explicit domain target or a fake-IP
+    /// mapping. Sniffed and inferred names never qualify. The reject happens
+    /// before policy matching, route selection, probes, counters or UDP health.
+    #[cfg(target_os = "linux")]
+    fn blocks_udp_443(&self, lookup: &Lookup, network: Network) -> bool {
+        if self.config.routing.block_udp_443_domains.is_empty()
+            || network != Network::Udp
+            || lookup.flow.target.port != 443
+            || lookup.mode != Mode::Rule
+            || !self.ordinary_daemon()
+            || lookup.flow.domain.status != DomainStatus::Known
+            || !matches!(
+                lookup.flow.domain.source,
+                DomainSource::ExplicitProxy | DomainSource::FakeIp
+            )
+        {
+            return false;
+        }
+        let Some(host) = lookup.flow.host.as_deref() else {
+            return false;
+        };
+        let host = host.strip_suffix('.').unwrap_or(host);
+        self.config
+            .routing
+            .block_udp_443_domains
+            .iter()
+            .any(|blocked| {
+                blocked
+                    .strip_suffix('.')
+                    .unwrap_or(blocked)
+                    .eq_ignore_ascii_case(host)
+            })
+    }
+
     fn resolve_domain(&self, lookup: &mut Lookup, sniffed: Option<Sniffed>) {
         let flow = &mut lookup.flow;
         if flow.host.is_some() {
@@ -204,6 +239,10 @@ impl EngineState {
         meta: &mut ConnectionMeta,
         network: Network,
     ) -> Result<(FlowTarget, Route<'a>), ProxyError> {
+        #[cfg(target_os = "linux")]
+        if self.blocks_udp_443(&lookup, network) {
+            return Err(ProxyError::Rejected);
+        }
         self.resolve_domain(&mut lookup, sniffed);
         #[cfg(target_os = "linux")]
         let mode = lookup.mode;

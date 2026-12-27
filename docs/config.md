@@ -1578,11 +1578,12 @@ rewrite the destination.
 
 `[routing]` is native TOML for Linux and overlays an included mihomo YAML
 without changing the YAML schema ([one local YAML](#including-one-mihomo-yaml-file)).
-Android VPN profiles reject it with `[routing-unsupported]`. Only the three
-string keys `unknown_domain`, `ambiguous_domain`, and `conflicting_metadata`
-name an outbound or group. `strict` is a boolean, defaults to `false`, and
-requires `unknown_domain` when enabled. An invalid reload keeps the previous
-snapshot. For a fail-closed policy, use built-ins:
+Android VPN profiles reject it with `[routing-unsupported]`. The three string
+keys `unknown_domain`, `ambiguous_domain`, and `conflicting_metadata` name an
+outbound or group, and `block_udp_443_domains` lists exact DNS names. `strict`
+is a boolean, defaults to `false`, and requires `unknown_domain` when enabled.
+An invalid reload keeps the previous snapshot. For a fail-closed policy, use
+built-ins:
 
 ```toml
 version = 1
@@ -1594,6 +1595,17 @@ unknown_domain = "REJECT"
 ambiguous_domain = "REJECT"
 conflicting_metadata = "REJECT"
 ```
+
+**Exact UDP/443 names.** `block_udp_443_domains` defaults to an empty list. In
+Rule mode, an ordinary Linux daemon rejects a new application flow on UDP
+port 443 when its explicit domain or fake-IP name exactly matches an entry,
+including non-QUIC traffic. An entry such as
+`block_udp_443_domains = ["example.org"]` applies only to `example.org`, not
+its subdomains. Matching ignores ASCII case and one trailing root dot. TCP,
+other names and ports, plain-IP flows, sniffed names, DNS history, Direct and
+Global modes, and included YAML rules are unchanged. The client decides whether
+to retry over TCP. The list accepts at most 64 entries of up to 254 bytes each,
+and invalid names fail validation with `[routing-block-udp]`.
 
 **Shared IPs (default).** With or without `[routing]`, a destination IP with
 several live DNS names applies a policy only when every candidate selects the
