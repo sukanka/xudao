@@ -123,7 +123,7 @@ ASCII 空白字符、`/` 或 `:`。`check` 只校验名称，不探测设备。
 
 以下策略仅在 Rule 模式下生效，Global 和 Direct 模式保持不变。Linux 流量通常只带目标 IP。xudao 最多使用一个路由名，优先级依次为显式域名或 Fake-IP 映射、无歧义的实 IP DNS 关联（需在 `[sniffer]` 中启用 `force-dns-mapping`）、已接受的 HTTP `Host`、TLS SNI、QUIC SNI 或 DNS 问题嗅探，最后是真实 DNS 历史。只有 Fake-IP 映射和 `override-destination` 会改变拨号目标。DNS 问题与历史只参与规则和元数据，不会改写目标地址。
 
-`[routing]` 是 Linux 上的原生 TOML 配置，可在不改变 YAML schema 的前提下覆盖引用的 mihomo YAML（[引用单个 mihomo YAML 文件](#引用单个-mihomo-yaml-文件)）。Android VPN 配置会以 `[routing-unsupported]` 拒绝它。这里只有三个字符串设置用于指定出站或代理组，即 `unknown_domain`、`ambiguous_domain` 和 `conflicting_metadata`。`strict` 是布尔值，默认为 `false`，启用时要求同时设置 `unknown_domain`。无效重载会保留之前的快照。需要失败即拒绝时，可使用内置目标。
+`[routing]` 是 Linux 上的原生 TOML 配置，可在不改变 YAML schema 的前提下覆盖引用的 mihomo YAML（[引用单个 mihomo YAML 文件](#引用单个-mihomo-yaml-文件)）。Android VPN 配置会以 `[routing-unsupported]` 拒绝它。三个字符串设置 `unknown_domain`、`ambiguous_domain` 和 `conflicting_metadata` 用于指定出站或代理组，`block_udp_443_domains` 则列出精确 DNS 域名。`strict` 是布尔值，默认为 `false`，启用时要求同时设置 `unknown_domain`。无效重载会保留之前的快照。需要失败即拒绝时，可使用内置目标。
 
 ```toml
 version = 1
@@ -135,6 +135,8 @@ unknown_domain = "REJECT"
 ambiguous_domain = "REJECT"
 conflicting_metadata = "REJECT"
 ```
+
+**精确 UDP/443 域名。** `block_udp_443_domains` 默认为空列表。在 Linux 守护进程的普通 Rule 模式下，若新建应用 UDP/443 流的路由名来自显式域名目标或 Fake-IP 映射并与条目精确匹配，xudao 会拒绝该流，包括非 QUIC 流量。例如 `block_udp_443_domains = ["example.org"]` 仅作用于 `example.org`，不覆盖其子域。匹配忽略 ASCII 大小写和一个末尾根点。TCP、其他域名和端口、纯 IP 流、嗅探域名、DNS 历史、Direct 模式、Global 模式以及引用的 YAML 规则均不受影响。是否回退 TCP 由客户端决定。列表最多接受 64 个条目，每个不超过 254 字节，非法名称会在校验期报 `[routing-block-udp]`。
 
 **共享 IP（默认行为）。** 无论是否配置 `[routing]`，当一个目标 IP 对应多个有效的 DNS 域名时，只有所有候选都选中同一首匹配策略才会应用该策略一次，且不声称具体域名。否则依次应用 `ambiguous_domain`、`unknown_domain`，再回落到无需域名的普通规则。更早出现的、与域名无关的确定规则仍然优先。这取代了此前最后写入者胜出的做法，后者会在共享 IP 上悄悄选中一个域名。
 
