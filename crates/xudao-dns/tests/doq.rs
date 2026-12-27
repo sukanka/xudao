@@ -328,10 +328,23 @@ impl TrafficHandler for SocksRelay {
     }
 }
 
+async fn bind_socks() -> (TcpListener, UdpSocket) {
+    // The kernel can choose a TCP port that another test already uses for UDP.
+    for _ in 0..8 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("SOCKS5 bind");
+        let address = listener.local_addr().expect("SOCKS5 address");
+        match UdpSocket::bind(address).await {
+            Ok(socket) => return (listener, socket),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(error) => panic!("SOCKS5 UDP bind failed with {error}"),
+        }
+    }
+    panic!("could not bind a shared SOCKS5 TCP and UDP port");
+}
+
 async fn socks_proxy(server: SocketAddr) -> (Arc<dyn DnsDialer>, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("SOCKS5 bind");
+    let (listener, udp) = bind_socks().await;
     let address = listener.local_addr().expect("SOCKS5 address");
-    let udp = UdpSocket::bind(address).await.expect("SOCKS5 UDP bind");
     let task = tokio::spawn(async move {
         serve(
             listener,
