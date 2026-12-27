@@ -303,6 +303,11 @@ pub enum Rule {
         value: String,
         target: String,
     },
+    DomainRegex {
+        value: String,
+        matcher: Arc<DomainMatcher>,
+        target: String,
+    },
     IpCidr {
         value: IpNet,
         target: String,
@@ -393,6 +398,7 @@ impl Rule {
             Self::Domain { target, .. }
             | Self::DomainSuffix { target, .. }
             | Self::DomainKeyword { target, .. }
+            | Self::DomainRegex { target, .. }
             | Self::IpCidr { target, .. }
             | Self::RuleSet { target, .. }
             | Self::SrcIpCidr { target, .. }
@@ -420,6 +426,7 @@ impl Rule {
             Self::Domain { .. } => "Domain",
             Self::DomainSuffix { .. } => "DomainSuffix",
             Self::DomainKeyword { .. } => "DomainKeyword",
+            Self::DomainRegex { .. } => "DomainRegex",
             Self::IpCidr { .. } => "IPCIDR",
             Self::RuleSet { .. } => "RuleSet",
             Self::SrcIpCidr { .. } => "SrcIPCIDR",
@@ -445,6 +452,7 @@ impl Rule {
             Self::Domain { value, .. }
             | Self::DomainSuffix { value, .. }
             | Self::DomainKeyword { value, .. }
+            | Self::DomainRegex { value, .. }
             | Self::InName { value, .. } => value.clone(),
             Self::IpCidr { value, .. } | Self::SrcIpCidr { value, .. } => value.to_string(),
             Self::RuleSet { name, .. } => name.clone(),
@@ -485,6 +493,31 @@ impl Rule {
                 ..
             }
         )
+    }
+
+    /// Compile one bounded `DOMAIN-REGEX` predicate at configuration load time.
+    ///
+    /// The pattern uses the same limits, hostname normalization, and compiled
+    /// representation as GeoSite regex entries. Logical conditions pass an
+    /// empty target; only the enclosing logical rule carries a target.
+    pub fn domain_regex(
+        value: impl Into<String>,
+        target: impl Into<String>,
+    ) -> Result<Self, RuleParseError> {
+        let value = value.into();
+        if value.is_empty() {
+            return Err(RuleParseError::Invalid(
+                "DOMAIN-REGEX pattern is empty".to_string(),
+            ));
+        }
+        let matcher = DomainMatcher::new()
+            .build_with_regexes([value.as_str()])
+            .map_err(|error| RuleParseError::InvalidRegex(error.to_string()))?;
+        Ok(Self::DomainRegex {
+            value,
+            matcher: Arc::new(matcher),
+            target: target.into(),
+        })
     }
 
     pub fn parse_mihomo(input: &str) -> Result<Self, RuleParseError> {
@@ -543,6 +576,15 @@ impl Rule {
                     value: require_value(fields[1])?,
                     target: require_target(fields[2])?,
                 })
+            }
+            "DOMAIN-REGEX" => {
+                let (value, index) = join_domain_regex(&fields)?;
+                if index + 1 != fields.len() {
+                    return Err(RuleParseError::Invalid(
+                        "DOMAIN-REGEX expects a pattern and a target".to_string(),
+                    ));
+                }
+                Self::domain_regex(value, require_target(fields[index])?)
             }
             "IP-CIDR" | "IP-CIDR6" => {
                 if fields.len() != 3 && fields.len() != 4 {
@@ -700,6 +742,9 @@ impl Rule {
             Self::DomainKeyword { value, .. } => flow.domain.is_some_and(|domain| {
                 contains_ignore_ascii_case(domain.as_bytes(), value.as_bytes())
             }),
+            Self::DomainRegex { matcher, .. } => {
+                flow.domain.is_some_and(|domain| matcher.matches(domain))
+            }
             Self::IpCidr { value, .. } => {
                 flow.dst_ip.is_some_and(|address| value.contains(&address))
             }
@@ -910,6 +955,15 @@ fn parse_condition(input: &str) -> Result<Rule, RuleParseError> {
                 target,
             })
         }
+        "DOMAIN-REGEX" => {
+            let (value, index) = join_domain_regex(&fields)?;
+            if index != fields.len() {
+                return Err(RuleParseError::Invalid(
+                    "DOMAIN-REGEX condition expects a pattern".to_string(),
+                ));
+            }
+            Rule::domain_regex(value, target)
+        }
         "IP-CIDR" | "IP-CIDR6" => {
             if fields.len() != 2 && fields.len() != 3 {
                 return Err(RuleParseError::Invalid(format!(
@@ -1065,6 +1119,47 @@ fn split_fields(input: &str) -> Result<Vec<&str>, RuleParseError> {
     Ok(fields)
 }
 
+/// Rejoin `DOMAIN-REGEX` fragments whose comma `split_fields` kept separate
+/// inside a regex repeat such as `{1,3}`.
+///
+/// Only the fragments directly before and after each comma are inspected, so
+/// the pass is linear in the rule text. The caller checks that the remaining
+/// fields match its form: one target at the top level, none in a logical
+/// condition.
+fn join_domain_regex(fields: &[&str]) -> Result<(String, usize), RuleParseError> {
+    if fields.len() < 2 || fields[1].is_empty() {
+        return Err(RuleParseError::Invalid(
+            "DOMAIN-REGEX pattern is empty".to_string(),
+        ));
+    }
+
+    let mut pattern = fields[1].to_string();
+    let mut index = 2;
+    while index < fields.len() && repeat_comma(fields[index - 1], fields[index]) {
+        pattern.push(',');
+        pattern.push_str(fields[index]);
+        index += 1;
+    }
+
+    Ok((pattern, index))
+}
+
+/// True when a comma between two fragments sits inside a `{m,n}` repeat, such
+/// as between `^a{1` and `3}$`. Invalid repeats still reach the regex compiler.
+fn repeat_comma(left: &str, right: &str) -> bool {
+    let Some(open) = left.rfind('{') else {
+        return false;
+    };
+    let min = &left[open + 1..];
+    if min.is_empty() || !min.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    let Some(close) = right.find('}') else {
+        return false;
+    };
+    right[..close].bytes().all(|byte| byte.is_ascii_digit())
+}
+
 fn join_conditions(rules: &[Rule]) -> String {
     rules
         .iter()
@@ -1158,6 +1253,8 @@ pub enum RuleParseError {
     InvalidCidr(String),
     #[error("invalid network: {0}")]
     InvalidNetwork(String),
+    #[error("invalid DOMAIN-REGEX: {0}")]
+    InvalidRegex(String),
 }
 
 fn require_len(fields: &[&str], expected: usize) -> Result<(), RuleParseError> {
