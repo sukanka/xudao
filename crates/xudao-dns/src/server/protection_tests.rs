@@ -118,6 +118,143 @@ async fn non_strict_failure_still_drops_udp_and_closes_tcp() -> io::Result<()> {
     .await?
 }
 
+fn servfail_upstream_response(request: &[u8]) -> Vec<u8> {
+    let request = Message::from_vec(request).expect("request parse");
+    let mut response = Message::response(request.metadata.id, OpCode::Query);
+    response.add_query(request.queries[0].clone());
+    response.metadata.response_code = ResponseCode::ServFail;
+    response.to_vec().expect("response encode")
+}
+
+fn temporary_upstream(upstream: &str) -> Arc<Resolver> {
+    let mut options = ResolverOptions::new([upstream]);
+    options.connect_timeout = Duration::from_millis(100);
+    options.read_timeout = Duration::from_millis(100);
+    Arc::new(Resolver::new(options).expect("resolver"))
+}
+
+#[tokio::test]
+async fn transient_upstream_exhaustion_answers_servfail_and_recovers() -> io::Result<()> {
+    // A bound but silent socket stands in for a temporarily unavailable
+    // resolver, so every allowed upstream ends in a read timeout.
+    let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("silent upstream");
+    let silent_address = silent.local_addr().expect("silent address");
+    let service = start_with_resolver(ListenerOptions {
+        listen: (Ipv4Addr::LOCALHOST, 0).into(),
+        resolver: temporary_upstream(&format!("udp://{silent_address}")),
+        mark: None,
+    })
+    .await
+    .expect("listener");
+    let address = service.listen_addr();
+    let request = request();
+    timeout(Duration::from_secs(3), async {
+        let response = udp_query(address, &request).await;
+        assert_eq!(response.metadata.response_code, ResponseCode::ServFail);
+
+        let mut stream = TcpStream::connect(address).await?;
+        let response = tcp_query(&mut stream, &request).await;
+        assert_eq!(response.metadata.response_code, ResponseCode::ServFail);
+
+        // An upstream that answers SERVFAIL is exhausted as well, and the same
+        // client connection stays usable across failed exchanges.
+        let refusing = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("refusing upstream");
+        let refusing_address = refusing.local_addr().expect("refusing address");
+        let refusing_task = tokio::spawn(async move {
+            let mut buffer = [0u8; 1500];
+            for _ in 0..2 {
+                let (length, peer) = refusing.recv_from(&mut buffer).await.expect("recv");
+                let response = servfail_upstream_response(&buffer[..length]);
+                refusing.send_to(&response, peer).await.expect("send");
+            }
+        });
+        service.replace_resolver(temporary_upstream(&format!("udp://{refusing_address}")));
+        let response = udp_query(address, &request).await;
+        assert_eq!(response.metadata.response_code, ResponseCode::ServFail);
+        let response = tcp_query(&mut stream, &request).await;
+        assert_eq!(response.metadata.response_code, ResponseCode::ServFail);
+        refusing_task.await.expect("upstream task");
+
+        // The listener and its reusable connection recover together.
+        service.replace_resolver(local_resolver(2));
+        assert_answer(tcp_query(&mut stream, &request).await, 2);
+        assert_answer(udp_query(address, &request).await, 2);
+        drop(service);
+        assert_eq!(stream.read(&mut [0]).await?, 0);
+        Ok(())
+    })
+    .await?
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn local_decisions_stay_hard_while_unmarked_transient_errors_are_answered() {
+    use xudao_proxy::ProxyError;
+
+    let marked = || {
+        xudao_common::net::local_egress_error(
+            io::ErrorKind::NetworkUnreachable,
+            "E_TUN_EGRESS: test destination has a route to the capture TUN",
+        )
+    };
+    let unmarked = || io::Error::from(io::ErrorKind::NetworkUnreachable);
+    let upstream = |source: ProxyError, temporary: bool| DnsError::Upstream {
+        context: "DNS upstream dial failed".into(),
+        source: Box::new(source),
+        temporary,
+    };
+    let pending = || DnsError::StartupRoutePending("proxy".into());
+    let nested = |error: DnsError| ProxyError::Dns {
+        context: "DNS dial".into(),
+        temporary: true,
+        source: Arc::new(error),
+    };
+    let cases = [
+        ("unavailable", DnsError::Unavailable("timeout".into()), true),
+        ("direct unreachable", DnsError::Io(unmarked()), true),
+        ("direct local egress", DnsError::Io(marked()), false),
+        (
+            "bootstrap local egress",
+            DnsError::Bootstrap("resolver.example".into(), Box::new(DnsError::Io(marked()))),
+            false,
+        ),
+        (
+            "bootstrap pending route",
+            DnsError::Bootstrap("resolver.example".into(), Box::new(pending())),
+            false,
+        ),
+        (
+            "proxied local egress",
+            upstream(ProxyError::Io(marked()), true),
+            false,
+        ),
+        (
+            "proxied unreachable",
+            upstream(ProxyError::Io(unmarked()), true),
+            true,
+        ),
+        (
+            "proxied nested local egress",
+            upstream(nested(DnsError::Io(marked())), true),
+            false,
+        ),
+        ("pending route", pending(), false),
+        ("refused", DnsError::Refused("label".into()), false),
+        (
+            "socket policy",
+            DnsError::Protect(xudao_common::net::ProtectError),
+            false,
+        ),
+    ];
+    for (case, error, expected) in cases {
+        assert_eq!(transient_upstream_failure(&error), expected, "{case}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn unmarked_listener_does_not_claim_loopback() -> io::Result<()> {
