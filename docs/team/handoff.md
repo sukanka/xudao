@@ -2,10 +2,31 @@
 
 ## Current checkpoint · 2026-12-27
 
-Linux `v0.2.15` (`3175b2f`, Arch `0.2.15-1`) is published, installed and serving.
-The release is Latest with nine assets, all six official workflows succeeded on
-their first attempt, and the approved package was verified and installed with
-one controlled restart. Keep the [board](board.toml) and handoff local.
+GitHub marked `v0.2.16` as Latest (XUD-369). Public `master` and the release
+tag point to `ab781365297d8c1faa67409e67a4759a2a0afbfd`. Linux still has
+`v0.2.15` (Arch `0.2.15-1`) installed. Keep the [board](board.toml) and
+handoff local.
+
+Release run `52061272520` and Linux cross-builds passed. The release includes
+eight Linux assets and `SHA256SUMS`. The downloaded checksum file matched its
+GitHub SHA-256 digest. All eight entries matched the separate asset digests
+reported by GitHub.
+
+### v0.2.16 offline profile compatibility
+
+`v0.2.15` (`3175b2f`) rejected `DOMAIN-REGEX` inside an `AND` for TCP port 443.
+XUD-363 added bounded hostname matching for standalone and logical rules in
+mihomo and native TOML. XUD-370 compiles guarded YAML `SUB-RULE` entries in
+order and reports them as `And`. `MATCH` applies only within its guard. A miss
+continues with the next top-level rule. Blocks cannot nest or refer to rule
+providers.
+
+After XUD-366 updated version metadata, XUD-367 independently reviewed the
+three product commits. XUD-368 checked the exact revision offline with the
+unchanged profile and existing caches. The binary compiled 69 source rules into
+72 rules with six existing warnings. All six focused matching checks passed.
+The team skipped live checks, privileged tests and the broader suite. It left
+the configuration and service unchanged, with no deployment or restart.
 
 ### Android 14 minimum
 
@@ -809,6 +830,7 @@ general latency bound. XUD-349 approved `6c630e8` for version preparation only.
 
 ## v0.2.15 release and observations
 
+GitHub marked `v0.2.15` as Latest with nine assets at publication.
 XUD-350 prepared `3175b2f`. XUD-351 passed formatting, Clippy, four packaging
 and 13 verifier checks. The namespace manifest listed 19 cases. Privileged runs
 were skipped. The local build lacked the embedded object. The official archives
