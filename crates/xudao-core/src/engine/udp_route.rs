@@ -372,12 +372,10 @@ impl EngineState {
         if !udp.repeatedly_failing(now) {
             return false;
         }
-        let Some(failed) = preference.confirmed_recent_failure(
-            group,
-            winner,
-            self.shared.udp_epoch,
-            udp.last_failure.load(Ordering::Relaxed),
-        ) else {
+        let last_failure = udp.last_failure.load(Ordering::Relaxed);
+        let Some(failed) =
+            preference.confirmed_recent_failure(group, winner, self.shared.udp_epoch, last_failure)
+        else {
             return false;
         };
         let Some((failed_name, _)) = self.find_outbound(failed) else {
@@ -390,6 +388,17 @@ impl EngineState {
             return false;
         };
         if peer.baseline(now).1 || peer.status(now) != (Availability::Ready, false) {
+            return false;
+        }
+        // Final concurrency boundary: the compared confirmation must still occupy
+        // the slot and no newer UDP failure may have superseded its timestamp.
+        if udp.last_failure.load(Ordering::Relaxed) != last_failure {
+            return false;
+        }
+        let Some(current) = plan.tcp_preference.load_full() else {
+            return false;
+        };
+        if !Arc::ptr_eq(&preference, &current) {
             return false;
         }
         self.secondary_generation_current(selected)
