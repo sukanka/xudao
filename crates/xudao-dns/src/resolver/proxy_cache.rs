@@ -1,10 +1,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
-use std::sync::Mutex;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
 use hickory_proto::rr::{DNSClass, Name, RecordType};
+use tokio::sync::watch;
+use tokio::time::Instant as TokioInstant;
 
 use super::answer_address;
 
@@ -18,6 +21,13 @@ pub(super) const MAX_PROXY_CACHE_ADDRESSES: usize = 16;
 /// A short outage should keep a healthy named proxy usable, without extending
 /// the authoritative TTL. An upstream TTL above this is capped, never raised.
 pub(super) const MAX_PROXY_CACHE_TTL_SECS: u32 = 60;
+/// The first registration owns one absolute window; later waiters never reset
+/// it. It bounds a stalled first lookup without extending the caller's own
+/// resolution budget.
+pub(super) const MAX_SHARE_WAIT: Duration = Duration::from_millis(250);
+/// Bound the number of waiters accumulated for one key. Further callers start
+/// independently instead of building an unbounded queue.
+pub(super) const MAX_SHARED_WAITERS: u32 = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct ProxyCacheKey {
@@ -51,6 +61,49 @@ struct State {
     entries: HashMap<ProxyCacheKey, Entry>,
     order: BTreeMap<u64, ProxyCacheKey>,
     next_seq: u64,
+    inflight: HashMap<ProxyCacheKey, Arc<InFlight>>,
+}
+
+struct InFlight {
+    key: ProxyCacheKey,
+    deadline: TokioInstant,
+    notify: watch::Sender<bool>,
+    waiters: AtomicU32,
+}
+
+pub(super) enum Begin<'a> {
+    Hit(Vec<IpAddr>),
+    Wait {
+        receiver: watch::Receiver<bool>,
+        deadline: TokioInstant,
+    },
+    Owner(Owner<'a>),
+    Bypass,
+}
+
+/// RAII leader registration. Dropping without completing wakes all waiters;
+/// completing writes the positive cache before waking them.
+pub(super) struct Owner<'a> {
+    cache: &'a ProxyCache,
+    lease: Arc<InFlight>,
+    done: bool,
+}
+
+impl Owner<'_> {
+    pub(super) fn complete(mut self, addresses: &[IpAddr], expires: Instant) {
+        self.cache
+            .insert(self.lease.key.clone(), addresses, expires);
+        self.done = true;
+        self.cache.finish(&self.lease);
+    }
+}
+
+impl Drop for Owner<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.cache.finish(&self.lease);
+        }
+    }
 }
 
 /// Positive-only cache for the dedicated proxy-server resolution path.
@@ -74,6 +127,78 @@ impl ProxyCache {
 
     pub(super) fn enabled(&self) -> bool {
         self.capacity > 0
+    }
+
+    /// Look up a fresh answer and, on a miss, atomically either join the first
+    /// clear-lookup registration or become its owner. The watcher is created
+    /// while the state lock is still held, so completion cannot race a waiter
+    /// that has not subscribed yet. The lock is never held across an await.
+    pub(super) fn begin(&self, key: ProxyCacheKey) -> Begin<'_> {
+        if !self.enabled() {
+            return Begin::Bypass;
+        }
+        let now = Instant::now();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = state.entries.get(&key) {
+            if entry.expires > now {
+                return Begin::Hit(entry.addresses.clone());
+            }
+            let seq = entry.seq;
+            state.entries.remove(&key);
+            state.order.remove(&seq);
+        }
+        if let Some(lease) = state.inflight.get(&key) {
+            let deadline = lease.deadline;
+            if TokioInstant::now() < deadline {
+                if lease.waiters.load(Ordering::Relaxed) < MAX_SHARED_WAITERS {
+                    lease.waiters.fetch_add(1, Ordering::Relaxed);
+                    return Begin::Wait {
+                        receiver: lease.notify.subscribe(),
+                        deadline,
+                    };
+                }
+                return Begin::Bypass;
+            }
+        }
+        if state.inflight.len() >= self.capacity {
+            return Begin::Bypass;
+        }
+        let (notify, _) = watch::channel(false);
+        let lease = Arc::new(InFlight {
+            key: key.clone(),
+            deadline: TokioInstant::now() + MAX_SHARE_WAIT,
+            notify,
+            waiters: AtomicU32::new(0),
+        });
+        state.inflight.insert(key, Arc::clone(&lease));
+        Begin::Owner(Owner {
+            cache: self,
+            lease,
+            done: false,
+        })
+    }
+
+    fn finish(&self, lease: &Arc<InFlight>) {
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state
+                .inflight
+                .get(&lease.key)
+                .is_some_and(|current| Arc::ptr_eq(current, lease))
+            {
+                state.inflight.remove(&lease.key);
+            }
+        }
+        // Send even if a newer lease replaced this one, so this lease's
+        // waiters cannot be stranded; pointer identity above protects the
+        // newer registration.
+        let _ = lease.notify.send(true);
     }
 
     pub(super) fn get(&self, key: &ProxyCacheKey) -> Option<Vec<IpAddr>> {
@@ -125,13 +250,19 @@ impl ProxyCache {
     }
 
     pub(super) fn clear(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.entries.clear();
-        state.order.clear();
-        state.next_seq = 0;
+        let leases = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.entries.clear();
+            state.order.clear();
+            state.next_seq = 0;
+            std::mem::take(&mut state.inflight)
+        };
+        for lease in leases.into_values() {
+            let _ = lease.notify.send(true);
+        }
     }
 
     #[cfg(test)]

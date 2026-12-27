@@ -1,14 +1,14 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::{A, AAAA, CNAME};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at};
 
 use super::super::{DnsMode, Resolver, ResolverOptions};
 use super::*;
@@ -47,6 +47,35 @@ async fn mock(
             let (length, peer) = socket.recv_from(&mut buffer).await.expect("mock recv");
             served.fetch_add(1, Ordering::SeqCst);
             let request = Message::from_vec(&buffer[..length]).expect("mock request");
+            socket
+                .send_to(
+                    &handler(index, &request).to_vec().expect("mock encode"),
+                    peer,
+                )
+                .await
+                .expect("mock send");
+        }
+    });
+    (address, count, task)
+}
+
+async fn mock_delayed(
+    expected: usize,
+    delay: Duration,
+    handler: impl Fn(usize, &Message) -> Message + Send + Sync + 'static,
+) -> (SocketAddr, Arc<AtomicUsize>, JoinHandle<()>) {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.expect("mock bind");
+    let address = socket.local_addr().expect("mock address");
+    let count = Arc::new(AtomicUsize::new(0));
+    let served = Arc::clone(&count);
+    let handler = Arc::new(handler);
+    let task = tokio::spawn(async move {
+        for index in 0..expected {
+            let mut buffer = [0u8; 1500];
+            let (length, peer) = socket.recv_from(&mut buffer).await.expect("mock recv");
+            served.fetch_add(1, Ordering::SeqCst);
+            let request = Message::from_vec(&buffer[..length]).expect("mock request");
+            tokio::time::sleep(delay).await;
             socket
                 .send_to(
                     &handler(index, &request).to_vec().expect("mock encode"),
@@ -104,6 +133,93 @@ async fn a_valid_answer_is_reused_without_renewal() {
     assert_eq!(count.load(Ordering::SeqCst), 1);
     assert_eq!(resolver.proxy_cache.len(), 1);
     finish(task).await;
+}
+
+#[tokio::test]
+async fn concurrent_cold_resolves_share_one_query() {
+    let (address, count, task) = mock_delayed(1, Duration::from_millis(80), |_, request| {
+        positive(request, 30, &[ADDRESS.into()])
+    })
+    .await;
+    let resolver = Arc::new(resolver_for(address));
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let resolver = Arc::clone(&resolver);
+        tasks.push(tokio::spawn(async move {
+            resolver.resolve_proxy_server(NAME).await
+        }));
+    }
+    for task in tasks {
+        assert_eq!(task.await.unwrap().unwrap(), vec![IpAddr::V4(ADDRESS)]);
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    finish(task).await;
+}
+
+#[tokio::test]
+async fn early_completion_wakes_a_waiter_and_a_drop_cancels() {
+    let cache = ProxyCache::new(MAX_PROXY_CACHE_ENTRIES);
+    let cache_key = key(NAME, 1);
+    let Begin::Owner(owner) = cache.begin(cache_key.clone()) else {
+        panic!("expected owner");
+    };
+    let Begin::Wait {
+        mut receiver,
+        deadline,
+    } = cache.begin(cache_key.clone())
+    else {
+        panic!("expected waiter");
+    };
+    owner.complete(
+        &[IpAddr::V4(ADDRESS)],
+        Instant::now() + Duration::from_secs(30),
+    );
+    timeout_at(deadline, receiver.changed())
+        .await
+        .expect("wake")
+        .expect("changed");
+    assert_eq!(cache.get(&cache_key), Some(vec![IpAddr::V4(ADDRESS)]));
+
+    let cache_key = key(NAME, 2);
+    let Begin::Owner(owner) = cache.begin(cache_key.clone()) else {
+        panic!("expected owner");
+    };
+    let Begin::Wait {
+        mut receiver,
+        deadline,
+    } = cache.begin(cache_key.clone())
+    else {
+        panic!("expected waiter");
+    };
+    drop(owner);
+    timeout_at(deadline, receiver.changed())
+        .await
+        .expect("cancel wake")
+        .expect("changed");
+    assert!(cache.get(&cache_key).is_none());
+}
+
+#[tokio::test]
+async fn sharing_uses_one_absolute_window_and_separate_keys() {
+    let cache = ProxyCache::new(MAX_PROXY_CACHE_ENTRIES);
+    let cache_key = key(NAME, 1);
+    let Begin::Owner(_owner) = cache.begin(cache_key.clone()) else {
+        panic!("expected owner");
+    };
+    let Begin::Wait {
+        mut receiver,
+        deadline,
+    } = cache.begin(cache_key.clone())
+    else {
+        panic!("expected waiter");
+    };
+    let other = key("other.test.", 1);
+    assert!(matches!(cache.begin(other), Begin::Owner(_)));
+    assert!(
+        timeout_at(deadline, receiver.changed()).await.is_err(),
+        "the first registration's window is absolute"
+    );
+    assert!(cache.get(&cache_key).is_none());
 }
 
 #[tokio::test]

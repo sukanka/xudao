@@ -19,7 +19,7 @@ use tokio::io::{
 };
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at};
 use tokio_rustls::TlsConnector;
 use xudao_common::net::{
     IpFamily, OutboundSockets, is_tls_handshake_eof, is_transient_connection_error,
@@ -40,7 +40,7 @@ use crate::upstream::{Nameserver, NameserverKind, NameserverSet};
 mod evidence;
 mod proxy_cache;
 
-use proxy_cache::{ProxyCache, ProxyCacheKey, cacheable_ttl};
+use proxy_cache::{Begin, ProxyCache, ProxyCacheKey, cacheable_ttl};
 
 const HOSTS_TTL: u32 = 60;
 const BOOTSTRAP_CACHE_CAPACITY: usize = 256;
@@ -667,6 +667,7 @@ impl Resolver {
         qtypes: &[RecordType],
     ) -> Result<Vec<IpAddr>, DnsError> {
         let mut last_error = None;
+        let mut coalesced = false;
         for qtype in qtypes {
             let matching: Vec<_> = addresses
                 .iter()
@@ -695,11 +696,35 @@ impl Resolver {
                 && self.proxy_cache.enabled()
                 && request.queries.len() == 1)
                 .then(|| request.queries[0].name().clone());
-            for set in sets {
+            for (set_index, set) in sets.iter().enumerate() {
                 let key = cache_name
                     .as_ref()
                     .map(|name| ProxyCacheKey::new(name.clone(), *qtype, set.id()));
-                if let Some(key) = &key
+                let mut owner = None;
+                if !coalesced && *qtype == RecordType::A && set_index == 0 {
+                    if let Some(key) = &key {
+                        coalesced = true;
+                        match self.proxy_cache.begin(key.clone()) {
+                            Begin::Hit(addresses) => return Ok(addresses),
+                            Begin::Wait {
+                                mut receiver,
+                                deadline,
+                            } => {
+                                // One absolute window from the first
+                                // registration; recheck exactly once.
+                                let _ = timeout_at(deadline, async move {
+                                    let _ = receiver.changed().await;
+                                })
+                                .await;
+                                if let Some(addresses) = self.proxy_cache.get(key) {
+                                    return Ok(addresses);
+                                }
+                            }
+                            Begin::Owner(lease) => owner = Some(lease),
+                            Begin::Bypass => {}
+                        }
+                    }
+                } else if let Some(key) = &key
                     && let Some(addresses) = self.proxy_cache.get(key)
                 {
                     return Ok(addresses);
@@ -710,17 +735,25 @@ impl Resolver {
                 {
                     Ok((_, message)) => {
                         let addresses = extract_addresses(&message, *qtype);
-                        if let Some(key) = key {
+                        if let Some(owner) = owner {
                             let received_at = Instant::now();
                             if let Some(ttl) = cacheable_ttl(&request, &message, &addresses)
                                 && self.cache_addresses_are_real(&addresses)
                             {
-                                self.proxy_cache.insert(
-                                    key,
+                                owner.complete(
                                     &addresses,
                                     received_at + Duration::from_secs(u64::from(ttl)),
                                 );
                             }
+                        } else if let Some(key) = key
+                            && let Some(ttl) = cacheable_ttl(&request, &message, &addresses)
+                            && self.cache_addresses_are_real(&addresses)
+                        {
+                            self.proxy_cache.insert(
+                                key,
+                                &addresses,
+                                Instant::now() + Duration::from_secs(u64::from(ttl)),
+                            );
                         }
                         #[cfg(target_os = "linux")]
                         if let Ok(alias) = (_original != host)
@@ -731,8 +764,13 @@ impl Resolver {
                         }
                         return Ok(addresses);
                     }
-                    Err(error) if error.is_socket_policy_error() => return Err(error),
-                    Err(error) => remember_dns_error(&mut last_error, error),
+                    Err(error) => {
+                        drop(owner);
+                        if error.is_socket_policy_error() {
+                            return Err(error);
+                        }
+                        remember_dns_error(&mut last_error, error);
+                    }
                 }
             }
         }
