@@ -1,18 +1,43 @@
 # xudao project handoff
 
-## Current checkpoint · 2026-12-27
+## Current checkpoint · 2026-12-28
 
-GitHub marked `v0.2.16` as Latest (XUD-369). Public `master` and the release
-tag point to `ab781365297d8c1faa67409e67a4759a2a0afbfd`. Linux still has
-`v0.2.15` (Arch `0.2.15-1`) installed. Keep the [board](board.toml) and
-handoff local.
+GitHub marked `v0.2.17` as Latest. Public `master` and the tag point to
+`0430d02d2d935de302a1e2c3c8a5969442e0a1f5` (XUD-385). The private merge is
+`45c9bf5`. Keep the [board](board.toml) and handoff local.
 
-Release run `52061272520` and Linux cross-builds passed. The release includes
-eight Linux assets and `SHA256SUMS`. The downloaded checksum file matched its
-GitHub SHA-256 digest. All eight entries matched the separate asset digests
-reported by GitHub.
+Arch `0.2.17-1` is running. A fresh anonymous Chrome visit stopped at an
+HTTP/2 403 challenge on the home page (XUD-388). No category was clicked.
+Signed-in category switching remains unverified.
+
+### Category challenge and Linux UDP/443 policy
+
+One anonymous category API GET returned HTTP/2 403, `text/html` and
+`cf-mitigated: challenge` (XUD-374). For one client, the site and verification
+resources used fake-IP and the same VLESS leaf over TCP and UDP (XUD-377).
+There was no evidence of a public IP change. With two simulated DNS views,
+VLESS loopback checks showed that remote TCP and local XUDP resolution can
+diverge (XUD-379, 20/20). The cause of the challenge remains unknown.
+
+XUD-378 added `block_udp_443_domains` under `[routing]` in native TOML. It
+defaults to empty. In Rule mode the ordinary Linux daemon rejects all new
+application UDP/443 flows whose explicit domain or fake-IP name matches an
+entry exactly. A TCP retry depends on the client and cannot guarantee access.
+Loopback controls passed on the candidate (XUD-383, 44/44) and installed
+binary (XUD-396, 48/48).
+
+XUD-394 validated the original and updated profiles offline. Only the local
+TOML changed to enable the option for one domain. The included YAML stayed
+intact. The profile loaded with 73 rules, 42 groups and six existing warnings.
+XUD-386 replaced Arch `0.2.15-1`, which had a locally substituted `0.2.16`
+binary, and restarted the service once at 23:58:52 local time on 2026-12-27.
+Rollback requires both the original TOML and a compatible `0.2.16` package.
 
 ### v0.2.16 offline profile compatibility
+
+XUD-369 published `v0.2.16` at `ab781365297d8c1faa67409e67a4759a2a0afbfd`.
+Release run `52061272520` and Linux cross-builds passed. The downloaded
+`SHA256SUMS` and all eight entries matched their GitHub digests.
 
 `v0.2.15` (`3175b2f`) rejected `DOMAIN-REGEX` inside an `AND` for TCP port 443.
 XUD-363 added bounded hostname matching for standalone and logical rules in
