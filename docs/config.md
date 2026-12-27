@@ -1150,6 +1150,9 @@ consecutive successful probes. With only one or two consecutive successes,
 it is the latest delay. A failed or missing latest result has no rank.
 The dashboard still reports raw delays and probe history.
 
+A probe result may be published while the next probe waits for a slot. Probe
+counts, failure thresholds, and end-of-round fallback clearing are unchanged.
+
 When the current automatic choice is healthy and measured, a periodic refresh
 uses two checks before switching.
 
@@ -1164,6 +1167,13 @@ With no saved automatic choice, or if the current member disappears or reaches
 `max-failed-times`, the group picks the best available member immediately
 without waiting for two successes. A missed probe below that threshold keeps
 the current member.
+
+In an ordinary Linux daemon, when a subscription update replaces the
+automatically selected endpoint under the same name, an eligible `url-test`
+group may drop the old choice. The group must keep its existing member order
+and eager probe sources, use `max-failed-times` above 1, and retain an
+unreplaced alternative from the same subscription that is measured healthy.
+Multi-subscription groups also qualify, and a manual pin is preserved.
 
 For stable browsing, use a `url-test` group of trusted proxies that exit in one
 region and keep that region fixed.
@@ -2316,6 +2326,11 @@ may need no upstream exchange. The example does not install
   At debug level, check the DNS route, bootstrap path and failure code (for
   example `E_DNS_POLICY`).
 
+When neither flag is enabled, an ordinary listener answers a valid
+single-question query with `SERVFAIL` when every available upstream fails its
+query for a transient reason or the request deadline expires. `NXDOMAIN`,
+permanent errors, and malformed queries keep their existing behavior.
+
 **Before enabling strict DNS**, check [HTTP provider bootstrap](#provider-refresh)
 and supply local files or matching caches for [managed geo data](#automatic-acquisition-on-linux).
 `respect_rules` alone does not impose these download restrictions.
@@ -2373,6 +2388,19 @@ IP entries or explicit `system` from `default_nameservers`, then
 `proxy_server_nameservers`. Proxied DoQ and DNS over VLESS XUDP need a numeric
 peer, so xudao resolves the DNS server before opening that path. A proxy that
 accepts a hostname can instead resolve it remotely. Bootstrap answers are cached.
+
+Proxy-node lookups also keep validated positive A and AAAA answers in a separate
+cache. An answer expires with its TTL, capped at 60 seconds. The cache holds
+at most 256 entries. Only answers with at most 16 addresses are cached, and a
+larger answer is still returned in full. Errors, zero TTL answers, and
+unvalidated answers are not stored, and an ordinary DNS cache flush clears the
+cache. It is separate from ordinary targets, client queries, and DNS-server
+bootstrap.
+
+When several connections resolve the same proxy node at the same time, they may
+share the first A-query result from the first DNS server set. The wait lasts at
+most 250 ms from the first registration, and a timeout or no cacheable valid
+answer lets each query continue independently.
 
 In strict mode, the infrastructure lists and regular servers stay separate.
 Client and target queries never use the bootstrap lists. Proxy nodes cannot
