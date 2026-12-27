@@ -1992,3 +1992,123 @@ depends_on = ["XUD-386"]
 write_scopes = []
 acceptance = "Use a fresh anonymous browser and stop at any verification page."
 result = "Chrome received an HTTP/2 403 challenge on the home page before any category click, leaving signed-in navigation unverified."
+
+[[tasks]]
+id = "XUD-411"
+title = "Publish completed health checks while waiting for a probe slot"
+owner = "dev"
+status = "done"
+depends_on = []
+write_scopes = ["crates/xudao-core/src/engine.rs"]
+acceptance = "Record successes and failures promptly without adding probes or losing the queued slot request."
+result = "4f810b0 publishes completed observations while the next slot is pending and preserves the 16-slot limit."
+
+[[tasks]]
+id = "XUD-417"
+title = "Retire replaced automatic choices in multi-provider groups"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-411"]
+write_scopes = ["crates/xudao-core/src/engine.rs", "crates/xudao-core/src/engine/tests/auto_choice.rs"]
+acceptance = "Preserve pins and require stable membership, provider ownership and a measured healthy alternative from the same provider."
+result = "9343c65 extends the existing URLTest replacement checks to groups with several unchanged eager probe sources."
+
+[[tasks]]
+id = "XUD-425"
+title = "Answer ordinary DNS queries during transient upstream failures"
+owner = "dev"
+status = "done"
+depends_on = []
+write_scopes = ["crates/xudao-dns/src/server.rs", "crates/xudao-dns/src/server/protection_tests.rs"]
+acceptance = "Keep UDP and reusable TCP responsive while preserving policy decisions and valid negative replies."
+result = "8cb7f1c returns SERVFAIL for valid single questions on transient upstream exhaustion or deadline expiry. XUD-447 (c448b36) preserves wrapped local egress decisions and pending startup routes."
+
+[[tasks]]
+id = "XUD-426"
+title = "Cache validated proxy server addresses separately"
+owner = "dev"
+status = "done"
+depends_on = []
+write_scopes = ["crates/xudao-dns/src/resolver.rs", "crates/xudao-dns/src/resolver/proxy_cache.rs", "crates/xudao-dns/src/resolver/proxy_cache/tests.rs"]
+acceptance = "Preserve resolver order and isolate positive answers by question, family and nameserver set."
+result = "c484436 caches up to 256 validated A or AAAA answers of at most 16 addresses each for the shortest positive TTL, capped at 60 seconds."
+
+[[tasks]]
+id = "XUD-434"
+title = "Share concurrent cold proxy DNS lookups briefly"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-426"]
+write_scopes = ["crates/xudao-dns/src/resolver.rs", "crates/xudao-dns/src/resolver/proxy_cache.rs", "crates/xudao-dns/src/resolver/proxy_cache/tests.rs"]
+acceptance = "Share only the first nameserver set's initial A lookup and allow independent progress after cancellation, timeout or an uncacheable reply."
+result = "a763e80 allows up to 32 waiters per key for 250 ms from first registration. XUD-442 (f4b32e4) prevents renewed waits and stale overwrites. XUD-455 (ed69d2f) prevents a flushed owner from publishing."
+
+[[tasks]]
+id = "XUD-446"
+title = "Document health recovery and proxy DNS limits in both guides"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-411", "XUD-417", "XUD-425", "XUD-434"]
+write_scopes = ["docs/config.md", "docs/i18n/zh-CN/config.md"]
+acceptance = "Keep English and Simplified Chinese descriptions consistent with the reviewed behavior."
+result = "a4fff1f covers probe visibility, provider replacement, transient DNS failures, cache eligibility and the sharing deadline."
+
+[[tasks]]
+id = "XUD-458"
+title = "Prepare v0.2.18 version metadata"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-446"]
+write_scopes = ["Cargo.toml", "Cargo.lock", "android/app/build.gradle.kts", "packaging/arch/PKGBUILD"]
+acceptance = "Align versions and verify stable release detection without dependency, SDK or toolchain changes."
+result = "260ecff updated 13 workspace packages, Arch 0.2.18-1 and Android version code 17."
+
+[[tasks]]
+id = "XUD-459"
+title = "Verify the v0.2.18 release revision"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-458"]
+write_scopes = []
+acceptance = "Run the workspace checks and distinguish isolated compatibility coverage from full privileged testing."
+result = "Formatting and Clippy passed. XUD-459 and XUD-473 each recorded 1,798 Rust passes, zero failures and 45 ignored. All 21 mihomo corpus cases and 39 script checks passed."
+
+[[tasks]]
+id = "XUD-467"
+title = "Compare proxy DNS recovery under matched faults"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-458"]
+write_scopes = []
+acceptance = "Check delivered application data separately for each fault on both xudao versions and mihomo 1.19.36."
+result = "v0.2.18 matched mihomo on the single delayed answer and warm outage cases. Zero-TTL replies and a silent first resolver remained limitations."
+
+[[tasks]]
+id = "XUD-464"
+title = "Publish and verify v0.2.18"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-459", "XUD-467"]
+write_scopes = []
+acceptance = "Review the recovery and soak results, publish only product history and verify the tag, workflows and checksums."
+result = "Public master advanced 11 commits from 0430d02 to 260ecff. Release run 52179608633, Linux cross-builds and Android passed on the first attempt. All eight checksum entries matched."
+
+[[tasks]]
+id = "XUD-479"
+title = "Install the verified v0.2.18 Arch package"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-386", "XUD-464"]
+write_scopes = []
+acceptance = "Verify the official package, preserve the profile and manual selections, then check service health after one restart."
+result = "XUD-474 and XUD-475 verified the package hash, offline configuration and smoke tests. All 25 package files matched after the upgrade to 0.2.18-1."
+
+[[tasks]]
+id = "XUD-481"
+title = "Recheck the category API after the v0.2.18 restart"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-374", "XUD-479"]
+write_scopes = []
+acceptance = "Repeat the anonymous GET once and stop at verification."
+result = "The API again returned an HTTP/2 403 challenge. Signed-in browser navigation remains unverified."
