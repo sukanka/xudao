@@ -1,6 +1,6 @@
 use std::sync::atomic::AtomicUsize;
 
-use xudao_config::{PortRange, SnifferProtocol};
+use xudao_config::{Inbound, InboundProtocols, PortRange, SnifferProtocol};
 use xudao_datapath::process::SocketIdentity;
 use xudao_proxy::sniff::{SniffProtocol, Sniffed};
 
@@ -529,6 +529,85 @@ async fn explicit_and_fake_ip_are_authoritative_even_in_strict_mode() {
         assert_eq!(result.destination, "seen.test:443");
         assert_eq!(result.outbound, DIRECT);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn block_udp_443_rejects_only_authoritative_udp_443_names() {
+    fn daemon(mut config: Config) -> Config {
+        config.inbounds.push(Inbound {
+            name: "mixed".into(),
+            listen: "127.0.0.1:7890".parse().unwrap(),
+            protocols: InboundProtocols::MIXED,
+            transparent: false,
+            block_quic: false,
+        });
+        config
+    }
+    let lookup = |state: &EngineState, authority: &str| {
+        state
+            .lookup_target(Target::parse_authority(authority).unwrap())
+            .unwrap()
+    };
+    let mut site = daemon(config(&["MATCH,DIRECT"]));
+    site.routing.block_udp_443_domains = vec!["Blocked.Test.".into()];
+    let site_state = state(site, &[]);
+    assert!(matches!(
+        try_record(
+            &site_state,
+            lookup(&site_state, "blocked.test.:443"),
+            Network::Udp,
+            None
+        )
+        .await,
+        Err(ProxyError::Rejected)
+    ));
+    for (authority, network) in [
+        ("blocked.test.:443", Network::Tcp),
+        ("blocked.test.:8443", Network::Udp),
+        ("sub.blocked.test:443", Network::Udp),
+    ] {
+        assert!(
+            try_record(&site_state, lookup(&site_state, authority), network, None)
+                .await
+                .is_ok(),
+            "{authority}"
+        );
+    }
+
+    let mut sniff = daemon(sniffing(&["MATCH,DIRECT"]));
+    sniff.routing.block_udp_443_domains = vec!["seen.test".into()];
+    let sniff_state = state(sniff, &[]);
+    assert!(
+        try_record(
+            &sniff_state,
+            lookup(&sniff_state, ADDRESS),
+            Network::Udp,
+            Some(SniffProtocol::Quic)
+        )
+        .await
+        .is_ok()
+    );
+
+    let mut fake = daemon(config(&["MATCH,DIRECT"]));
+    fake.dns.enable = true;
+    fake.dns.mode = ConfigDnsMode::FakeIp;
+    fake.dns.fake_ip_range = Some("198.18.0.0/24".parse().unwrap());
+    fake.routing.block_udp_443_domains = vec!["blocked.test".into()];
+    let fake_state = state(fake, &[]);
+    let ip = fake_state.resolver.fake_ip_for("blocked.test").unwrap();
+    assert!(matches!(
+        try_record(
+            &fake_state,
+            fake_state
+                .lookup_target(Target::new(TargetHost::Ip(ip), 443).unwrap())
+                .unwrap(),
+            Network::Udp,
+            None
+        )
+        .await,
+        Err(ProxyError::Rejected)
+    ));
 }
 
 #[derive(Default)]

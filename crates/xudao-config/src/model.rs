@@ -987,6 +987,10 @@ pub struct RoutingConfig {
     pub unknown_domain: Option<String>,
     pub ambiguous_domain: Option<String>,
     pub conflicting_metadata: Option<String>,
+    /// Exact DNS names whose new application UDP/443 flows are rejected in
+    /// ordinary Linux Rule mode. Empty by default; matching ignores ASCII case
+    /// and one trailing root dot.
+    pub block_udp_443_domains: Vec<String>,
 }
 
 /// Ranking strategy for eligible proxy leaves in an isolated Linux environment.

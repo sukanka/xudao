@@ -25,6 +25,7 @@ use crate::refresh::{ProviderCacheStatus, ProviderRefreshError, store_provider_c
 
 pub const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_ROUTED_SEED_ROUNDS: usize = 16;
+const MAX_BLOCK_UDP_443_DOMAINS: usize = 64;
 #[cfg(any(target_os = "android", target_os = "linux"))]
 const MAX_PRIVATE_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -1406,6 +1407,25 @@ impl Config {
                 "routing.strict requires routing.unknown_domain [routing-strict]".into(),
             ));
         }
+        if !cfg!(target_os = "linux") && !routing.block_udp_443_domains.is_empty() {
+            return Err(ConfigError::Unsupported(
+                "routing.block_udp_443_domains is only supported on Linux [routing-unsupported]"
+                    .into(),
+            ));
+        }
+        if routing.block_udp_443_domains.len() > MAX_BLOCK_UDP_443_DOMAINS {
+            return Err(ConfigError::Invalid(format!(
+                "routing.block_udp_443_domains accepts at most \
+                 {MAX_BLOCK_UDP_443_DOMAINS} exact names [routing-block-udp]"
+            )));
+        }
+        for (index, raw) in routing.block_udp_443_domains.iter().enumerate() {
+            validate_exact_site_name(raw).map_err(|reason| {
+                ConfigError::Invalid(format!(
+                    "routing.block_udp_443_domains[{index}] {reason} [routing-block-udp]"
+                ))
+            })?;
+        }
         for (key, target) in [
             ("unknown_domain", &routing.unknown_domain),
             ("ambiguous_domain", &routing.ambiguous_domain),
@@ -1421,6 +1441,48 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// Validate one exact site name for `routing.block_udp_443_domains`.
+///
+/// Only an ASCII DNS hostname is accepted. One trailing root dot and ASCII
+/// case are normalized by the matcher; wildcards, suffixes, IP literals, ports,
+/// URIs and empty labels are rejected here.
+fn validate_exact_site_name(raw: &str) -> Result<(), &'static str> {
+    if raw.len() > 254 {
+        return Err("must be at most 253 bytes plus at most one trailing dot");
+    }
+    if raw.trim() != raw {
+        return Err("must not have leading or trailing whitespace");
+    }
+    let name = raw.strip_suffix('.').unwrap_or(raw);
+    if name.is_empty() {
+        return Err("must be a non-empty exact DNS name");
+    }
+    if name.len() > 253 {
+        return Err("must be at most 253 bytes plus at most one trailing dot");
+    }
+    if name.parse::<std::net::IpAddr>().is_ok() {
+        return Err("must not be an IP address");
+    }
+    for label in name.split('.') {
+        if label.is_empty() {
+            return Err("must not contain empty labels");
+        }
+        if label.len() > 63 {
+            return Err("has a label longer than 63 bytes");
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err("labels must not start or end with `-`");
+        }
+        if !label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Err("must contain only ASCII letters, digits, `-` and `.`");
+        }
+    }
+    Ok(())
 }
 
 fn validate_policy_targets(config: &Config, names: RouteNames) -> Result<(), ConfigError> {
@@ -1708,7 +1770,8 @@ proxies = ['DONE', '{member}']
             "{TOML_CONFIG}\n[outbounds.Exit]\ntype = 'direct'\n\
              [proxy-groups.Pool]\ntype = 'select'\nproxies = ['Exit']\n\
              [routing]\nstrict = true\nunknown_domain = 'reject'\n\
-             ambiguous_domain = 'EXIT'\nconflicting_metadata = 'pool'"
+             ambiguous_domain = 'EXIT'\nconflicting_metadata = 'pool'\n\
+             block_udp_443_domains = ['Example.ORG.']"
         ))
         .expect("routing targets");
         assert!(loaded.warnings.is_empty());
@@ -1719,6 +1782,7 @@ proxies = ['DONE', '{member}']
                 unknown_domain: Some("reject".into()),
                 ambiguous_domain: Some("EXIT".into()),
                 conflicting_metadata: Some("pool".into()),
+                block_udp_443_domains: vec!["Example.ORG.".into()],
             }
         );
         let loaded = parse_native(&format!(
@@ -1729,6 +1793,7 @@ proxies = ['DONE', '{member}']
         assert!(!routing.strict && routing.unknown_domain.is_none());
         assert_eq!(routing.ambiguous_domain.as_deref(), Some("DIRECT"));
         assert!(routing.conflicting_metadata.is_none());
+        assert!(routing.block_udp_443_domains.is_empty());
     }
 
     #[cfg(target_os = "linux")]
@@ -1759,6 +1824,46 @@ proxies = ['DONE', '{member}']
                 matches!(parse_native(&text), Err(ConfigError::Toml(_))),
                 "{setting}"
             );
+        }
+        for value in [
+            "",
+            " ",
+            " example.org",
+            "example.org ",
+            "*.example.org",
+            "+.example.org",
+            ".example.org",
+            "example.org..",
+            "1.2.3.4",
+            "example.org:443",
+            "https://example.org",
+            "-example.org",
+            "example-.org",
+            "exa mple.org",
+            "exämple.org",
+        ] {
+            let text = format!("{TOML_CONFIG}[routing]\nblock_udp_443_domains = ['{value}']");
+            let error = parse_native(&text)
+                .expect_err("invalid blocked domain")
+                .to_string();
+            assert!(error.contains("[routing-block-udp]"), "{value}: {error}");
+        }
+        let long_label = format!("{}.test", "a".repeat(64));
+        let overlong = format!("{}.test", "a".repeat(250));
+        let many = (0..65)
+            .map(|index| format!("'s{index}.test'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        for body in [
+            format!("block_udp_443_domains = ['{long_label}']"),
+            format!("block_udp_443_domains = ['{overlong}']"),
+            format!("block_udp_443_domains = [{many}]"),
+        ] {
+            let text = format!("{TOML_CONFIG}[routing]\n{body}");
+            let error = parse_native(&text)
+                .expect_err("invalid blocked domain list")
+                .to_string();
+            assert!(error.contains("[routing-block-udp]"), "{body}: {error}");
         }
     }
 
