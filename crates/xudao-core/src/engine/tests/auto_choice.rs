@@ -694,3 +694,155 @@ async fn retired_url_test_snapshot_resolves_moved_and_recased_membership() {
         "Other"
     );
 }
+
+#[cfg(target_os = "linux")]
+fn provider_nodes(nodes: &[(&str, u16)]) -> String {
+    let mut body = String::from("proxies:\n");
+    for (name, port) in nodes {
+        body.push_str(&format!(
+            "  - {{name: {name}, type: socks5, server: 127.0.0.1, port: {port}}}\n"
+        ));
+    }
+    body
+}
+
+#[cfg(target_os = "linux")]
+fn replaced_winner_fixture(use_providers: &str) -> (tempfile::TempDir, Arc<Engine>, RunningServer) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("p.yaml"),
+        provider_nodes(&[("a", 11081), ("b", 11082)]),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("q.yaml"), provider_nodes(&[("c", 11083)])).unwrap();
+    let path = dir.path().join("config.yaml");
+    std::fs::write(
+        &path,
+        format!(
+            r#"
+mixed-port: 7890
+proxy-providers:
+  p:
+    type: file
+    path: p.yaml
+    health-check: {{enable: true, url: http://127.0.0.1:18080/generate_204, interval: 5, timeout: 1000, lazy: false}}
+  q:
+    type: file
+    path: q.yaml
+    health-check: {{enable: true, url: http://127.0.0.1:18080/generate_204, interval: 5, timeout: 1000, lazy: false}}
+proxy-groups:
+  - name: auto
+    type: url-test
+    use: [{use_providers}]
+    url: http://127.0.0.1:18080/generate_204
+    interval: 5
+    timeout: 1000
+    tolerance: 50
+    max-failed-times: 2
+    lazy: false
+rules: ['MATCH,auto']
+"#
+        ),
+    )
+    .unwrap();
+    let engine = Arc::new(Engine::new(load_from_path(&path).unwrap().config).unwrap());
+    let server = server_without_listeners(&engine);
+    (dir, engine, server)
+}
+
+#[cfg(target_os = "linux")]
+fn publish_proxy_provider(server: &RunningServer, name: &str) {
+    let old = server.engine().current();
+    let (prepared, candidate) = old
+        .stage_provider(ProviderSource::Proxy, name, None)
+        .unwrap();
+    let mut live = server.generation.lock().unwrap();
+    let status = live.install_provider(&old, prepared, candidate).unwrap();
+    for handle in live.health_handles.drain(..) {
+        handle.abort();
+    }
+    assert_eq!(status, ProviderCacheStatus::Changed);
+    assert!(!Arc::ptr_eq(&old, &live.current()));
+}
+
+#[cfg(target_os = "linux")]
+fn record_and_select_a(engine: &Engine, nodes: &[(&str, Option<u32>)]) {
+    for (name, delay) in nodes {
+        engine.health().record(name, *delay);
+    }
+    engine.health().set_selected("auto", "a");
+}
+
+#[cfg(target_os = "linux")]
+fn replace_provider_a(dir: &tempfile::TempDir) {
+    std::fs::write(
+        dir.path().join("p.yaml"),
+        provider_nodes(&[("a", 11084), ("b", 11082)]),
+    )
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn replaced_winner_is_cleared_in_a_single_provider_group() {
+    let (dir, engine, server) = replaced_winner_fixture("p");
+    assert_eq!(
+        engine.current().group_health["auto"].shared_providers.len(),
+        1
+    );
+    record_and_select_a(&engine, &[("a", Some(10)), ("b", Some(20))]);
+    replace_provider_a(&dir);
+    publish_proxy_provider(&server, "p");
+    assert_eq!(engine.health().selected("auto"), None);
+    assert_eq!(engine.group_now("auto").as_deref(), Some("b"));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn replaced_winner_is_cleared_in_an_unchanged_multi_provider_group() {
+    let (dir, engine, server) = replaced_winner_fixture("p, q");
+    let state = engine.current();
+    let plan = &state.group_health["auto"];
+    assert_eq!(plan.shared_providers.len(), 2);
+    assert!(plan.targets.is_empty());
+    assert!(plan.overrides.is_empty());
+    record_and_select_a(
+        &engine,
+        &[("a", Some(10)), ("b", Some(20)), ("c", Some(70))],
+    );
+    replace_provider_a(&dir);
+    publish_proxy_provider(&server, "p");
+    assert_eq!(engine.health().selected("auto"), None);
+    assert_eq!(engine.group_now("auto").as_deref(), Some("b"));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_healthy_member_from_another_source_does_not_clear_the_replaced_winner() {
+    let (dir, engine, server) = replaced_winner_fixture("p, q");
+    record_and_select_a(&engine, &[("a", Some(10)), ("b", None), ("c", Some(70))]);
+    replace_provider_a(&dir);
+    publish_proxy_provider(&server, "p");
+    // B is a same-source sibling but not currently measured healthy, and C
+    // belongs to the other source, so neither may witness the replacement.
+    assert_eq!(engine.health().selected("auto").as_deref(), Some("a"));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_multi_provider_group_without_a_retained_same_source_sibling_keeps_the_winner() {
+    let (dir, engine, server) = replaced_winner_fixture("p, q");
+    record_and_select_a(
+        &engine,
+        &[("a", Some(10)), ("b", Some(20)), ("c", Some(70))],
+    );
+    // Both members of the updated provider change, so no retained same-source
+    // sibling can witness the replacement even though C is still healthy.
+    std::fs::write(
+        dir.path().join("p.yaml"),
+        provider_nodes(&[("a", 11084), ("b", 11085)]),
+    )
+    .unwrap();
+    publish_proxy_provider(&server, "p");
+    assert_eq!(engine.health().selected("auto").as_deref(), Some("a"));
+}

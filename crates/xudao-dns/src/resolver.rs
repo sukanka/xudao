@@ -19,7 +19,7 @@ use tokio::io::{
 };
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at};
 use tokio_rustls::TlsConnector;
 use xudao_common::net::{
     IpFamily, OutboundSockets, is_tls_handshake_eof, is_transient_connection_error,
@@ -38,6 +38,9 @@ use crate::upstream::{Nameserver, NameserverKind, NameserverSet};
 
 #[cfg(target_os = "linux")]
 mod evidence;
+mod proxy_cache;
+
+use proxy_cache::{Begin, ProxyCache, ProxyCacheKey, cacheable_ttl};
 
 const HOSTS_TTL: u32 = 60;
 const BOOTSTRAP_CACHE_CAPACITY: usize = 256;
@@ -306,6 +309,7 @@ pub struct Resolver {
     policy: PolicySet,
     fake: Option<FakeIpState>,
     cache: ResponseCache,
+    proxy_cache: ProxyCache,
     domain_map: Arc<DomainMap>,
     hosts: ResolverHosts,
     system: SystemResolvers,
@@ -436,6 +440,7 @@ impl Resolver {
             policy,
             fake,
             cache: ResponseCache::new(options.cache_size, options.cache_algorithm),
+            proxy_cache: ProxyCache::new(options.cache_size),
             domain_map: options.domain_map,
             hosts,
             system,
@@ -505,7 +510,9 @@ impl Resolver {
 
     /// Clear ordinary answers for all nameserver sets sharing this resolver.
     pub fn flush_cache(&self) -> Result<(), DnsError> {
-        self.cache.clear()
+        let result = self.cache.clear();
+        self.proxy_cache.clear();
+        result
     }
 
     /// Resolve real addresses, never synthesizing a fake IP.
@@ -681,12 +688,63 @@ impl Resolver {
             let request = build_query(host, *qtype)?;
             let bytes = encode_message_ref(&request)?;
             let request_id = request.metadata.id;
-            for set in sets {
+            // The proxy-server path is the only direct-only resolution. Keep
+            // its answers in a separate cache, keyed by the actual question.
+            let cache_name = (direct_only
+                && _original == host
+                && self.proxy_cache.enabled()
+                && request.queries.len() == 1)
+                .then(|| request.queries[0].name().clone());
+            for (set_index, set) in sets.iter().enumerate() {
+                let key = cache_name
+                    .as_ref()
+                    .map(|name| ProxyCacheKey::new(name.clone(), *qtype, set.id()));
+                let mut owner = None;
+                if *qtype == RecordType::A && set_index == 0 {
+                    if let Some(key) = &key {
+                        match self.proxy_cache.begin(key.clone()) {
+                            Begin::Hit(addresses) => return Ok(addresses),
+                            Begin::Wait {
+                                mut receiver,
+                                deadline,
+                            } => {
+                                // One absolute window from the first
+                                // registration; recheck exactly once.
+                                let _ = timeout_at(deadline, receiver.changed()).await;
+                                if let Some(addresses) = self.proxy_cache.get(key) {
+                                    return Ok(addresses);
+                                }
+                            }
+                            Begin::Owner(lease) => owner = Some(lease),
+                            Begin::Bypass => {}
+                        }
+                    }
+                } else if let Some(key) = &key
+                    && let Some(addresses) = self.proxy_cache.get(key)
+                {
+                    return Ok(addresses);
+                }
                 match self
                     .query_set(&bytes, request_id, set, direct_only, Some((host, *qtype)))
                     .await
                 {
                     Ok((_, message)) => {
+                        let addresses = extract_addresses(&message, *qtype);
+                        let cacheable = key.and_then(|key| {
+                            let received_at = Instant::now();
+                            let ttl = cacheable_ttl(&request, &message, &addresses)?;
+                            self.cache_addresses_are_real(&addresses)
+                                .then(|| (key, received_at + Duration::from_secs(u64::from(ttl))))
+                        });
+                        if let Some((key, expires)) = cacheable {
+                            if let Some(owner) = owner {
+                                owner.complete(&addresses, expires);
+                            } else {
+                                self.proxy_cache.publish(key, &addresses, expires);
+                            }
+                        } else {
+                            drop(owner);
+                        }
                         #[cfg(target_os = "linux")]
                         if let Ok(alias) = (_original != host)
                             .then(|| Name::from_str_relaxed(_original))
@@ -694,10 +752,15 @@ impl Resolver {
                         {
                             self.learn_answers(&request, &message, alias.as_ref(), None);
                         }
-                        return Ok(extract_addresses(&message, *qtype));
+                        return Ok(addresses);
                     }
-                    Err(error) if error.is_socket_policy_error() => return Err(error),
-                    Err(error) => remember_dns_error(&mut last_error, error),
+                    Err(error) => {
+                        drop(owner);
+                        if error.is_socket_policy_error() {
+                            return Err(error);
+                        }
+                        remember_dns_error(&mut last_error, error);
+                    }
                 }
             }
         }
@@ -807,6 +870,22 @@ impl Resolver {
                     .map(|allocator| allocator.contains(address))
             })
             .unwrap_or(false)
+    }
+
+    /// Cache only addresses that are not in the configured fake-IP range.
+    /// Canonicalization also catches IPv4-mapped IPv6 addresses, which the
+    /// allocator's IPv4 range check would otherwise miss. This changes only
+    /// whether an answer is cached, never the answer returned to the caller.
+    fn cache_addresses_are_real(&self, addresses: &[IpAddr]) -> bool {
+        let Some(fake) = &self.fake else {
+            return true;
+        };
+        match fake.allocator.lock() {
+            Ok(allocator) => addresses
+                .iter()
+                .all(|address| !allocator.contains(address.to_canonical())),
+            Err(_) => false,
+        }
     }
 
     fn fake_eligible(&self, domain: &str) -> bool {
