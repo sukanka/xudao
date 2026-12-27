@@ -246,15 +246,19 @@ async fn late_owner_cannot_replace_newer_answers_or_leases() {
     assert_eq!(cache.get(&cache_key), Some(vec![IpAddr::V4(OTHER)]));
 
     cache.clear();
-    let Begin::Owner(refill) = cache.begin(cache_key.clone()) else {
-        panic!("expected refill owner");
+    let Begin::Owner(old) = cache.begin(cache_key.clone()) else {
+        panic!("expected old owner");
     };
     cache.clear();
-    refill.complete(
+    let Begin::Owner(uncacheable) = cache.begin(cache_key.clone()) else {
+        panic!("expected new owner");
+    };
+    drop(uncacheable);
+    old.complete(
         &[IpAddr::V4(ADDRESS)],
         Instant::now() + Duration::from_secs(30),
     );
-    assert_eq!(cache.get(&cache_key), Some(vec![IpAddr::V4(ADDRESS)]));
+    assert!(cache.get(&cache_key).is_none());
 
     cache.clear();
     let Begin::Owner(old) = cache.begin(cache_key.clone()) else {

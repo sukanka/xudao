@@ -730,19 +730,17 @@ impl Resolver {
                 {
                     Ok((_, message)) => {
                         let addresses = extract_addresses(&message, *qtype);
-                        let received_at = Instant::now();
-                        if let Some(key) = key {
-                            if let Some(ttl) = cacheable_ttl(&request, &message, &addresses)
-                                && self.cache_addresses_are_real(&addresses)
-                            {
-                                let expires = received_at + Duration::from_secs(u64::from(ttl));
-                                if let Some(owner) = owner {
-                                    owner.complete(&addresses, expires);
-                                } else {
-                                    self.proxy_cache.publish(key, &addresses, expires);
-                                }
+                        let cacheable = key.and_then(|key| {
+                            let received_at = Instant::now();
+                            let ttl = cacheable_ttl(&request, &message, &addresses)?;
+                            self.cache_addresses_are_real(&addresses)
+                                .then(|| (key, received_at + Duration::from_secs(u64::from(ttl))))
+                        });
+                        if let Some((key, expires)) = cacheable {
+                            if let Some(owner) = owner {
+                                owner.complete(&addresses, expires);
                             } else {
-                                drop(owner);
+                                self.proxy_cache.publish(key, &addresses, expires);
                             }
                         } else {
                             drop(owner);

@@ -65,15 +65,24 @@ struct State {
 }
 
 impl State {
-    fn get_fresh(&mut self, key: &ProxyCacheKey, now: Instant) -> Option<Vec<IpAddr>> {
-        let entry = self.entries.get(key)?;
+    fn has_fresh(&mut self, key: &ProxyCacheKey, now: Instant) -> bool {
+        let Some(entry) = self.entries.get(key) else {
+            return false;
+        };
         if entry.expires <= now {
             let seq = entry.seq;
             self.entries.remove(key);
             self.order.remove(&seq);
+            return false;
+        }
+        true
+    }
+
+    fn get_fresh(&mut self, key: &ProxyCacheKey, now: Instant) -> Option<Vec<IpAddr>> {
+        if !self.has_fresh(key, now) {
             return None;
         }
-        Some(entry.addresses.clone())
+        self.entries.get(key).map(|entry| entry.addresses.clone())
     }
 
     fn store(
@@ -146,19 +155,17 @@ impl Owner<'_> {
                 .inflight
                 .get(&self.lease.key)
                 .is_some_and(|current| Arc::ptr_eq(current, &self.lease));
-            let fresh = state.get_fresh(&self.lease.key, Instant::now());
-            // Publish only when no fresh answer exists and either this lease is
-            // still current or it was removed without a replacement (a flush).
-            // A replaced lease must never publish over or retire the new one.
-            if fresh.is_none() && (current || !state.inflight.contains_key(&self.lease.key)) {
-                state.store(
-                    self.cache.capacity,
-                    self.lease.key.clone(),
-                    addresses,
-                    expires,
-                );
-            }
+            // A flushed or superseded owner is no longer current and must
+            // never publish its late answer or retire the replacement lease.
             if current {
+                if !state.has_fresh(&self.lease.key, Instant::now()) {
+                    state.store(
+                        self.cache.capacity,
+                        self.lease.key.clone(),
+                        addresses,
+                        expires,
+                    );
+                }
                 state.inflight.remove(&self.lease.key);
             }
             self.lease.notify.clone()
@@ -292,7 +299,7 @@ impl ProxyCache {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.get_fresh(&key, Instant::now()).is_some() {
+        if state.has_fresh(&key, Instant::now()) {
             return;
         }
         state.store(self.capacity, key, addresses, expires);
