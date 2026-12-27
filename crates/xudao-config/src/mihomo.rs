@@ -33,9 +33,13 @@ use crate::stream_transport::{
     GrpcTransportOptions, H2TransportOptions, HttpOptions, StringOrList,
 };
 use crate::vless;
-use crate::{BuildResult, warn_extra};
+use crate::{BuildResult, MAX_CONFIG_BYTES, warn_extra};
 
 const MAX_PROVIDER_PROXIES: usize = 100_000;
+
+/// Upper bound on rules compiled from `SUB-RULE` blocks. Every guarded entry
+/// repeats its parent condition, so the expansion is bounded before it is built.
+const MAX_SUB_RULE_RULES: usize = 100_000;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -108,6 +112,8 @@ struct MihomoConfig {
     proxy_groups: Vec<MihomoGroup>,
     #[serde(default)]
     rules: Vec<String>,
+    #[serde(default)]
+    sub_rules: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     rule_providers: BTreeMap<String, RuleProviderInput>,
     #[serde(default)]
@@ -1110,7 +1116,7 @@ pub(crate) fn parse_with_files(
     let mut providers = ProviderSet::load(raw.rule_providers, base, files, &mut warnings)?;
     let rules = match native.rules {
         Some(rules) => native::convert_rules(rules, &mut providers, files)?,
-        None => convert_rules(&raw.rules, &mut providers, files)?,
+        None => convert_rules(&raw.rules, &mut providers, files, &raw.sub_rules)?,
     };
 
     providers.validate_unused(files)?;
@@ -1193,10 +1199,19 @@ fn convert_rules(
     entries: &[String],
     providers: &mut ProviderSet,
     files: &ProviderFiles<'_>,
+    sub_rules: &BTreeMap<String, Vec<String>>,
 ) -> Result<Vec<Rule>, ConfigError> {
     let mut rules = Vec::with_capacity(entries.len());
+    let mut sub_rule_bytes = 0usize;
     for (index, rule) in entries.iter().enumerate() {
         let fields: Vec<&str> = rule.split(',').map(str::trim).collect();
+        if fields
+            .first()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("SUB-RULE"))
+        {
+            convert_sub_rule(index, rule, sub_rules, &mut rules, &mut sub_rule_bytes)?;
+            continue;
+        }
         if fields
             .first()
             .is_some_and(|kind| kind.eq_ignore_ascii_case("RULE-SET"))
@@ -1232,6 +1247,88 @@ fn convert_rules(
     }
 
     Ok(rules)
+}
+
+/// Compile `SUB-RULE,(condition),name` into ordered guarded rules.
+///
+/// Every entry of the referenced `sub-rules` block becomes one `Rule::And`
+/// whose first condition is the shared parent guard. This evaluates the parent
+/// first, preserves the configured entry order, lets a guarded `MATCH` select a
+/// target, and falls through to the next top-level rule when the block has no
+/// matching entry.
+fn convert_sub_rule(
+    index: usize,
+    rule: &str,
+    sub_rules: &BTreeMap<String, Vec<String>>,
+    out: &mut Vec<Rule>,
+    expanded_bytes: &mut usize,
+) -> Result<(), ConfigError> {
+    let invalid =
+        |detail: String| ConfigError::Invalid(format!("rule {} (`{rule}`): {detail}", index + 1));
+    // The name is the last field, so the condition keeps its parentheses and
+    // the logical-rule parser validates the whole guard.
+    let (head, name) = rule
+        .rsplit_once(',')
+        .ok_or_else(|| invalid("SUB-RULE expects `SUB-RULE,(condition),name`".to_string()))?;
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(invalid("SUB-RULE name is empty".to_string()));
+    }
+    let condition = head
+        .split_once(',')
+        .map_or("", |(_, condition)| condition.trim());
+    if condition.is_empty() {
+        return Err(invalid("SUB-RULE condition is empty".to_string()));
+    }
+    // Reuse the logical parser: it parses a target-less condition, handles
+    // `no-resolve`, rejects `MATCH` inside conditions, and rejects unsupported
+    // types such as `RULE-SET` and nested `SUB-RULE`.
+    let guard = match Rule::parse_mihomo(&format!("AND,({condition}),{name}"))
+        .map_err(|error| invalid(format!("invalid SUB-RULE condition `{condition}`: {error}")))?
+    {
+        Rule::And { mut rules, .. } if rules.len() == 1 => rules.remove(0),
+        _ => {
+            return Err(invalid(
+                "SUB-RULE condition must be a single rule".to_string(),
+            ));
+        }
+    };
+    let entries = sub_rules
+        .get(name)
+        .ok_or_else(|| invalid(format!("unknown sub-rule `{name}`")))?;
+    if entries.is_empty() {
+        return Err(invalid(format!("sub-rule `{name}` has no rules")));
+    }
+    if out.len().saturating_add(entries.len()) > MAX_SUB_RULE_RULES {
+        return Err(invalid(format!(
+            "sub-rules expand beyond the {MAX_SUB_RULE_RULES}-rule limit"
+        )));
+    }
+    let guard_bytes = condition.len().saturating_add(name.len());
+    for (position, entry) in entries.iter().enumerate() {
+        let entry = entry.trim();
+        // Every entry repeats the guard, so bound the copied source bytes
+        // before cloning one more time.
+        *expanded_bytes = (*expanded_bytes).saturating_add(guard_bytes.saturating_add(entry.len()));
+        if *expanded_bytes as u64 > MAX_CONFIG_BYTES {
+            return Err(invalid(format!(
+                "sub-rules expand beyond the {MAX_CONFIG_BYTES}-byte guard budget"
+            )));
+        }
+        let parsed = Rule::parse_mihomo(entry).map_err(|error| {
+            invalid(format!(
+                "sub-rule `{name}` entry {} (`{entry}`): {error}",
+                position + 1
+            ))
+        })?;
+        let target = parsed.target().to_owned();
+        let rules = match parsed {
+            Rule::Match { .. } => vec![guard.clone()],
+            other => vec![guard.clone(), other],
+        };
+        out.push(Rule::And { rules, target });
+    }
+    Ok(())
 }
 
 fn is_reserved(name: &str) -> bool {

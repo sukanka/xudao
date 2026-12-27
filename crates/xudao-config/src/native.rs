@@ -488,6 +488,10 @@ pub(crate) enum NativeRule {
         value: String,
         target: String,
     },
+    DomainRegex {
+        value: String,
+        target: String,
+    },
     IpCidr {
         value: String,
         target: String,
@@ -571,6 +575,9 @@ pub(crate) enum NativeCondition {
         value: String,
     },
     DomainKeyword {
+        value: String,
+    },
+    DomainRegex {
         value: String,
     },
     IpCidr {
@@ -1628,6 +1635,12 @@ fn convert_rule(rule: NativeRule) -> Result<Rule, ConfigError> {
             validate_nonempty(&target, "rule target")?;
             Ok(Rule::DomainKeyword { value, target })
         }
+        NativeRule::DomainRegex { value, target } => {
+            validate_nonempty(&value, "domain-regex value")?;
+            validate_nonempty(&target, "rule target")?;
+            Rule::domain_regex(value, target)
+                .map_err(|error| ConfigError::Invalid(error.to_string()))
+        }
         NativeRule::IpCidr {
             value,
             target,
@@ -1766,6 +1779,11 @@ fn convert_condition(condition: NativeCondition) -> Result<Rule, ConfigError> {
         NativeCondition::DomainKeyword { value } => {
             validate_nonempty(&value, "domain-keyword value")?;
             Ok(Rule::DomainKeyword { value, target })
+        }
+        NativeCondition::DomainRegex { value } => {
+            validate_nonempty(&value, "domain-regex value")?;
+            Rule::domain_regex(value, target)
+                .map_err(|error| ConfigError::Invalid(error.to_string()))
         }
         NativeCondition::IpCidr { value, no_resolve } => {
             let value = parse_cidr(&value)?;
