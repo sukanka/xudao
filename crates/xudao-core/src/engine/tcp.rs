@@ -55,6 +55,29 @@ impl Preference {
         }
         Some(group.members.get(self.failed_member)?.as_str())
     }
+
+    /// The exact recent failed peer this confirmation still avoids, but only
+    /// when the confirmation was recorded strictly after the leaf's latest UDP
+    /// failure on the shared monotonic UDP epoch in whole milliseconds. Equal,
+    /// missing or newer-failure evidence keeps the original behavior.
+    pub(super) fn confirmed_recent_failure<'a>(
+        &self,
+        group: &'a ProxyGroup,
+        primary: &str,
+        udp_epoch: Instant,
+        last_failure_ms: i64,
+    ) -> Option<&'a str> {
+        let confirmed_ms = i64::try_from(
+            self.confirmed_at
+                .saturating_duration_since(udp_epoch)
+                .as_millis(),
+        )
+        .ok()?;
+        if last_failure_ms < 0 || confirmed_ms <= last_failure_ms {
+            return None;
+        }
+        self.recent_failure(group, primary)
+    }
 }
 
 /// Use the configured spelling for the dashboard. Both routing paths still
