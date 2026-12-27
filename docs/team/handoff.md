@@ -2,7 +2,7 @@
 
 ## Current checkpoint · 2026-12-27
 
-Linux `v0.2.14` (`8a8d09c`, Arch `0.2.14-1`) is published, installed and serving.
+Linux `v0.2.15` (`3175b2f`, Arch `0.2.15-1`) is published, installed and serving.
 The release is Latest with nine assets, all six official workflows succeeded on
 their first attempt, and the approved package was verified and installed with
 one controlled restart. Keep the [board](board.toml) and handoff local.
@@ -773,6 +773,69 @@ delays. No secondary history comparison applied. U matched its unchanged pin
 in 31 early and 16 steady snapshots. These previews cannot establish actual
 egress or causation. Sites were not revisited and no browsing benefit was
 established.
+
+## Linux recovery in v0.2.15
+
+XUD-325 keeps one TCP setup retry for an eligible unpinned URLTest without an
+active confirmation. If the first measured backup duplicates the failed proxy's
+parsed definition, a differently configured measured runner-up can take its
+place. Sharing an address alone is insufficient. There is no third search,
+extra attempt or replay. XUD-344 left a transient port conflict unexplained.
+XUD-353 confirmed deliveries in separate controls but omitted HTTP listener
+ownership checks.
+
+XUD-326 checks every eligible unpinned group when a provider update is
+published. It clears a replaced automatic winner only with unchanged member
+order and health settings, a single eager source, no private checks or
+overrides, a failure threshold above one and a retained sibling with positive
+delay and rank and zero failures. XUD-346 preserved a case-only rename, then saw
+two automatic groups switch after the definition changed. The pinned group
+waited for its threshold. The earlier permissive XUD-322 trials were excluded.
+
+XUD-340 can keep a confirmed choice for new application TCP flows and previews
+when UDP alignment proposes the same recently failed peer without a verified
+reply advantage. The unpinned direct-proxy URLTest needs a positive,
+failure-free measurement and a confirmation strictly newer in whole milliseconds
+than the latest of two UDP failures. Equal or missing times and later failures
+leave alignment unchanged. Actual UDP routing and the original confirmation
+lifetime are unchanged.
+
+In the isolated XUD-338 and XUD-343 comparison, the first request still took
+about five seconds. The second fell from 5.003486 s to 2.898 ms using the same
+native route-to-close timing. In XUD-354 the confirmed choice then went silent
+without new UDP evidence. The second request took 5.004100 s including its retry
+and the next took 1.719 ms. Each delivered once. These cases establish no
+general latency bound. XUD-349 approved `6c630e8` for version preparation only.
+
+## v0.2.15 release and observations
+
+XUD-350 prepared `3175b2f`. XUD-351 passed formatting, Clippy, four packaging
+and 13 verifier checks. The namespace manifest listed 19 cases. Privileged runs
+were skipped. The local build lacked the embedded object. The official archives
+were checked separately.
+
+XUD-352 made six local preview reads against a plan of three and exposed a
+display label internally. A temporary pointer used a fixed path without checking
+for a prior file and was removed. The first two restricted transports stalled
+before any write. XUD-362 carried the XUD-355 release and was retired before
+installation. All six workflows passed on their first attempt. The nine
+downloads matched official digests and all eight manifest entries checked out.
+No independent package signature was verified.
+
+XUD-356 upgraded one package offline and requested one restart at 11:00:39
+local time. All 25 files were intact. Configuration, 26 manual choices, both
+pins and dual-stack TCP and UDP capture were preserved. One new backup brought
+the total to nine. A later host boot at 11:20:00 and service start at 11:20:07
+were separate events. Their cause was not established.
+
+XUD-357 missed the early window. A later attempt around 11:47 stopped after one
+sample because aggregation failed. A separate window ran from 11:49:25 to
+11:59:25, about 29 minutes into the later service run. It collected 61 local
+previews ten seconds apart without retries or connection reads. The browsing
+group had no switches or three-sample returns despite 72 changes in same-member
+histories across ten rounds. The 11 URLTest groups changed twice in total, with
+no three-sample returns or returns within 60 seconds. These previews establish
+neither actual egress nor a cause.
 
 ## Other roadmap items
 

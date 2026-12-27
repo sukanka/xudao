@@ -1762,3 +1762,93 @@ depends_on = ["XUD-265", "XUD-304"]
 write_scopes = []
 acceptance = "Keep steady and early measurements separate."
 result = "Both steady windows had zero browsing changes or short returns, with five total URLTest changes on v0.2.14 and two on v0.2.13."
+
+[[tasks]]
+id = "XUD-325"
+title = "Avoid duplicating a failed proxy on the single TCP retry"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-302"]
+write_scopes = ["crates/xudao-core/src/engine/tcp.rs"]
+acceptance = "Prefer a measured runner-up only when the first backup duplicates the failed definition."
+result = "The existing retry can choose a different measured definition in one ranking pass without another attempt or a longer deadline."
+
+[[tasks]]
+id = "XUD-326"
+title = "Drop replaced automatic winners at publication"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-325"]
+write_scopes = ["crates/xudao-core/src/engine.rs", "crates/xudao-core/src/health.rs"]
+acceptance = "Check every eligible group and preserve manual choices."
+result = "A changed definition can retire its saved winner when an unchanged healthy alternative remains, including after an earlier case-only rename."
+
+[[tasks]]
+id = "XUD-340"
+title = "Preserve a newer TCP confirmation during alignment"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-326", "XUD-284"]
+write_scopes = ["crates/xudao-core/src/engine/tcp.rs", "crates/xudao-core/src/engine/udp_route.rs"]
+acceptance = "Reject only the recently failed peer under strict timing and health checks."
+result = "A newer confirmation can retain the working choice for new TCP flows and previews without changing UDP routing or extending the confirmation."
+
+[[tasks]]
+id = "XUD-349"
+title = "Review the combined recovery changes"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-325", "XUD-326", "XUD-340"]
+write_scopes = []
+acceptance = "Check the final control runs, adverse cases and evidence limits."
+result = "Independent review approved 6c630e8 for version preparation only and retained the reverse stall as a known limitation."
+
+[[tasks]]
+id = "XUD-350"
+title = "Prepare v0.2.15 version metadata"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-349"]
+write_scopes = ["Cargo.toml", "Cargo.lock", "android/app/build.gradle.kts", "packaging/arch/PKGBUILD"]
+acceptance = "Update the four version files without changing dependencies or SDK levels."
+result = "Commit 3175b2f updated 13 internal packages, Arch 0.2.15-1 and Android version code 14 while retaining minimum API 34."
+
+[[tasks]]
+id = "XUD-351"
+title = "Check the exact release commit offline"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-350"]
+write_scopes = []
+acceptance = "Run the existing locked release checks."
+result = "The first run passed with 1,775 distinct Rust passes, zero failures, 45 ignored, 39 Python checks and 21 compatibility cases."
+
+[[tasks]]
+id = "XUD-355"
+title = "Publish and verify v0.2.15"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-349", "XUD-350", "XUD-351"]
+write_scopes = ["crates/xudao-core/src/engine/tcp.rs", "crates/xudao-core/src/engine.rs", "crates/xudao-core/src/health.rs", "crates/xudao-core/src/engine/udp_route.rs", "Cargo.toml", "Cargo.lock", "android/app/build.gradle.kts", "packaging/arch/PKGBUILD"]
+acceptance = "Verify the official branch, tag, workflows and downloads."
+result = "The branch and tag matched 3175b2f, all six workflows passed on the first attempt and all nine downloads matched official sizes and digests."
+
+[[tasks]]
+id = "XUD-356"
+title = "Install the verified Arch package"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-304", "XUD-355"]
+write_scopes = []
+acceptance = "Keep rollback media, configuration, preferences and dual-stack capture intact."
+result = "One offline package upgrade and one controlled restart left all 25 package files intact with nine protected backup sets."
+
+[[tasks]]
+id = "XUD-357"
+title = "Measure automatic choices in a separate runtime window"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-356"]
+write_scopes = []
+acceptance = "Keep the missed early window and the interrupted attempt separate."
+result = "Across 61 snapshots the browsing group never switched and the 11 URLTest groups changed twice in total with no short returns."
