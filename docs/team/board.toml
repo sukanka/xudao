@@ -1912,3 +1912,83 @@ depends_on = ["XUD-367", "XUD-368"]
 write_scopes = []
 acceptance = "Fast-forward public master with product changes only and verify the official tag, Latest status and asset checksums."
 result = "Public master advanced to ab78136. GitHub marked v0.2.16 as Latest and the tag matched that commit. Release run 52061272520 and Linux cross-builds passed. The downloaded SHA256SUMS matched its GitHub digest and all eight entries matched the GitHub asset digests."
+
+[[tasks]]
+id = "XUD-374"
+title = "Identify the category API denial"
+owner = "qa"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Classify one anonymous GET and stop at verification."
+result = "The API returned HTTP/2 403 with text/html and a cf-mitigated challenge header."
+
+[[tasks]]
+id = "XUD-378"
+title = "Allow exact domain blocks for application UDP/443 on Linux"
+owner = "dev"
+status = "done"
+depends_on = []
+write_scopes = ["crates/xudao-config/src/load.rs", "crates/xudao-config/src/model.rs", "crates/xudao-core/src/engine/domain.rs", "crates/xudao-core/src/engine/domain_tests.rs"]
+acceptance = "Keep the list empty by default and preserve TCP, inferred names and included YAML rules."
+result = "In Rule mode, 0c13610 makes the Linux daemon reject new application UDP/443 flows when an explicit domain or fake-IP name exactly matches the list, including non-QUIC traffic."
+
+[[tasks]]
+id = "XUD-389"
+title = "Explain the UDP/443 option in both configuration guides"
+owner = "dev"
+status = "done"
+depends_on = []
+write_scopes = ["docs/config.md", "docs/i18n/zh-CN/config.md"]
+acceptance = "Document scope and fallback limits in English and Simplified Chinese."
+result = "03904de explains block_udp_443_domains and leaves TCP retry to the client."
+
+[[tasks]]
+id = "XUD-381"
+title = "Prepare v0.2.17 version metadata"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-378", "XUD-389"]
+write_scopes = ["Cargo.toml", "Cargo.lock", "android/app/build.gradle.kts", "packaging/arch/PKGBUILD"]
+acceptance = "Align package versions without changing dependencies or SDK levels."
+result = "0430d02 updated 13 workspace packages and set the Arch version to 0.2.17-1."
+
+[[tasks]]
+id = "XUD-384"
+title = "Check the v0.2.17 release revision"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-381"]
+write_scopes = []
+acceptance = "Run workspace and packaging checks and identify any coverage gaps."
+result = "Formatting, workspace Clippy with warnings denied, 1,778 Rust tests (45 ignored), 39 Python checks, 21 mihomo cases, packaging, eBPF byte verification and benchmark compilation passed. The netns manifest listed 19 cases. The full privileged suite did not run."
+
+[[tasks]]
+id = "XUD-385"
+title = "Publish and verify v0.2.17"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-384"]
+write_scopes = []
+acceptance = "Publish only the reviewed product commits and verify the release and asset digests."
+result = "Public master advanced three commits from ab78136 to 0430d02. Release run 52132512941 and Linux cross-builds passed. The downloaded SHA256SUMS and all eight entries matched their respective GitHub API digests."
+
+[[tasks]]
+id = "XUD-386"
+title = "Upgrade the Arch package and enable one exact domain"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-385"]
+write_scopes = []
+acceptance = "Verify the package and configuration, preserve rollback media and check service health after one restart."
+result = "The official 0.2.17-1 package matched the checksum and API digest, all 25 files were intact and the service was healthy after one restart."
+
+[[tasks]]
+id = "XUD-388"
+title = "Check category navigation after the upgrade"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-386"]
+write_scopes = []
+acceptance = "Use a fresh anonymous browser and stop at any verification page."
+result = "Chrome received an HTTP/2 403 challenge on the home page before any category click, leaving signed-in navigation unverified."
