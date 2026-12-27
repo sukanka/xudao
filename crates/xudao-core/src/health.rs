@@ -245,13 +245,6 @@ impl HealthState {
         resolve_selected(selection, members).and_then(|index| members.get(index))
     }
 
-    /// The saved automatic record's spelling and index for one group.
-    pub(crate) fn selected_record(&self, group: &str) -> Option<(String, Option<usize>)> {
-        read_lock(&self.selected)
-            .get(group)
-            .map(|selected| (selected.name.clone(), selected.index))
-    }
-
     /// Remove only the saved record that still matches the inspected one.
     pub(crate) fn remove_selected_if(&self, group: &str, name: &str, index: Option<usize>) {
         let mut selected = write_lock(&self.selected);

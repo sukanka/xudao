@@ -2579,9 +2579,7 @@ impl EngineState {
             return;
         }
         for name in &plan.url_test_groups {
-            if self.reconcile_replaced_winner(previous, retained, provider, name) {
-                break;
-            }
+            self.reconcile_replaced_winner(previous, retained, provider, name);
         }
     }
 
@@ -2591,28 +2589,28 @@ impl EngineState {
         retained: &BTreeSet<String>,
         provider: &str,
         name: &str,
-    ) -> bool {
+    ) {
         let Some(group) = self.groups.get(name) else {
-            return false;
+            return;
         };
         let Some(old_group) = previous.groups.get(name) else {
-            return false;
+            return;
         };
         if group.kind != GroupKind::UrlTest
             || old_group.kind != GroupKind::UrlTest
             || group.members != old_group.members
         {
-            return false;
+            return;
         }
         let max_failed_times = group_max_failed_times(group);
         if max_failed_times <= 1 || max_failed_times != group_max_failed_times(old_group) {
-            return false;
+            return;
         }
         let Some(plan) = self.group_health.get(name) else {
-            return false;
+            return;
         };
         let Some(old_plan) = previous.group_health.get(name) else {
-            return false;
+            return;
         };
         if !plan.scoped_backup
             || !old_plan.scoped_backup
@@ -2627,44 +2625,34 @@ impl EngineState {
             || !plan.shared_providers.contains(provider)
             || !old_plan.shared_providers.contains(provider)
         {
-            return false;
+            return;
         }
         let selected = self.group_selection.load();
         let old_selected = previous.group_selection.load();
         if selected.fixed(name).is_some() || old_selected.fixed(name).is_some() {
-            return false;
+            return;
         }
-        let Some(saved) = self.shared.health.selected_record(name) else {
-            return false;
-        };
-        let Some(winner) = self.shared.health.selected_for(name, &group.members) else {
-            return false;
+        // `retained` already carries the full definition comparison: a member
+        // present in both snapshots but absent here was replaced.
+        let Some((index, winner)) = self.shared.health.selected_indexed(name, &group.members)
+        else {
+            return;
         };
         let Some((canonical, _)) = self.find_outbound(winner) else {
-            return false;
+            return;
         };
-        let Some((old_canonical, _)) = previous.find_outbound(winner) else {
-            return false;
-        };
-        if canonical != old_canonical {
-            return false;
-        }
-        let Some(new_definition) = self.config.outbounds.get(canonical) else {
-            return false;
-        };
-        let Some(old_definition) = previous.config.outbounds.get(canonical) else {
-            return false;
-        };
-        if new_definition == old_definition {
-            return false;
-        }
-        if self.provider_nodes.get(canonical).map(String::as_str) != Some(provider)
+        if !previous
+            .find_outbound(winner)
+            .is_some_and(|(old, _)| old == canonical)
+            || !self.config.outbounds.contains_key(canonical)
+            || !previous.config.outbounds.contains_key(canonical)
+            || retained.contains(canonical)
+            || self.provider_nodes.get(canonical).map(String::as_str) != Some(provider)
             || previous.provider_nodes.get(canonical).map(String::as_str) != Some(provider)
         {
-            return false;
+            return;
         }
         let health = self.group_health_view(name, group);
-        let mut qualified = false;
         for member in &group.members {
             let Some((member, _)) = self.find_outbound(member) else {
                 continue;
@@ -2683,16 +2671,12 @@ impl EngineState {
                 && delay.is_some_and(|delay| delay > 0)
                 && rank.is_some_and(|rank| rank > 0 && rank != u32::MAX)
             {
-                qualified = true;
+                self.shared
+                    .health
+                    .remove_selected_if(name, winner.as_str(), Some(index));
                 break;
             }
         }
-        if qualified {
-            self.shared
-                .health
-                .remove_selected_if(name, saved.0.as_str(), saved.1);
-        }
-        true
     }
 
     fn cache_direct_selectors(&mut self) {
