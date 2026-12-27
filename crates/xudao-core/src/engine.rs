@@ -2598,7 +2598,7 @@ impl EngineState {
         };
         if group.kind != GroupKind::UrlTest
             || old_group.kind != GroupKind::UrlTest
-            || group.members != old_group.members
+            || group.members.len() != old_group.members.len()
         {
             return;
         }
@@ -2632,24 +2632,42 @@ impl EngineState {
         if selected.fixed(name).is_some() || old_selected.fixed(name).is_some() {
             return;
         }
-        // `retained` already carries the full definition comparison: a member
-        // present in both snapshots but absent here was replaced.
-        let Some((index, winner)) = self.shared.health.selected_indexed(name, &group.members)
+        // The retained set already compared definitions. Resolve the saved
+        // identity once, allowing only the spelling case retained across the
+        // earlier publication.
+        let Some((index, saved, winner)) = self
+            .shared
+            .health
+            .selected_alias_indexed(name, &group.members)
         else {
             return;
         };
+        let Some(old_member) = old_group.members.get(index) else {
+            return;
+        };
+        if old_member != winner {
+            return;
+        }
         let Some((canonical, _)) = self.find_outbound(winner) else {
             return;
         };
-        if !previous
-            .find_outbound(winner)
-            .is_some_and(|(old, _)| old == canonical)
-            || !self.config.outbounds.contains_key(canonical)
+        if !self.config.outbounds.contains_key(canonical)
             || !previous.config.outbounds.contains_key(canonical)
             || retained.contains(canonical)
+        {
+            return;
+        }
+        if !previous
+            .find_outbound(old_member)
+            .is_some_and(|(old, _)| old == canonical)
             || self.provider_nodes.get(canonical).map(String::as_str) != Some(provider)
             || previous.provider_nodes.get(canonical).map(String::as_str) != Some(provider)
         {
+            return;
+        }
+        // Only a confirmed replaced winner reaches the full membership check
+        // and the ordered witness search.
+        if group.members != old_group.members {
             return;
         }
         let health = self.group_health_view(name, group);
@@ -2673,7 +2691,7 @@ impl EngineState {
             {
                 self.shared
                     .health
-                    .remove_selected_if(name, winner.as_str(), Some(index));
+                    .remove_selected_if(name, saved.as_str(), Some(index));
                 break;
             }
         }

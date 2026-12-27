@@ -271,6 +271,23 @@ impl HealthState {
         (member.as_str() == selection.name.as_str()).then_some((index, member))
     }
 
+    /// Publication-only saved identity that also permits a retained spelling
+    /// case difference. Returns the original spelling, corrected index and the
+    /// current member spelling at that index.
+    pub(crate) fn selected_alias_indexed<'a>(
+        &self,
+        group: &str,
+        members: &'a [String],
+    ) -> Option<(usize, String, &'a String)> {
+        let selected = self.selected.try_read().ok()?;
+        let selection = selected.get(group)?;
+        let index = selection.index?;
+        let member = members.get(index)?;
+        member
+            .eq_ignore_ascii_case(selection.name.as_str())
+            .then(|| (index, selection.name.clone(), member))
+    }
+
     /// Carry forward group-specific observations for surviving probe targets.
     pub(crate) fn inherit_entries(&self, previous: &Self, keep: impl Fn(&str) -> bool) {
         let entries = read_lock(&previous.entries);
