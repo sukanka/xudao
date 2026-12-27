@@ -4327,7 +4327,26 @@ impl EngineState {
                 };
                 // Hold the permit before cloning the outbound and connection
                 // settings so queued targets cost nothing beyond their name.
-                let Ok(permit) = Arc::clone(semaphore).acquire_owned().await else {
+                // The acquisition is queued once and pinned: dropping and
+                // re-creating the future would give up this owner's place in
+                // line. Finished probes are published while that single
+                // acquisition is pending, so a completed observation never
+                // waits behind the next slot.
+                let acquire = Arc::clone(semaphore).acquire_owned();
+                tokio::pin!(acquire);
+                let permit = loop {
+                    let has_tasks = !tasks.is_empty();
+                    tokio::select! {
+                        biased;
+                        Some(joined) = tasks.join_next(), if has_tasks => {
+                            if !self.record_probe_outcome(owner, group, joined, &mut failed) {
+                                return;
+                            }
+                        }
+                        permit = &mut acquire => break permit,
+                    }
+                };
+                let Ok(permit) = permit else {
                     break;
                 };
                 let outbound = outbound.clone();
@@ -4359,36 +4378,53 @@ impl EngineState {
             let Some(joined) = tasks.join_next().await else {
                 break;
             };
-            let Ok((name, result)) = joined else {
-                continue;
-            };
-            let delay = match result {
-                Ok(probe) => Some(
-                    u32::try_from(probe.delay.as_millis())
-                        .unwrap_or(u32::MAX)
-                        .max(1),
-                ),
-                Err(error) => {
-                    tracing::debug!(%owner, outbound = %name, %error, "health check failed");
-                    failed = true;
-                    None
-                }
-            };
-            let active = self
-                .generation_active
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !*active {
+            if !self.record_probe_outcome(owner, group, joined, &mut failed) {
                 return;
             }
-            let health = group
-                .filter(|plan| plan.overrides.contains(&name))
-                .map_or(&*self.shared.health, |plan| &plan.observations);
-            health.record(&name, delay);
         }
         if failed {
             self.clear_failed_fallbacks(manual_revision);
         }
+    }
+
+    /// Record one joined probe observation for this owner.
+    ///
+    /// Returns `false` once the generation has been retired, so the caller stops
+    /// the round without publishing to a replacement snapshot.
+    fn record_probe_outcome(
+        &self,
+        owner: &str,
+        group: Option<&GroupHealthPlan>,
+        joined: Result<(String, xudao_proxy::Result<probe::ProbeResponse>), tokio::task::JoinError>,
+        failed: &mut bool,
+    ) -> bool {
+        let Ok((name, result)) = joined else {
+            return true;
+        };
+        let delay = match result {
+            Ok(probe) => Some(
+                u32::try_from(probe.delay.as_millis())
+                    .unwrap_or(u32::MAX)
+                    .max(1),
+            ),
+            Err(error) => {
+                tracing::debug!(%owner, outbound = %name, %error, "health check failed");
+                *failed = true;
+                None
+            }
+        };
+        let active = self
+            .generation_active
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*active {
+            return false;
+        }
+        let health = group
+            .filter(|plan| plan.overrides.contains(&name))
+            .map_or(&*self.shared.health, |plan| &plan.observations);
+        health.record(&name, delay);
+        true
     }
 
     fn clear_failed_fallbacks(&self, manual_revision: u64) {
@@ -6944,6 +6980,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn health_publishes_a_finished_probe_before_taking_the_next_slot() {
+        // Fifteen of sixteen global slots are held, so the first target takes the
+        // last free slot and finishes while the second target holds it behind a
+        // gate; the third target's acquisition is what blocks the round. The
+        // finished observation must be recorded before that acquisition resolves,
+        // for a success and for a failure.
+        timeout(Duration::from_secs(20), async {
+            for (first_status, alive) in [(200u16, true), (500, false)] {
+                let hits = Arc::new([
+                    AtomicUsize::new(0),
+                    AtomicUsize::new(0),
+                    AtomicUsize::new(0),
+                ]);
+                let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+                let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+                let address =
+                    gated_status_server(first_status, Arc::clone(&hits), seen_tx, release_rx).await;
+                let mut config = Config::default();
+                for node in ["a", "b", "c"] {
+                    config
+                        .outbounds
+                        .insert(node.to_string(), xudao_config::Outbound::Direct);
+                }
+                let mut group = ProxyGroup::new(
+                    "auto",
+                    GroupKind::UrlTest,
+                    ["a", "b", "c"].map(str::to_string).to_vec(),
+                );
+                group.url = Some(format!("http://{address}/health"));
+                config.groups.insert("auto".to_string(), group);
+                let engine = Engine::new(config).expect("engine");
+                let state = engine.current();
+                let held = Arc::clone(&engine.shared.health_probes)
+                    .acquire_many_owned(15)
+                    .await
+                    .expect("hold global permits");
+
+                let task_state = Arc::clone(&state);
+                let handle = tokio::spawn(async move {
+                    let plan = &task_state.group_health["auto"];
+                    let mut settings =
+                        ProbeSettings::new(&task_state.groups["auto"].health_check());
+                    // The gated target must not time out while the round is blocked,
+                    // so only a scheduling change can publish the earlier result.
+                    settings.timeout = Duration::from_secs(30);
+                    task_state
+                        .check_targets("auto", &plan.targets, &settings, Some(plan))
+                        .await;
+                });
+
+                timeout(Duration::from_secs(5), seen_rx)
+                    .await
+                    .expect("the second target never reached its gate")
+                    .expect("second target signal");
+                assert_eq!(engine.shared.health_probes.available_permits(), 0);
+                assert_eq!(
+                    hits[2].load(Ordering::SeqCst),
+                    0,
+                    "the third target must still be queued for a slot"
+                );
+                timeout(Duration::from_secs(2), async {
+                    loop {
+                        if engine.health_entry("a").is_some() {
+                            return;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("a finished observation was withheld behind the pending slot");
+
+                release_tx.send(()).expect("release the gate");
+                timeout(Duration::from_secs(5), handle)
+                    .await
+                    .expect("the round did not finish")
+                    .expect("the round panicked");
+                for (index, node) in ["a", "b", "c"].iter().enumerate() {
+                    assert_eq!(
+                        hits[index].load(Ordering::SeqCst),
+                        1,
+                        "{node} must be probed exactly once"
+                    );
+                }
+                let first = engine.health_entry("a").expect("first observation");
+                assert_eq!(first.alive, alive, "first observation outcome");
+                assert_eq!(first.delay.is_some(), alive, "first observation delay");
+                assert_eq!(
+                    first.consecutive_failures,
+                    u32::from(!alive),
+                    "first observation failures"
+                );
+                assert!(
+                    engine.health_entry("b").is_some_and(|entry| entry.alive),
+                    "the gated target must record a live observation"
+                );
+                assert!(
+                    engine.health_entry("c").is_some_and(|entry| entry.alive),
+                    "the queued target must record a live observation"
+                );
+                drop(held);
+            }
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
     async fn health_check_enforces_expected_status() {
         timeout(Duration::from_secs(10), async {
             let address = status_server(200).await;
@@ -7509,6 +7652,52 @@ rules: ['MATCH,adopted']"
                     let mut request = [0u8; 1024];
                     let _ = stream.read(&mut request).await;
                     hits.fetch_add(1, Ordering::SeqCst);
+                    let response = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        address
+    }
+
+    /// Serves three health checks in connection order. The second checker signals
+    /// that it holds the last permit and then waits, so an earlier finished result
+    /// can be observed while the next acquisition is still pending.
+    async fn gated_status_server(
+        first_status: u16,
+        hits: Arc<[AtomicUsize; 3]>,
+        second_seen: tokio::sync::oneshot::Sender<()>,
+        second_release: tokio::sync::oneshot::Receiver<()>,
+    ) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move {
+            let mut second_seen = Some(second_seen);
+            let mut second_release = Some(second_release);
+            for index in 0..3 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&hits);
+                let seen = if index == 1 { second_seen.take() } else { None };
+                let release = if index == 1 {
+                    second_release.take()
+                } else {
+                    None
+                };
+                tokio::spawn(async move {
+                    let mut request = [0u8; 1024];
+                    let _ = stream.read(&mut request).await;
+                    hits[index].fetch_add(1, Ordering::SeqCst);
+                    let status = if index == 0 { first_status } else { 200 };
+                    if let Some(seen) = seen {
+                        let _ = seen.send(());
+                    }
+                    if let Some(release) = release {
+                        let _ = release.await;
+                    }
                     let response = format!(
                         "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     );
