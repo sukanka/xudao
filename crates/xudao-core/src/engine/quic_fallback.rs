@@ -164,7 +164,16 @@ impl EngineState {
         flow: &'a domain::FlowTarget,
     ) -> Option<Session<'a>> {
         let fallback = self.quic_fallback.as_ref()?;
-        if flow.target.port != 443 || !matches!(route.outbound, ProxyOutbound::Hysteria2(_)) {
+        if flow.target.port != 443
+            || !matches!(
+                route.outbound,
+                ProxyOutbound::Hysteria2(_)
+                    | ProxyOutbound::Vless {
+                        udp: VlessUdpMode::Xudp,
+                        ..
+                    }
+            )
+        {
             return None;
         }
         #[cfg(target_os = "linux")]
