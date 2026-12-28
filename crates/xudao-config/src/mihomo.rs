@@ -940,19 +940,19 @@ pub(crate) fn parse_with_files(
     let allow_lan = raw.allow_lan.unwrap_or(false);
     let bind = choose_bind(raw.bind_address.as_deref(), allow_lan);
     let mut inbounds = Vec::new();
-    if let Some(port) = raw.mixed_port {
+    if let Some(port) = raw.mixed_port.filter(|port| *port != 0) {
         inbounds.push(make_inbound("mixed", bind, port, InboundProtocols::MIXED)?);
     }
-    if let Some(port) = raw.port {
+    if let Some(port) = raw.port.filter(|port| *port != 0) {
         inbounds.push(make_inbound("http", bind, port, InboundProtocols::HTTP)?);
     }
-    if let Some(port) = raw.socks_port {
+    if let Some(port) = raw.socks_port.filter(|port| *port != 0) {
         inbounds.push(make_inbound("socks", bind, port, InboundProtocols::SOCKS)?);
     }
     inbounds.extend(native::convert_inbounds(native.inbounds, &mut warnings)?);
     if inbounds.is_empty() && !files.embedded() {
         return Err(ConfigError::Invalid(
-            "mihomo config does not define mixed-port, port, or socks-port".to_string(),
+            "mihomo config enables no inbound listener".to_string(),
         ));
     }
 
@@ -1148,7 +1148,12 @@ pub(crate) fn parse_with_files(
     let ebpf = convert_ebpf(raw.ebpf, default_ebpf_enable, &mut warnings);
     let sniffer = convert_sniffer(raw.sniffer, &mut warnings)?;
 
-    let api = match raw.external_controller.as_deref() {
+    let controller = raw
+        .external_controller
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let api = match controller {
         Some(value) => Some(ApiConfig {
             listen: parse_controller_addr(value)?,
             secret: raw.secret.filter(|value| !value.is_empty()),
@@ -1500,19 +1505,41 @@ fn parse_controller_addr(value: &str) -> Result<SocketAddr, ConfigError> {
             "external-controller must not be empty".to_string(),
         ));
     }
+    let fixed_port = |port: u16| {
+        if port == 0 {
+            Err(ConfigError::Invalid(format!(
+                "external-controller: port must not be zero in `{value}`"
+            )))
+        } else {
+            Ok(port)
+        }
+    };
     if let Some(port) = value.strip_prefix(':') {
         let port = port.parse::<u16>().map_err(|error| {
             ConfigError::Invalid(format!(
                 "external-controller: invalid port in `{value}`: {error}"
             ))
         })?;
-        return Ok(SocketAddr::from(([0, 0, 0, 0], port)));
+        return Ok(SocketAddr::from(([0, 0, 0, 0], fixed_port(port)?)));
     }
-    value.parse().map_err(|error| {
+    if let Some((host, port)) = value.rsplit_once(':')
+        && host.eq_ignore_ascii_case("localhost")
+    {
+        let port = port.parse::<u16>().map_err(|error| {
+            ConfigError::Invalid(format!(
+                "external-controller: invalid port in `{value}`: {error}"
+            ))
+        })?;
+        // Resolve only the literal loopback name, without runtime DNS.
+        return Ok(SocketAddr::from(([127, 0, 0, 1], fixed_port(port)?)));
+    }
+    let address: SocketAddr = value.parse().map_err(|error| {
         ConfigError::Invalid(format!(
             "external-controller: invalid socket address `{value}`: {error}"
         ))
-    })
+    })?;
+    fixed_port(address.port())?;
+    Ok(address)
 }
 
 fn convert_proxy(
@@ -3498,6 +3525,46 @@ rules: ['MATCH,DIRECT']
                     assert_eq!(inbound.listen.ip(), expected, "{address} {allow}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn zero_listener_ports_disable_only_their_listener() {
+        let loaded =
+            crate::parse_mihomo("mixed-port: 0\nsocks-port: 7892\nrules: ['MATCH,DIRECT']\n")
+                .expect("one enabled listener");
+        assert_eq!(loaded.config.inbounds.len(), 1);
+        assert_eq!(loaded.config.inbounds[0].name, "socks");
+
+        let error =
+            crate::parse_mihomo("mixed-port: 0\nport: 0\nsocks-port: 0\nrules: ['MATCH,DIRECT']\n")
+                .expect_err("no enabled listener");
+        assert!(error.to_string().contains("enables no inbound listener"));
+    }
+
+    #[test]
+    fn blank_controller_disables_api_and_localhost_stays_loopback() {
+        let loaded = crate::parse_mihomo(
+            "mixed-port: 7890\nexternal-controller: ''\nrules: ['MATCH,DIRECT']\n",
+        )
+        .expect("blank controller");
+        assert!(loaded.config.api.is_none());
+        assert!(loaded.warnings.is_empty());
+
+        let loaded = crate::parse_mihomo(
+            "mixed-port: 7890\nexternal-controller: 'LOCALHOST:9090'\nrules: ['MATCH,DIRECT']\n",
+        )
+        .expect("loopback controller");
+        let api = loaded.config.api.expect("api");
+        assert_eq!(api.listen, "127.0.0.1:9090".parse().expect("address"));
+        assert!(loaded.warnings.is_empty());
+
+        for controller in [":0", "localhost:0", "127.0.0.1:0"] {
+            let error = crate::parse_mihomo(&format!(
+                "mixed-port: 7890\nexternal-controller: '{controller}'\nrules: ['MATCH,DIRECT']\n"
+            ))
+            .expect_err("ephemeral controller");
+            assert!(error.to_string().contains("must not be zero"));
         }
     }
 
