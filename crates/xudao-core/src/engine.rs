@@ -185,6 +185,9 @@ pub(crate) struct EngineState {
     fast_path_plan: Option<FastPathPlan>,
     outbounds: BTreeMap<String, RuntimeOutbound>,
     groups: BTreeMap<String, ProxyGroup>,
+    /// True when any configured group rejects application UDP; ordinary
+    /// configurations keep the unfiltered rule-evaluation path.
+    has_udp_disabled: bool,
     member_aliases: HashMap<String, String>,
     /// Selectors whose configured members are all direct proxy leaves. Cached
     /// at build time so a routing decision never rescans a large selector.
@@ -2390,6 +2393,7 @@ impl EngineState {
             process_resolution = FindProcessMode::Off;
         }
         let groups = runtime_groups(&config);
+        let has_udp_disabled = groups.values().any(|group| group.disable_udp);
         let member_aliases = member_aliases(&config);
         let outbound_mark = outbound_mark_for(&config);
         #[cfg(not(target_os = "linux"))]
@@ -2440,6 +2444,7 @@ impl EngineState {
             fast_path_plan,
             outbounds,
             groups,
+            has_udp_disabled,
             member_aliases,
             direct_selectors: BTreeSet::new(),
             group_selection: ArcSwap::default(),
@@ -2870,6 +2875,58 @@ struct SelectorScan {
 }
 
 impl EngineState {
+    /// Bounded, non-mutating UDP eligibility for a target subtree.
+    ///
+    /// A group is ineligible when it sets the programmatic `disable_udp`.
+    /// Select groups follow the pinned member; automatic groups qualify when
+    /// any member subtree qualifies. No activation, ranking, probe, pin change
+    /// or rotation happens here, and the selected revision is caller-supplied.
+    fn udp_subtree_eligible(&self, target: &str, selected: &Selections) -> bool {
+        let mut memo = HashMap::new();
+        self.udp_subtree_eligible_at(target, selected, 0, &mut memo)
+    }
+
+    fn udp_subtree_eligible_at<'s>(
+        &'s self,
+        target: &str,
+        selected: &Selections,
+        depth: usize,
+        memo: &mut HashMap<(&'s str, usize), bool>,
+    ) -> bool {
+        if depth > 16 {
+            // Not proven disabled: existing walk/planner depth checks reject
+            // impossible routes instead of letting filtering fall to DIRECT.
+            return true;
+        }
+        if self.find_outbound(target).is_some() {
+            return true;
+        }
+        let Some((name, group)) = self.find_group(target) else {
+            return true;
+        };
+        // Diamonds can revisit the same group at one remaining depth many
+        // times; cache that exact decision so the walk is bounded by groups x
+        // depth rather than by the number of paths.
+        if let Some(verdict) = memo.get(&(name, depth)) {
+            return *verdict;
+        }
+        if group.disable_udp {
+            memo.insert((name, depth), false);
+            return false;
+        }
+        let verdict = match group.kind {
+            GroupKind::Select => selected.member(name, group).is_some_and(|member| {
+                self.udp_subtree_eligible_at(member, selected, depth + 1, memo)
+            }),
+            _ => group
+                .members
+                .iter()
+                .any(|member| self.udp_subtree_eligible_at(member, selected, depth + 1, memo)),
+        };
+        memo.insert((name, depth), verdict);
+        verdict
+    }
+
     fn resolve_policy(
         &self,
         mode: Mode,
@@ -2896,6 +2953,29 @@ impl EngineState {
                 tcp: None,
                 udp: None,
             });
+        }
+        if network == Network::Udp && self.has_udp_disabled {
+            // Revalidate the admitted target against the effective selection;
+            // a pinned revision that no longer qualifies is rejected rather
+            // than dispatched through a disabled branch or replaced by DIRECT.
+            let selected = self.group_selection.load();
+            let rejected = match mode {
+                Mode::Global => {
+                    let target = self
+                        .implicit_global_member(GLOBAL, &selected)
+                        .unwrap_or_else(|| GLOBAL.to_string());
+                    !self.udp_subtree_eligible(&target, &selected)
+                }
+                Mode::Rule => policy
+                    .as_ref()
+                    .is_some_and(|(name, _)| !self.udp_subtree_eligible(name, &selected)),
+                Mode::Direct => false,
+            };
+            if rejected {
+                return Err(ProxyError::Protocol(
+                    "UDP rule target is disabled or its admission is stale".to_string(),
+                ));
+            }
         }
         let resolve = |name: &str| match network {
             Network::Tcp if target.port == 53 => {
@@ -8568,6 +8648,10 @@ mod global_tests {
             selector(&mut config, &name, &[&member]);
             member = name;
         }
+        let mut unrelated =
+            ProxyGroup::new("unrelated-disabled", GroupKind::Select, vec![DIRECT.into()]);
+        unrelated.disable_udp = true;
+        config.groups.insert("unrelated-disabled".into(), unrelated);
         let engine = Engine::new(config).unwrap();
         let state = engine.current();
         for network in [Network::Tcp, Network::Udp] {

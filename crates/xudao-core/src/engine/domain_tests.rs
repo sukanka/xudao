@@ -267,6 +267,271 @@ async fn agreement_compares_named_policies_and_rotates_the_group_once() {
 }
 
 #[tokio::test]
+async fn application_udp_skips_disabled_group_but_tcp_and_dns_keep_policy() {
+    let mut config = config(&["IP-CIDR,192.0.2.1/32,UdpOff", "MATCH,DIRECT"]);
+    let mut group = ProxyGroup::new(
+        "UdpOff",
+        GroupKind::Select,
+        vec![DIRECT.into(), REJECT.into()],
+    );
+    group.default_selected = Some(DIRECT.into());
+    group.disable_udp = true;
+    config.groups.insert("UdpOff".into(), group);
+    let state = state(config, &["a.test"]);
+
+    let tcp = record(&state, ADDRESS, Network::Tcp, None).await;
+    assert_eq!(tcp.rule.as_deref(), Some("IPCIDR,192.0.2.1/32"));
+
+    let udp = record(&state, ADDRESS, Network::Udp, None).await;
+    assert_eq!(udp.rule.as_deref(), Some("Match"));
+    assert_eq!(udp.destination, ADDRESS);
+
+    let dns = "192.0.2.1:53";
+    let lookup = state
+        .lookup_target(Target::parse_authority(dns).expect("target"))
+        .expect("lookup");
+    let dns = try_record(&state, lookup, Network::Udp, None)
+        .await
+        .expect("application UDP/53 also skips the disabled group");
+    assert_eq!(dns.rule.as_deref(), Some("Match"));
+
+    let infrastructure = state
+        .dns_route("UdpOff", "127.0.0.1", 53, Network::Udp)
+        .expect("infrastructure DNS keeps its route");
+    assert_eq!(infrastructure.0, DIRECT);
+}
+
+#[tokio::test]
+async fn nested_selected_disabled_group_skips_udp() {
+    let mut config = config(&["IP-CIDR,192.0.2.1/32,Outer", "MATCH,DIRECT"]);
+    let mut inner = ProxyGroup::new("Inner", GroupKind::Select, vec![DIRECT.into()]);
+    inner.disable_udp = true;
+    let mut outer = ProxyGroup::new(
+        "Outer",
+        GroupKind::Select,
+        vec!["Inner".into(), DIRECT.into()],
+    );
+    outer.default_selected = Some("Inner".into());
+    config.groups.insert("Inner".into(), inner);
+    config.groups.insert("Outer".into(), outer);
+    let state = state(config, &["a.test"]);
+
+    let tcp = record(&state, ADDRESS, Network::Tcp, None).await;
+    assert_eq!(tcp.rule.as_deref(), Some("IPCIDR,192.0.2.1/32"));
+    let udp = record(&state, ADDRESS, Network::Udp, None).await;
+    assert_eq!(udp.rule.as_deref(), Some("Match"));
+}
+
+#[tokio::test]
+async fn disabled_automatic_group_skips_without_rotation_and_never_adds_direct() {
+    let mut config = config(&["IP-CIDR,192.0.2.1/32,Pool", "MATCH,DIRECT"]);
+    config
+        .outbounds
+        .insert("second".into(), ConfigOutbound::Direct);
+    let mut pool = ProxyGroup::new(
+        "Pool",
+        GroupKind::LoadBalance,
+        vec![DIRECT.into(), "second".into()],
+    );
+    pool.disable_udp = true;
+    config.groups.insert("Pool".into(), pool);
+    let state = state(config, &["a.test"]);
+
+    let udp = record(&state, ADDRESS, Network::Udp, None).await;
+    assert_eq!(udp.rule.as_deref(), Some("Match"));
+    assert_eq!(state.balance_index("Pool", Rotation::Shared, false), 0);
+
+    let tcp = record(&state, ADDRESS, Network::Tcp, None).await;
+    assert_eq!(tcp.rule.as_deref(), Some("IPCIDR,192.0.2.1/32"));
+}
+
+#[tokio::test]
+async fn udp_exhaustion_after_skip_is_an_error_not_direct() {
+    let mut config = config(&["IP-CIDR,192.0.2.1/32,Pool"]);
+    let mut pool = ProxyGroup::new(
+        "Pool",
+        GroupKind::LoadBalance,
+        vec![DIRECT.into(), REJECT.into()],
+    );
+    pool.disable_udp = true;
+    config.groups.insert("Pool".into(), pool);
+    let state = state(config, &["a.test"]);
+    let target = Target::parse_authority(ADDRESS).expect("target");
+    let lookup = state.lookup_target(target).expect("lookup");
+
+    let error = try_record(&state, lookup, Network::Udp, None)
+        .await
+        .expect_err("skipped UDP policy must not become DIRECT");
+    assert!(
+        matches!(&error, ProxyError::Protocol(message) if message.contains("UDP-disabled")),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn nested_automatic_group_reaches_a_disabled_select_and_skips_udp() {
+    let mut config = config(&["IP-CIDR,192.0.2.1/32,Outer", "MATCH,DIRECT"]);
+    let mut disabled = ProxyGroup::new("Disabled", GroupKind::Select, vec![DIRECT.into()]);
+    disabled.disable_udp = true;
+    let mut inner = ProxyGroup::new("Inner", GroupKind::Select, vec!["Disabled".into()]);
+    inner.default_selected = Some("Disabled".into());
+    let outer = ProxyGroup::new("Outer", GroupKind::Fallback, vec!["Inner".into()]);
+    config.groups.insert("Disabled".into(), disabled);
+    config.groups.insert("Inner".into(), inner);
+    config.groups.insert("Outer".into(), outer);
+    let state = state(config, &["a.test"]);
+
+    let tcp = record(&state, ADDRESS, Network::Tcp, None).await;
+    assert_eq!(tcp.rule.as_deref(), Some("IPCIDR,192.0.2.1/32"));
+    let udp = record(&state, ADDRESS, Network::Udp, None).await;
+    assert_eq!(udp.rule.as_deref(), Some("Match"));
+}
+
+#[tokio::test]
+async fn automatic_group_skips_a_disabled_preferred_member() {
+    let mut config = config(&["IP-CIDR,192.0.2.1/32,Auto", "MATCH,DIRECT"]);
+    let mut blocked = ProxyGroup::new("Blocked", GroupKind::Select, vec![DIRECT.into()]);
+    blocked.disable_udp = true;
+    let auto = ProxyGroup::new(
+        "Auto",
+        GroupKind::UrlTest,
+        vec!["Blocked".into(), DIRECT.into()],
+    );
+    config.groups.insert("Blocked".into(), blocked);
+    config.groups.insert("Auto".into(), auto);
+    let engine = Engine::new(config).unwrap();
+    let state = engine.current();
+    engine.select_group("Auto", "Blocked").unwrap();
+
+    let tcp = record(&state, ADDRESS, Network::Tcp, None).await;
+    assert_eq!(tcp.rule.as_deref(), Some("IPCIDR,192.0.2.1/32"));
+    let udp = record(&state, ADDRESS, Network::Udp, None).await;
+    assert_eq!(udp.rule.as_deref(), Some("IPCIDR,192.0.2.1/32"));
+    assert_eq!(udp.outbound, DIRECT);
+}
+
+#[tokio::test]
+async fn disabled_global_and_unknown_fallback_are_rejected_not_bypassed() {
+    let mut global_config = config(&[]);
+    global_config.mode = Mode::Global;
+    let mut global = ProxyGroup::new(GLOBAL, GroupKind::Select, vec![DIRECT.into()]);
+    global.disable_udp = true;
+    global_config.groups.insert(GLOBAL.into(), global);
+    let state = state(global_config, &["a.test"]);
+    let target = Target::parse_authority(ADDRESS).expect("target");
+    let lookup = state.lookup_target(target).expect("lookup");
+    let error = try_record(&state, lookup, Network::Udp, None)
+        .await
+        .expect_err("disabled GLOBAL must not bypass the predicate");
+    assert!(matches!(error, ProxyError::Protocol(_)), "{error:?}");
+
+    let mut fallback = config(&["DOMAIN-SUFFIX,never.test,DIRECT"]);
+    fallback.routing.unknown_domain = Some("UdpOff".into());
+    let mut group = ProxyGroup::new("UdpOff", GroupKind::Select, vec![DIRECT.into()]);
+    group.disable_udp = true;
+    fallback.groups.insert("UdpOff".into(), group);
+    let engine = Engine::new(fallback).unwrap();
+    let state = engine.current();
+    let target = Target::parse_authority(ADDRESS).expect("target");
+    let lookup = state.lookup_target(target).expect("lookup");
+    let error = try_record(&state, lookup, Network::Udp, None)
+        .await
+        .expect_err("disabled unknown-domain fallback must not be bypassed");
+    assert!(matches!(error, ProxyError::Protocol(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn stale_admission_is_revalidated_against_the_effective_selection() {
+    let mut config = config(&["MATCH,Outer"]);
+    let enabled = ProxyGroup::new("Enabled", GroupKind::Select, vec![DIRECT.into()]);
+    let mut blocked = ProxyGroup::new("Blocked", GroupKind::Select, vec![DIRECT.into()]);
+    blocked.disable_udp = true;
+    let mut outer = ProxyGroup::new(
+        "Outer",
+        GroupKind::Select,
+        vec!["Enabled".into(), "Blocked".into()],
+    );
+    outer.default_selected = Some("Enabled".into());
+    config.groups.insert("Enabled".into(), enabled);
+    config.groups.insert("Blocked".into(), blocked);
+    config.groups.insert("Outer".into(), outer);
+    let engine = Engine::new(config).unwrap();
+    let state = engine.current();
+    let target = Target::parse_authority(ADDRESS).expect("target");
+    let policy = Some(("Outer", "Match".to_string()));
+    assert!(
+        state
+            .resolve_policy(Mode::Rule, &target, Network::Udp, policy.clone())
+            .is_ok()
+    );
+    engine.select_group("Outer", "Blocked").unwrap();
+    let error = match state.resolve_policy(Mode::Rule, &target, Network::Udp, policy.clone()) {
+        Ok(_) => panic!("stale UDP admission must be rejected"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, ProxyError::Protocol(_)), "{error:?}");
+    assert!(
+        state
+            .resolve_policy(Mode::Rule, &target, Network::Tcp, policy)
+            .is_ok(),
+        "TCP must keep the manually selected blocked-for-UDP target"
+    );
+}
+
+#[test]
+fn diamond_group_subtree_eligibility_is_bounded() {
+    let mut config = Config::default();
+    let mut blocked = ProxyGroup::new("Blocked", GroupKind::Select, vec![DIRECT.into()]);
+    blocked.disable_udp = true;
+    config.groups.insert("Blocked".into(), blocked);
+    for index in (0..16).rev() {
+        let next = if index == 15 {
+            "Blocked".to_string()
+        } else {
+            format!("G{}", index + 1)
+        };
+        config.groups.insert(
+            format!("G{index}"),
+            ProxyGroup::new(
+                format!("G{index}"),
+                GroupKind::LoadBalance,
+                vec![next.clone(), next],
+            ),
+        );
+    }
+    let engine = Engine::new(config).expect("engine");
+    let state = engine.current();
+    let selected = state.group_selection.load_full();
+    assert!(
+        !state.udp_subtree_eligible("G0", &selected),
+        "all-diamond paths reach the disabled leaf"
+    );
+}
+
+#[tokio::test]
+async fn over_depth_udp_target_errors_instead_of_match_direct() {
+    let mut config = config(&["IP-CIDR,192.0.2.1/32,G0", "MATCH,DIRECT"]);
+    for index in (0..17).rev() {
+        let member = if index == 16 {
+            DIRECT.to_string()
+        } else {
+            format!("G{}", index + 1)
+        };
+        let mut group =
+            ProxyGroup::new(format!("G{index}"), GroupKind::Select, vec![member.clone()]);
+        group.default_selected = Some(member);
+        config.groups.insert(format!("G{index}"), group);
+    }
+    let state = state(config, &["a.test"]);
+    let target = Target::parse_authority(ADDRESS).expect("target");
+    let lookup = state.lookup_target(target).expect("lookup");
+    let error = try_record(&state, lookup, Network::Udp, None)
+        .await
+        .expect_err("over-depth admission must not fall through to DIRECT");
+    assert!(matches!(error, ProxyError::Protocol(_)), "{error:?}");
+}
+
+#[tokio::test]
 async fn strict_and_overflow_include_unseen_names_but_preserve_earlier_rules() {
     let names = [
         "a.test", "b.test", "c.test", "d.test", "e.test", "f.test", "g.test", "h.test", "i.test",

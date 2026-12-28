@@ -2052,10 +2052,31 @@ impl Engine {
 
     /// Return the target of the first matching rule together with the rule.
     pub fn route_with_rule(&self, flow: &Flow<'_>) -> Option<(&str, &Rule)> {
-        self.rules
-            .iter()
-            .find(|rule| rule.matches(flow))
-            .map(|rule| (rule.target(), rule))
+        self.route_with_rule_filtered(flow, |_| true).0
+    }
+
+    /// First matching rule whose target is accepted by `accept`.
+    ///
+    /// A matched target rejected by the predicate is skipped and evaluation
+    /// continues in source order. The bool reports whether any matched target
+    /// was skipped, so a caller can distinguish exhaustion with skips from a
+    /// clean no-match. The default [`Self::route_with_rule`] accepts everything.
+    pub fn route_with_rule_filtered(
+        &self,
+        flow: &Flow<'_>,
+        mut accept: impl FnMut(&str) -> bool,
+    ) -> (Option<(&str, &Rule)>, bool) {
+        let mut skipped = false;
+        for rule in &self.rules {
+            if !rule.matches(flow) {
+                continue;
+            }
+            if accept(rule.target()) {
+                return (Some((rule.target(), rule)), skipped);
+            }
+            skipped = true;
+        }
+        (None, skipped)
     }
 
     /// Single ordered evaluator shared by strict-deferred and ordinary flows.
@@ -2065,21 +2086,41 @@ impl Engine {
     /// actually reached, so earlier conditions and siblings never see it
     /// retroactively and process demand happens only at a reached predicate.
     pub fn route_ordered(&self, flow: &Flow<'_>, state: &OrderedMatch) -> RouteStep<'_> {
+        self.route_ordered_filtered(flow, state, |_| true).0
+    }
+
+    /// Ordered evaluation that skips matched targets rejected by `accept`.
+    ///
+    /// Demand and short-circuit order are identical to [`Self::route_ordered`];
+    /// the predicate is consulted only after a rule has actually matched. The
+    /// bool reports whether any matched target was skipped during this pass.
+    pub fn route_ordered_filtered(
+        &self,
+        flow: &Flow<'_>,
+        state: &OrderedMatch,
+        mut accept: impl FnMut(&str) -> bool,
+    ) -> (RouteStep<'_>, bool) {
         let context = EvalContext {
             allow_ip: state.allow_ip,
             memo: state.memo,
             process_ready: state.process_ready,
         };
         let mut effective = *flow;
+        let mut skipped = false;
         for (index, rule) in self.rules.iter().enumerate().skip(state.start) {
             match rule.eval(&mut effective, context) {
-                Eval::Decided(true) => return RouteStep::Matched(rule),
+                Eval::Decided(true) => {
+                    if accept(rule.target()) {
+                        return (RouteStep::Matched(rule), skipped);
+                    }
+                    skipped = true;
+                }
                 Eval::Decided(false) | Eval::Unknown => {}
-                Eval::NeedsIp => return RouteStep::NeedsIp { index },
-                Eval::NeedsProcess => return RouteStep::NeedsProcess { index },
+                Eval::NeedsIp => return (RouteStep::NeedsIp { index }, skipped),
+                Eval::NeedsProcess => return (RouteStep::NeedsProcess { index }, skipped),
             }
         }
-        RouteStep::NoMatch
+        (RouteStep::NoMatch, skipped)
     }
 
     /// First match, or the suffix to resume once the first evaluated process condition has data.
@@ -2087,17 +2128,32 @@ impl Engine {
         &self,
         flow: &Flow<'_>,
     ) -> std::ops::ControlFlow<&[Rule], Option<&Rule>> {
+        self.match_until_process_filtered(flow, |_| true).0
+    }
+
+    /// Like [`Self::match_until_process`], skipping matched targets rejected by
+    /// `accept`. A process demand still stops before the predicate is consulted,
+    /// preserving demand order; the bool reports skipped matches.
+    pub fn match_until_process_filtered(
+        &self,
+        flow: &Flow<'_>,
+        mut accept: impl FnMut(&str) -> bool,
+    ) -> (std::ops::ControlFlow<&[Rule], Option<&Rule>>, bool) {
+        let mut skipped = false;
         for (index, rule) in self.rules.iter().enumerate() {
             let mut requested = false;
             let matched = rule.matches_with_process(flow, &mut || requested = true);
             if requested {
-                return std::ops::ControlFlow::Break(&self.rules[index..]);
+                return (std::ops::ControlFlow::Break(&self.rules[index..]), skipped);
             }
             if matched {
-                return std::ops::ControlFlow::Continue(Some(rule));
+                if accept(rule.target()) {
+                    return (std::ops::ControlFlow::Continue(Some(rule)), skipped);
+                }
+                skipped = true;
             }
         }
-        std::ops::ControlFlow::Continue(None)
+        (std::ops::ControlFlow::Continue(None), skipped)
     }
 
     pub fn rules(&self) -> &[Rule] {
@@ -3002,6 +3058,195 @@ mod tests {
             );
             assert_matches_linear_oracle(&networks, &probes);
         }
+    }
+
+    #[test]
+    fn filtered_rule_selection_skips_targets_in_source_order() {
+        let engine = Engine::new(vec![
+            Rule::DomainSuffix {
+                value: "example".to_string(),
+                target: "disabled".to_string(),
+            },
+            Rule::DomainSuffix {
+                value: "example".to_string(),
+                target: "allowed".to_string(),
+            },
+            Rule::Match {
+                target: "fallback".to_string(),
+            },
+        ]);
+        let probe = flow(Some("www.example"), None, 443);
+
+        let (matched, skipped) =
+            engine.route_with_rule_filtered(&probe, |target| target != "disabled");
+        assert_eq!(matched.map(|(target, _)| target), Some("allowed"));
+        assert!(skipped);
+
+        let (matched, skipped) = engine.route_with_rule_filtered(&probe, |_| false);
+        assert!(matched.is_none());
+        assert!(skipped);
+
+        assert_eq!(engine.route(&probe), Some("disabled"));
+        let (plain, skipped) = engine.route_with_rule_filtered(&probe, |_| true);
+        assert_eq!(plain.map(|(target, _)| target), engine.route(&probe));
+        assert!(!skipped);
+    }
+
+    #[test]
+    fn filtered_rule_selection_preserves_short_circuit_and_predicate_order() {
+        let engine = Engine::new(vec![
+            Rule::And {
+                rules: vec![
+                    Rule::IpCidr {
+                        value: "192.0.2.0/24".parse().expect("cidr"),
+                        target: String::new(),
+                        no_resolve: true,
+                    },
+                    Rule::DomainSuffix {
+                        value: "example".to_string(),
+                        target: String::new(),
+                    },
+                ],
+                target: "disabled".to_string(),
+            },
+            Rule::Match {
+                target: "allowed".to_string(),
+            },
+        ]);
+        let mut seen = Vec::new();
+        let (matched, skipped) = engine.route_with_rule_filtered(
+            &flow(
+                Some("www.example"),
+                Some("10.0.0.1".parse().expect("ip")),
+                443,
+            ),
+            |target| {
+                seen.push(target.to_string());
+                target != "disabled"
+            },
+        );
+        assert_eq!(seen, ["allowed"]);
+        assert!(!skipped);
+        assert_eq!(matched.map(|(target, _)| target), Some("allowed"));
+
+        let mut seen = Vec::new();
+        let (matched, skipped) = engine.route_with_rule_filtered(
+            &flow(
+                Some("www.example"),
+                Some("192.0.2.1".parse().expect("ip")),
+                443,
+            ),
+            |target| {
+                seen.push(target.to_string());
+                target != "disabled"
+            },
+        );
+        assert_eq!(seen, ["disabled", "allowed"]);
+        assert!(skipped);
+        assert_eq!(matched.map(|(target, _)| target), Some("allowed"));
+    }
+
+    #[test]
+    fn filtered_ordered_demand_keeps_skip_order() {
+        let engine = Engine::new(vec![
+            asn_rule("disabled", "203.0.113.0/24"),
+            Rule::IpCidr {
+                value: "203.0.113.9/32".parse().expect("cidr"),
+                target: "allowed".to_string(),
+                no_resolve: false,
+            },
+        ]);
+        let absent = flow(None, None, 443);
+        let fresh = OrderedMatch {
+            allow_ip: true,
+            ..OrderedMatch::default()
+        };
+        let (step, skipped) = engine.route_ordered_filtered(&absent, &fresh, |_| false);
+        assert!(matches!(step, RouteStep::NeedsIp { index: 0 }));
+        assert!(!skipped);
+
+        let memo_state = OrderedMatch {
+            allow_ip: true,
+            memo: Some("203.0.113.9".parse().expect("ip")),
+            ..OrderedMatch::default()
+        };
+        let (step, skipped) =
+            engine.route_ordered_filtered(&absent, &memo_state, |target| target != "disabled");
+        assert!(matches!(step, RouteStep::Matched(rule) if rule.target() == "allowed"));
+        assert!(skipped);
+    }
+
+    #[test]
+    fn filtered_process_demand_breaks_before_skip() {
+        let engine = Engine::new(vec![
+            Rule::ProcessName {
+                value: "git".to_string(),
+                target: "disabled".to_string(),
+            },
+            Rule::Match {
+                target: "allowed".to_string(),
+            },
+        ]);
+        let mut seen = Vec::new();
+        let (first, skipped) = engine.match_until_process_filtered(&flow(None, None, 443), |_| {
+            seen.push("called");
+            false
+        });
+        assert!(matches!(first, std::ops::ControlFlow::Break(_)));
+        assert!(!skipped);
+        assert!(seen.is_empty());
+
+        // The enriched retry uses the ordinary first-match path, which no
+        // longer requests process metadata.
+        let mut candidate = flow(None, None, 443);
+        candidate.process_name = Some("git");
+        let (second, skipped) =
+            engine.route_with_rule_filtered(&candidate, |target| target != "disabled");
+        assert_eq!(second.map(|(target, _)| target), Some("allowed"));
+        assert!(skipped);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn filtered_unknown_domain_consensus_skips_targets() {
+        use crate::DomainDecision;
+
+        let engine = Engine::new(vec![
+            Rule::Match {
+                target: "disabled".to_string(),
+            },
+            Rule::Match {
+                target: "allowed".to_string(),
+            },
+        ]);
+        let probe = flow(Some("unknown.test"), None, 443);
+        let (decision, skipped) =
+            engine.match_unknown_domain_filtered(&probe, false, |target| target != "disabled");
+        assert!(matches!(
+            decision,
+            std::ops::ControlFlow::Continue(DomainDecision::Certain(rule))
+                if rule.target() == "allowed"
+        ));
+        assert!(skipped);
+
+        let (decision, skipped) = engine.match_unknown_domain_filtered(&probe, false, |_| false);
+        assert!(matches!(
+            decision,
+            std::ops::ControlFlow::Continue(DomainDecision::NoMatch)
+        ));
+        assert!(skipped);
+
+        let names = ["a.test".to_string(), "b.test".to_string()];
+        let (decision, skipped) =
+            engine.match_domain_candidates_filtered(&probe, &names, false, |target| {
+                target != "disabled"
+            });
+        assert!(matches!(
+            decision,
+            std::ops::ControlFlow::Continue(DomainDecision::Certain(rule))
+                if rule.target() == "allowed"
+        ));
+        assert!(skipped);
     }
 
     #[test]

@@ -194,7 +194,14 @@ impl udp::UdpObserver for Feedback<'_> {
         };
         // Eligibility only: keep the unmodified application order so the next
         // client datagram, not this check, may use the stale-reply correction.
-        let mut plan = Planner::new(self.state, &selected, 443, RoutePurpose::Application, false);
+        let mut plan = Planner::new(
+            self.state,
+            &selected,
+            443,
+            RoutePurpose::Application,
+            false,
+            true,
+        );
         let Some(choice) = plan.choose(self.group, group, self.member_depth, false) else {
             return false;
         };
@@ -297,6 +304,7 @@ struct Planner<'a, 's> {
     selected: &'s Selections,
     now: Option<i64>,
     application_443: bool,
+    enforce_udp_disabled: bool,
     proxies_only: bool,
     /// Whether a superseded application reply may lose its ordering bonus in
     /// the scoped first application UDP/443 baseline.
@@ -433,7 +441,7 @@ impl EngineState {
         {
             return None;
         }
-        let mut plan = Planner::new(self, selected, 443, RoutePurpose::Application, true);
+        let mut plan = Planner::new(self, selected, 443, RoutePurpose::Application, true, false);
         let next = plan.choose(name, group, member_depth, false)?.candidate;
         let health = self.group_health_view(name, group);
         if next.via.is_some()
@@ -484,12 +492,16 @@ impl EngineState {
         mut on_group: impl FnMut(&str),
     ) -> Option<(&str, &ProxyOutbound, Option<Feedback<'_>>)> {
         let selected = self.group_selection.load();
+        let enforce_udp_disabled = self.has_udp_disabled && purpose == RoutePurpose::Application;
         let global = self.implicit_global_member(name, &selected);
         if global.is_some() {
             on_group(GLOBAL);
         }
         // Explicit routes need neither a candidate cache nor passive health.
         let mut target = global.as_deref().unwrap_or(name);
+        if enforce_udp_disabled && !self.udp_subtree_eligible(target, &selected) {
+            return None;
+        }
         let mut depth = 0;
         let (name, group) = loop {
             if depth > 16 {
@@ -509,7 +521,7 @@ impl EngineState {
         };
         self.activate_group(name);
         let member_depth = depth;
-        let mut plan = Planner::new(self, &selected, port, purpose, true);
+        let mut plan = Planner::new(self, &selected, port, purpose, true, enforce_udp_disabled);
         let next = plan.choose(name, group, depth, true)?.candidate;
         plan.follow(next, depth, |group| {
             self.activate_group(group);
@@ -541,12 +553,14 @@ impl<'a, 's> Planner<'a, 's> {
         port: u16,
         purpose: RoutePurpose,
         stale_reply_assist: bool,
+        enforce_udp_disabled: bool,
     ) -> Self {
         Self {
             state,
             selected,
             now: (port == 443).then(|| state.udp_now()),
             application_443: port == 443 && purpose == RoutePurpose::Application,
+            enforce_udp_disabled,
             proxies_only: false,
             stale_reply_assist,
             choices: HashMap::new(),
@@ -578,6 +592,9 @@ impl<'a, 's> Planner<'a, 's> {
             });
         }
         let (name, group) = self.state.find_group(name)?;
+        if self.enforce_udp_disabled && group.disable_udp {
+            return None;
+        }
         let key = (name, depth);
         if !self.choices.contains_key(&key) {
             let choice = match group.kind {

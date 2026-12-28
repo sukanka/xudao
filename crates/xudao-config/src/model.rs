@@ -577,6 +577,9 @@ pub struct HealthCheckConfig {
 pub struct ProxyGroup {
     pub name: String,
     pub kind: GroupKind,
+    /// Programmatic transport restriction for application UDP. YAML and native
+    /// parsing land in a separate stage; the default preserves existing routing.
+    pub disable_udp: bool,
     pub members: Vec<String>,
     /// Health check URL. Only used by url-test, fallback, and load-balance.
     pub url: Option<String>,
@@ -613,6 +616,7 @@ impl ProxyGroup {
         Self {
             name: name.into(),
             kind,
+            disable_udp: false,
             members,
             url: None,
             interval_secs: None,

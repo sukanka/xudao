@@ -877,6 +877,31 @@ async fn stalled_manual_preference_retries_automatically_and_only_cools_udp_443(
     assert_eq!(route(&state, "auto").outbound_name, "b");
 }
 
+#[tokio::test(start_paused = true)]
+async fn disabled_udp_member_is_not_a_quic_replacement() {
+    let mut config = config(
+        "  - {name: auto, type: url-test, proxies: [blocked, a, b]}
+  - {name: blocked, type: select, proxies: [web]}",
+    );
+    config
+        .groups
+        .get_mut("blocked")
+        .expect("blocked group")
+        .disable_udp = true;
+    let engine = Engine::new(config).unwrap();
+    let state = engine.current();
+    engine.health().record("a", Some(5));
+    engine.health().record("b", Some(100));
+    engine.health().set_selected("auto", "a");
+
+    let first = route(&state, "auto");
+    assert_eq!(first.outbound_name, "a");
+    assert!(first.udp.as_ref().unwrap().on_unanswered_initials());
+    let retry = route(&state, "auto");
+    assert_ne!(retry.outbound_name, "blocked");
+    assert_eq!(retry.outbound_name, "b");
+}
+
 #[test]
 fn udp_443_follows_cold_and_saved_tcp_choices_until_http_refresh() {
     let engine = Engine::new(config(
