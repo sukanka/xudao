@@ -848,6 +848,26 @@ pub enum Rule {
         no_resolve: bool,
         target: String,
     },
+    IpAsn {
+        asn: u32,
+        no_resolve: bool,
+        target: String,
+    },
+    IpAsnSet {
+        asn: u32,
+        matcher: Arc<IpMatcher>,
+        no_resolve: bool,
+        target: String,
+    },
+    SrcIpAsn {
+        asn: u32,
+        target: String,
+    },
+    SrcIpAsnSet {
+        asn: u32,
+        matcher: Arc<IpMatcher>,
+        target: String,
+    },
     GeoSite {
         code: String,
         target: String,
@@ -904,6 +924,10 @@ impl Rule {
             | Self::Network { target, .. }
             | Self::GeoIp { target, .. }
             | Self::GeoIpSet { target, .. }
+            | Self::IpAsn { target, .. }
+            | Self::IpAsnSet { target, .. }
+            | Self::SrcIpAsn { target, .. }
+            | Self::SrcIpAsnSet { target, .. }
             | Self::GeoSite { target, .. }
             | Self::GeoSiteSet { target, .. }
             | Self::ProcessName { target, .. }
@@ -932,6 +956,8 @@ impl Rule {
             Self::InName { .. } => "InName",
             Self::Network { .. } => "Network",
             Self::GeoIp { .. } | Self::GeoIpSet { .. } => "GeoIP",
+            Self::IpAsn { .. } | Self::IpAsnSet { .. } => "IPASN",
+            Self::SrcIpAsn { .. } | Self::SrcIpAsnSet { .. } => "SrcIPASN",
             Self::GeoSite { .. } | Self::GeoSiteSet { .. } => "GeoSite",
             Self::ProcessName { .. } => "ProcessName",
             Self::ProcessPath { .. } => "ProcessPath",
@@ -964,6 +990,10 @@ impl Rule {
             | Self::GeoIpSet { code, .. }
             | Self::GeoSite { code, .. }
             | Self::GeoSiteSet { code, .. } => code.clone(),
+            Self::IpAsn { asn, .. }
+            | Self::IpAsnSet { asn, .. }
+            | Self::SrcIpAsn { asn, .. }
+            | Self::SrcIpAsnSet { asn, .. } => asn.to_string(),
             Self::ProcessName { value, .. } | Self::ProcessPath { value, .. } => value.clone(),
             Self::Uid { value, .. } => value.to_string(),
             Self::And { rules, .. } | Self::Or { rules, .. } | Self::Not { rules, .. } => {
@@ -983,6 +1013,12 @@ impl Rule {
                 no_resolve: true,
                 ..
             } | Self::GeoIpSet {
+                no_resolve: true,
+                ..
+            } | Self::IpAsn {
+                no_resolve: true,
+                ..
+            } | Self::IpAsnSet {
                 no_resolve: true,
                 ..
             } | Self::RuleSet {
@@ -1126,6 +1162,44 @@ impl Rule {
                     target: require_target(fields[2])?,
                 })
             }
+            "IP-ASN" | "SRC-IP-ASN" => {
+                if !(3..=5).contains(&fields.len()) {
+                    return Err(RuleParseError::Invalid(format!(
+                        "{kind} expects 3 to 5 fields"
+                    )));
+                }
+                let asn = fields[1].parse::<u32>().map_err(|_| {
+                    RuleParseError::Invalid(format!("{kind} requires a numeric AS number"))
+                })?;
+                let mut no_resolve = false;
+                let mut source = kind == "SRC-IP-ASN";
+                for option in &fields[3..] {
+                    if option.eq_ignore_ascii_case("no-resolve") {
+                        no_resolve = true;
+                    } else if option.eq_ignore_ascii_case("src") {
+                        source = true;
+                    } else {
+                        return Err(RuleParseError::Invalid(format!(
+                            "unexpected {kind} option: {option}"
+                        )));
+                    }
+                }
+                if kind == "SRC-IP-ASN" && no_resolve {
+                    return Err(RuleParseError::Invalid(
+                        "SRC-IP-ASN does not accept no-resolve".to_string(),
+                    ));
+                }
+                let target = require_target(fields[2])?;
+                if source {
+                    Ok(Self::SrcIpAsn { asn, target })
+                } else {
+                    Ok(Self::IpAsn {
+                        asn,
+                        no_resolve,
+                        target,
+                    })
+                }
+            }
             "DST-PORT" => {
                 require_len(&fields, 3)?;
                 Ok(Self::DstPort {
@@ -1237,6 +1311,102 @@ impl Rule {
         self.matches_with_process(flow, &mut || {})
     }
 
+    /// Ordered evaluation used by lazy destination resolution and process
+    /// demand. The caller passes a mutable effective flow: the immutable
+    /// resolved memo is copied into it only when the first plain destination
+    /// ASN predicate that needs it is reached, so following predicates and
+    /// siblings see it while earlier conditions never do.
+    fn eval(&self, flow: &mut Flow<'_>, context: EvalContext) -> Eval {
+        match self {
+            Self::IpCidr { value, .. } => {
+                Eval::Decided(flow.dst_ip.is_some_and(|address| value.contains(&address)))
+            }
+            Self::IpAsn { .. } | Self::SrcIpAsn { .. } => Eval::Decided(false),
+            Self::IpAsnSet {
+                matcher,
+                no_resolve,
+                ..
+            } => match flow.dst_ip {
+                Some(address) => Eval::Decided(matcher.contains(unmap_ip(address))),
+                None if *no_resolve => Eval::Decided(false),
+                None => match context.memo {
+                    Some(address) => {
+                        flow.dst_ip = Some(address);
+                        Eval::Decided(matcher.contains(unmap_ip(address)))
+                    }
+                    None if !context.allow_ip => Eval::Unknown,
+                    None => Eval::NeedsIp,
+                },
+            },
+            Self::SrcIpAsnSet { matcher, .. } => Eval::Decided(
+                flow.src_ip
+                    .is_some_and(|address| matcher.contains(unmap_ip(address))),
+            ),
+            Self::GeoIpSet { matcher, .. } => {
+                Eval::Decided(flow.dst_ip.is_some_and(|address| matcher.contains(address)))
+            }
+            Self::ProcessName { value, .. } => {
+                if !context.process_ready && flow.process_name.is_none() {
+                    return Eval::NeedsProcess;
+                }
+                Eval::Decided(flow.process_name.is_some_and(|process| process == value))
+            }
+            Self::ProcessPath { value, .. } => {
+                if !context.process_ready && flow.process_path.is_none() {
+                    return Eval::NeedsProcess;
+                }
+                Eval::Decided(flow.process_path.is_some_and(|path| path == value))
+            }
+            Self::Uid { value, .. } => {
+                if !context.process_ready && flow.uid.is_none() {
+                    return Eval::NeedsProcess;
+                }
+                Eval::Decided(flow.uid.is_some_and(|uid| uid == *value))
+            }
+            Self::And { rules, .. } => {
+                let mut unknown = false;
+                for rule in rules {
+                    match rule.eval(flow, context) {
+                        Eval::Decided(false) => return Eval::Decided(false),
+                        Eval::Decided(true) => {}
+                        Eval::Unknown => unknown = true,
+                        demand => return demand,
+                    }
+                }
+                if unknown {
+                    Eval::Unknown
+                } else {
+                    Eval::Decided(true)
+                }
+            }
+            Self::Or { rules, .. } => {
+                let mut unknown = false;
+                for rule in rules {
+                    match rule.eval(flow, context) {
+                        Eval::Decided(true) => return Eval::Decided(true),
+                        Eval::Decided(false) => {}
+                        Eval::Unknown => unknown = true,
+                        demand => return demand,
+                    }
+                }
+                if unknown {
+                    Eval::Unknown
+                } else {
+                    Eval::Decided(false)
+                }
+            }
+            Self::Not { rules, .. } => match rules.as_slice() {
+                [rule] => match rule.eval(flow, context) {
+                    Eval::Decided(value) => Eval::Decided(!value),
+                    Eval::Unknown => Eval::Unknown,
+                    demand => demand,
+                },
+                _ => Eval::Decided(false),
+            },
+            other => Eval::Decided(other.matches(flow)),
+        }
+    }
+
     fn matches_with_process(&self, flow: &Flow<'_>, find_process: &mut impl FnMut()) -> bool {
         match self {
             Self::Domain { value, .. } => flow
@@ -1275,10 +1445,19 @@ impl Rule {
                 .inbound
                 .is_some_and(|name| name.eq_ignore_ascii_case(value)),
             Self::Network { value, .. } => flow.network == *value,
-            Self::GeoIp { .. } | Self::GeoSite { .. } => false,
+            Self::GeoIp { .. }
+            | Self::GeoSite { .. }
+            | Self::IpAsn { .. }
+            | Self::SrcIpAsn { .. } => false,
             Self::GeoIpSet { matcher, .. } => {
                 flow.dst_ip.is_some_and(|address| matcher.contains(address))
             }
+            Self::IpAsnSet { matcher, .. } => flow
+                .dst_ip
+                .is_some_and(|address| matcher.contains(unmap_ip(address))),
+            Self::SrcIpAsnSet { matcher, .. } => flow
+                .src_ip
+                .is_some_and(|address| matcher.contains(unmap_ip(address))),
             Self::GeoSiteSet { matcher, .. } => {
                 flow.domain.is_some_and(|domain| matcher.matches(domain))
             }
@@ -1312,6 +1491,40 @@ impl Rule {
     }
 }
 
+#[derive(Clone, Copy)]
+struct EvalContext {
+    allow_ip: bool,
+    memo: Option<IpAddr>,
+    process_ready: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Eval {
+    Decided(bool),
+    NeedsIp,
+    NeedsProcess,
+    Unknown,
+}
+
+/// Mutable match state kept by the engine for one flow. The resolved address
+/// memo is immutable during a pass and copied into a fresh effective flow only
+/// when a requiring ASN predicate is reached.
+#[derive(Clone, Copy, Default)]
+pub struct OrderedMatch {
+    pub start: usize,
+    pub memo: Option<IpAddr>,
+    pub allow_ip: bool,
+    pub process_ready: bool,
+}
+
+/// Progress of the ordered lazy matcher.
+pub enum RouteStep<'a> {
+    Matched(&'a Rule),
+    NeedsIp { index: usize },
+    NeedsProcess { index: usize },
+    NoMatch,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MetadataRequirements {
     /// At least one rule matches on the client UID.
@@ -1339,6 +1552,15 @@ pub struct Flow<'a> {
     pub process_name: Option<&'a str>,
     pub process_path: Option<&'a str>,
     pub uid: Option<u32>,
+}
+
+fn unmap_ip(address: IpAddr) -> IpAddr {
+    match address {
+        IpAddr::V6(address) => address
+            .to_ipv4_mapped()
+            .map_or(IpAddr::V6(address), IpAddr::V4),
+        IpAddr::V4(_) => address,
+    }
 }
 
 fn parse_condition_list(input: &str, depth: usize) -> Result<Vec<Rule>, RuleParseError> {
@@ -1558,6 +1780,43 @@ fn parse_condition(input: &str, depth: usize) -> Result<Rule, RuleParseError> {
                 .map_err(|error| RuleParseError::InvalidCidr(format!("{}: {error}", fields[1])))?;
             Ok(Rule::SrcIpCidr { value, target })
         }
+        "IP-ASN" | "SRC-IP-ASN" => {
+            if !(2..=4).contains(&fields.len()) {
+                return Err(RuleParseError::Invalid(format!(
+                    "{kind} condition expects 2 to 4 fields"
+                )));
+            }
+            let asn = fields[1].parse::<u32>().map_err(|_| {
+                RuleParseError::Invalid(format!("{kind} requires a numeric AS number"))
+            })?;
+            let mut no_resolve = false;
+            let mut source = kind == "SRC-IP-ASN";
+            for option in &fields[2..] {
+                if option.eq_ignore_ascii_case("no-resolve") {
+                    no_resolve = true;
+                } else if option.eq_ignore_ascii_case("src") {
+                    source = true;
+                } else {
+                    return Err(RuleParseError::Invalid(format!(
+                        "unexpected {kind} option: {option}"
+                    )));
+                }
+            }
+            if kind == "SRC-IP-ASN" && no_resolve {
+                return Err(RuleParseError::Invalid(
+                    "SRC-IP-ASN does not accept no-resolve".to_string(),
+                ));
+            }
+            if source {
+                Ok(Rule::SrcIpAsn { asn, target })
+            } else {
+                Ok(Rule::IpAsn {
+                    asn,
+                    no_resolve,
+                    target,
+                })
+            }
+        }
         "DST-PORT" => {
             require_len(&fields, 2)?;
             Ok(Rule::DstPort {
@@ -1744,11 +2003,32 @@ fn condition_repr(rule: &Rule) -> String {
 #[derive(Debug, Clone, Default)]
 pub struct Engine {
     rules: Vec<Rule>,
+    needs_lazy_ip: bool,
+}
+
+fn rule_needs_lazy_ip(rule: &Rule) -> bool {
+    match rule {
+        Rule::IpAsn { no_resolve, .. } | Rule::IpAsnSet { no_resolve, .. } => !*no_resolve,
+        Rule::And { rules, .. } | Rule::Or { rules, .. } | Rule::Not { rules, .. } => {
+            rules.iter().any(rule_needs_lazy_ip)
+        }
+        _ => false,
+    }
 }
 
 impl Engine {
     pub fn new(rules: Vec<Rule>) -> Self {
-        Self { rules }
+        let needs_lazy_ip = rules.iter().any(rule_needs_lazy_ip);
+        Self {
+            rules,
+            needs_lazy_ip,
+        }
+    }
+
+    /// True when the profile contains a plain destination IP-ASN predicate.
+    /// Profiles without one keep the unchanged forwarding matcher.
+    pub fn needs_lazy_ip(&self) -> bool {
+        self.needs_lazy_ip
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1765,6 +2045,30 @@ impl Engine {
             .iter()
             .find(|rule| rule.matches(flow))
             .map(|rule| (rule.target(), rule))
+    }
+
+    /// Single ordered evaluator shared by strict-deferred and ordinary flows.
+    ///
+    /// A fresh effective flow is copied at the start of each pass. The memo is
+    /// applied only when the first plain ASN predicate that requires it is
+    /// actually reached, so earlier conditions and siblings never see it
+    /// retroactively and process demand happens only at a reached predicate.
+    pub fn route_ordered(&self, flow: &Flow<'_>, state: &OrderedMatch) -> RouteStep<'_> {
+        let context = EvalContext {
+            allow_ip: state.allow_ip,
+            memo: state.memo,
+            process_ready: state.process_ready,
+        };
+        let mut effective = *flow;
+        for (index, rule) in self.rules.iter().enumerate().skip(state.start) {
+            match rule.eval(&mut effective, context) {
+                Eval::Decided(true) => return RouteStep::Matched(rule),
+                Eval::Decided(false) | Eval::Unknown => {}
+                Eval::NeedsIp => return RouteStep::NeedsIp { index },
+                Eval::NeedsProcess => return RouteStep::NeedsProcess { index },
+            }
+        }
+        RouteStep::NoMatch
     }
 
     /// First match, or the suffix to resume once the first evaluated process condition has data.
@@ -1980,6 +2284,246 @@ mod tests {
             engine.route(&flow(None, Some("192.0.2.1".parse().expect("ip")), 53)),
             None
         );
+    }
+
+    #[test]
+    fn parses_asn_rules_and_leaves_them_unresolved() {
+        let asn = Rule::parse_mihomo("IP-ASN,15169,PROXY,no-resolve").expect("rule");
+        assert_eq!(asn.kind(), "IPASN");
+        assert_eq!(asn.payload(), "15169");
+        assert!(asn.no_resolve());
+        let src = Rule::parse_mihomo("SRC-IP-ASN,1221,PROXY").expect("rule");
+        assert_eq!(src.kind(), "SrcIPASN");
+        assert!(!src.no_resolve());
+        assert!(Rule::parse_mihomo("IP-ASN,AS15169,PROXY").is_err());
+        let engine = Engine::new(vec![asn]);
+        assert_eq!(
+            engine.route(&flow(None, Some("1.0.0.1".parse().expect("ip")), 443)),
+            None
+        );
+    }
+
+    fn asn_matcher(prefix: &str) -> Arc<IpMatcher> {
+        let mut matcher = IpMatcher::new();
+        matcher.push(prefix.parse().expect("prefix"));
+        Arc::new(matcher)
+    }
+
+    fn asn_rule(target: &str, prefix: &str) -> Rule {
+        Rule::IpAsnSet {
+            asn: 15169,
+            matcher: asn_matcher(prefix),
+            no_resolve: false,
+            target: target.into(),
+        }
+    }
+
+    fn no_resolve_cidr(target: &str, prefix: &str) -> Rule {
+        Rule::IpCidr {
+            value: prefix.parse().expect("prefix"),
+            target: target.into(),
+            no_resolve: true,
+        }
+    }
+
+    #[test]
+    fn lazy_ip_demand_respects_order_and_short_circuits() {
+        let absent = flow(None, None, 443);
+        let fresh = OrderedMatch {
+            allow_ip: true,
+            ..OrderedMatch::default()
+        };
+        let memo_state = OrderedMatch {
+            allow_ip: true,
+            memo: Some("1.0.0.9".parse().expect("ip")),
+            ..OrderedMatch::default()
+        };
+
+        // A negated no-resolve predicate short-circuits true before the ASN.
+        let engine = Engine::new(vec![Rule::Or {
+            rules: vec![
+                Rule::Not {
+                    rules: vec![no_resolve_cidr("", "1.0.0.9/32")],
+                    target: String::new(),
+                },
+                asn_rule("PROXY", "1.0.0.9/32"),
+            ],
+            target: "PROXY".into(),
+        }]);
+        assert!(matches!(
+            engine.route_ordered(&absent, &fresh),
+            RouteStep::Matched(_)
+        ));
+
+        // A missed no-resolve predicate in AND never resolves.
+        let engine = Engine::new(vec![Rule::And {
+            rules: vec![
+                no_resolve_cidr("", "192.0.2.0/24"),
+                asn_rule("PROXY", "1.0.0.9/32"),
+            ],
+            target: "PROXY".into(),
+        }]);
+        assert!(matches!(
+            engine.route_ordered(&absent, &fresh),
+            RouteStep::NoMatch
+        ));
+
+        // In OR the ASN is reached and demands once; the memo then decides it.
+        let engine = Engine::new(vec![Rule::Or {
+            rules: vec![
+                no_resolve_cidr("", "192.0.2.0/24"),
+                asn_rule("PROXY", "1.0.0.9/32"),
+            ],
+            target: "PROXY".into(),
+        }]);
+        assert!(matches!(
+            engine.route_ordered(&absent, &fresh),
+            RouteStep::NeedsIp { index: 0 }
+        ));
+        assert!(matches!(
+            engine.route_ordered(&absent, &memo_state),
+            RouteStep::Matched(_)
+        ));
+
+        // Siblings after the demanding ASN see the memo; earlier ones do not.
+        let engine = Engine::new(vec![Rule::And {
+            rules: vec![
+                asn_rule("PROXY", "1.0.0.9/32"),
+                Rule::IpCidr {
+                    value: "1.0.0.9/32".parse().expect("prefix"),
+                    target: String::new(),
+                    no_resolve: false,
+                },
+            ],
+            target: "PROXY".into(),
+        }]);
+        assert!(matches!(
+            engine.route_ordered(&absent, &memo_state),
+            RouteStep::Matched(_)
+        ));
+
+        // Regression: an earlier no-resolve predicate matching the memo must
+        // not become true after resuming the later ASN predicate.
+        let engine = Engine::new(vec![Rule::Or {
+            rules: vec![
+                no_resolve_cidr("", "1.0.0.9/32"),
+                asn_rule("PROXY", "192.0.2.0/24"),
+            ],
+            target: "PROXY".into(),
+        }]);
+        assert!(matches!(
+            engine.route_ordered(&absent, &fresh),
+            RouteStep::NeedsIp { index: 0 }
+        ));
+        assert!(matches!(
+            engine.route_ordered(&absent, &memo_state),
+            RouteStep::NoMatch
+        ));
+
+        // NOT(earlier no-resolve hit) is decided before the memo is applied,
+        // so an ASN hit that follows must still decide the AND.
+        let engine = Engine::new(vec![Rule::And {
+            rules: vec![
+                Rule::Not {
+                    rules: vec![no_resolve_cidr("", "1.0.0.9/32")],
+                    target: String::new(),
+                },
+                asn_rule("PROXY", "1.0.0.9/32"),
+            ],
+            target: "PROXY".into(),
+        }]);
+        assert!(matches!(
+            engine.route_ordered(&absent, &fresh),
+            RouteStep::NeedsIp { index: 0 }
+        ));
+        assert!(matches!(
+            engine.route_ordered(&absent, &memo_state),
+            RouteStep::Matched(_)
+        ));
+    }
+
+    #[test]
+    fn process_demand_happens_only_at_a_reached_predicate() {
+        let absent = flow(None, None, 443);
+        let fresh = OrderedMatch {
+            allow_ip: true,
+            ..OrderedMatch::default()
+        };
+        let reached = Engine::new(vec![Rule::And {
+            rules: vec![
+                Rule::Domain {
+                    value: "a.test".into(),
+                    target: String::new(),
+                },
+                Rule::ProcessName {
+                    value: "app".into(),
+                    target: String::new(),
+                },
+            ],
+            target: "PROXY".into(),
+        }]);
+        let mut named = absent;
+        named.domain = Some("a.test");
+        assert!(matches!(
+            reached.route_ordered(&named, &fresh),
+            RouteStep::NeedsProcess { index: 0 }
+        ));
+        let mut other = absent;
+        other.domain = Some("other.test");
+        assert!(matches!(
+            reached.route_ordered(&other, &fresh),
+            RouteStep::NoMatch
+        ));
+        let ready = OrderedMatch {
+            allow_ip: true,
+            process_ready: true,
+            ..OrderedMatch::default()
+        };
+        assert!(matches!(
+            reached.route_ordered(&named, &ready),
+            RouteStep::NoMatch
+        ));
+        // A satisfied OR branch must not request process metadata at all.
+        let short = Engine::new(vec![Rule::Or {
+            rules: vec![
+                Rule::Domain {
+                    value: "a.test".into(),
+                    target: String::new(),
+                },
+                Rule::Uid {
+                    value: 1000,
+                    target: String::new(),
+                },
+            ],
+            target: "PROXY".into(),
+        }]);
+        assert!(matches!(
+            short.route_ordered(&named, &fresh),
+            RouteStep::Matched(_)
+        ));
+    }
+
+    #[test]
+    fn no_resolve_asn_never_demands_and_never_matches_not() {
+        let engine = Engine::new(vec![Rule::Not {
+            rules: vec![Rule::IpAsnSet {
+                asn: 15169,
+                matcher: asn_matcher("1.0.0.9/32"),
+                no_resolve: true,
+                target: String::new(),
+            }],
+            target: "PROXY".into(),
+        }]);
+        assert!(!engine.needs_lazy_ip());
+        let absent = flow(None, None, 443);
+        let fresh = OrderedMatch {
+            allow_ip: true,
+            ..OrderedMatch::default()
+        };
+        assert!(matches!(
+            engine.route_ordered(&absent, &fresh),
+            RouteStep::Matched(_)
+        ));
     }
 
     #[test]

@@ -507,6 +507,16 @@ pub(crate) enum NativeRule {
         value: String,
         target: String,
     },
+    IpAsn {
+        value: u32,
+        target: String,
+        #[serde(default, alias = "no-resolve")]
+        no_resolve: bool,
+    },
+    SrcIpAsn {
+        value: u32,
+        target: String,
+    },
     DstPort {
         value: u16,
         target: String,
@@ -592,6 +602,14 @@ pub(crate) enum NativeCondition {
     },
     SrcIpCidr {
         value: String,
+    },
+    IpAsn {
+        value: u32,
+        #[serde(default, alias = "no-resolve")]
+        no_resolve: bool,
+    },
+    SrcIpAsn {
+        value: u32,
     },
     DstPort {
         value: u16,
@@ -1695,6 +1713,22 @@ fn convert_rule(rule: NativeRule) -> Result<Rule, ConfigError> {
             validate_nonempty(&target, "rule target")?;
             Ok(Rule::SrcIpCidr { value, target })
         }
+        NativeRule::IpAsn {
+            value,
+            target,
+            no_resolve,
+        } => {
+            validate_nonempty(&target, "rule target")?;
+            Ok(Rule::IpAsn {
+                asn: value,
+                no_resolve,
+                target,
+            })
+        }
+        NativeRule::SrcIpAsn { value, target } => {
+            validate_nonempty(&target, "rule target")?;
+            Ok(Rule::SrcIpAsn { asn: value, target })
+        }
         NativeRule::DstPort { value, target } => {
             validate_port(value, "destination port")?;
             validate_nonempty(&target, "rule target")?;
@@ -1829,6 +1863,12 @@ fn convert_condition(condition: NativeCondition) -> Result<Rule, ConfigError> {
                 no_resolve,
             })
         }
+        NativeCondition::IpAsn { value, no_resolve } => Ok(Rule::IpAsn {
+            asn: value,
+            no_resolve,
+            target,
+        }),
+        NativeCondition::SrcIpAsn { value } => Ok(Rule::SrcIpAsn { asn: value, target }),
         NativeCondition::SrcIpCidr { value } => {
             let value = parse_cidr(&value)?;
             Ok(Rule::SrcIpCidr { value, target })
@@ -2460,6 +2500,35 @@ target = "auto"
             result.config.groups["auto"].kind,
             crate::model::GroupKind::Select
         );
+    }
+
+    #[test]
+    fn parses_native_asn_rules() {
+        let config = r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[[rules]]
+type = "ip-asn"
+value = 15169
+target = "DIRECT"
+[[rules]]
+type = "src-ip-asn"
+value = 1221
+target = "DIRECT"
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#;
+        let result = parse(config).expect("config should parse");
+        assert!(matches!(
+            result.config.rules[0],
+            Rule::IpAsn { asn: 15169, .. }
+        ));
+        assert!(matches!(
+            result.config.rules[1],
+            Rule::SrcIpAsn { asn: 1221, .. }
+        ));
     }
 
     #[test]

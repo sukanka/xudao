@@ -156,6 +156,10 @@ impl Rule {
                 ..
             }
             | Self::SrcIpCidr { .. }
+            | Self::IpAsn { .. }
+            | Self::IpAsnSet { .. }
+            | Self::SrcIpAsn { .. }
+            | Self::SrcIpAsnSet { .. }
             | Self::DstPort { .. }
             | Self::SrcPort { .. }
             | Self::InPort { .. }

@@ -929,11 +929,9 @@ impl ProviderConfigSource {
     ) -> Result<(), ConfigError> {
         let rules = std::mem::take(&mut config.rules);
         #[cfg(target_os = "linux")]
-        if let Some(geo) = &self.managed_geo {
-            config.rules = geo.expand(rules, warnings)?;
-            return Ok(());
-        }
-        config.rules = if self.private.is_some() {
+        let rules = if let Some(geo) = &self.managed_geo {
+            geo.expand(rules, warnings)?
+        } else if self.private.is_some() {
             crate::geo::expand_with_geo_paths(
                 rules,
                 || config.geoip_path.clone(),
@@ -949,6 +947,29 @@ impl ProviderConfigSource {
                 warnings,
             )?
         };
+        #[cfg(not(target_os = "linux"))]
+        let rules = if self.private.is_some() {
+            crate::geo::expand_with_geo_paths(
+                rules,
+                || config.geoip_path.clone(),
+                || config.geosite_path.clone(),
+                warnings,
+            )?
+        } else {
+            crate::geo::expand_geo_rules(
+                rules,
+                config.geoip_path.as_deref(),
+                config.geosite_path.as_deref(),
+                self.base.as_deref(),
+                warnings,
+            )?
+        };
+        config.rules = crate::geo::expand_asn_rules(
+            rules,
+            self.base.as_deref(),
+            self.private.is_some(),
+            warnings,
+        )?;
         Ok(())
     }
 
@@ -1003,6 +1024,11 @@ pub(crate) fn validate(
     if !embedded && config.inbounds.is_empty() {
         return Err(ConfigError::Invalid(
             "no inbound listeners are configured".to_string(),
+        ));
+    }
+    if crate::geo::has_unexpanded_asn(&config.rules) {
+        return Err(ConfigError::Unsupported(
+            "IP-ASN rules could not be expanded; reload with a local ASN database".to_string(),
         ));
     }
     if config

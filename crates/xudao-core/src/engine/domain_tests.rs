@@ -1,4 +1,5 @@
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::net::UdpSocket;
 
 use xudao_config::{Inbound, InboundProtocols, PortRange, SnifferProtocol};
 use xudao_datapath::process::SocketIdentity;
@@ -728,4 +729,165 @@ async fn lazy_lookup_runs_once_even_when_ambiguity_falls_back_to_ordinary_matchi
     assert_eq!(result.domain.status, DomainStatus::Ambiguous);
     assert_eq!(result.rule.as_deref(), Some("Match"));
     assert_eq!(resolver.0.load(Ordering::Relaxed), 1);
+}
+/// Minimal loopback DNS responder answering one A record and counting queries.
+async fn dns_responder(address: std::net::Ipv4Addr) -> (SocketAddr, Arc<AtomicUsize>) {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.expect("DNS socket");
+    let local = socket.local_addr().expect("DNS addr");
+    let queries = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&queries);
+    tokio::spawn(async move {
+        let mut buffer = [0u8; 512];
+        while let Ok((length, peer)) = socket.recv_from(&mut buffer).await {
+            counter.fetch_add(1, Ordering::Relaxed);
+            if length < 12 {
+                continue;
+            }
+            let mut end = 12usize;
+            while end < length {
+                let label = buffer[end] as usize;
+                end += 1;
+                if label == 0 {
+                    break;
+                }
+                end += label;
+            }
+            end = (end + 4).min(length);
+            let mut response = buffer[..end].to_vec();
+            response[2] = 0x81;
+            response[3] = 0x80;
+            response[6..8].copy_from_slice(&[0, 1]);
+            response[8..12].fill(0);
+            response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4]);
+            response.extend_from_slice(&address.octets());
+            let _ = socket.send_to(&response, peer).await;
+        }
+    });
+    (local, queries)
+}
+
+fn asn_rule(target: &str) -> Rule {
+    let mut matcher = xudao_rules::IpMatcher::new();
+    matcher.push("1.0.0.9/32".parse().expect("prefix"));
+    Rule::IpAsnSet {
+        asn: 15169,
+        matcher: std::sync::Arc::new(matcher),
+        no_resolve: false,
+        target: target.into(),
+    }
+}
+
+fn dns_config(nameserver: SocketAddr) -> Config {
+    let mut config = Config::default();
+    config.dns.nameservers = vec![xudao_config::DnsServerSpec {
+        value: nameserver.to_string(),
+        proxy: None,
+    }];
+    config
+}
+
+#[tokio::test]
+async fn lazy_asn_domain_resolves_once_and_earlier_no_resolve_never_matches() {
+    let (nameserver, queries) = dns_responder("1.0.0.9".parse().unwrap()).await;
+    let mut config = dns_config(nameserver);
+    config.rules = vec![
+        Rule::IpCidr {
+            value: "1.0.0.9/32".parse().unwrap(),
+            target: "REJECT".into(),
+            no_resolve: true,
+        },
+        asn_rule("DIRECT"),
+        Rule::Match {
+            target: "REJECT".into(),
+        },
+    ];
+    let state = Engine::new(config).unwrap().current();
+    let record = record(&state, "demand.test:443", Network::Tcp, None).await;
+    assert_eq!(record.rule.as_deref(), Some("IPASN,15169"));
+    assert_eq!(queries.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn domain_only_profiles_without_asn_rules_do_not_resolve() {
+    let (nameserver, queries) = dns_responder("1.0.0.9".parse().unwrap()).await;
+    let mut config = dns_config(nameserver);
+    config.rules = vec![
+        Rule::IpCidr {
+            value: "1.0.0.9/32".parse().unwrap(),
+            target: "REJECT".into(),
+            no_resolve: false,
+        },
+        Rule::Match {
+            target: "DIRECT".into(),
+        },
+    ];
+    let state = Engine::new(config).unwrap().current();
+    let record = record(&state, "unrelated.test:443", Network::Tcp, None).await;
+    assert_eq!(record.rule.as_deref(), Some("Match"));
+    assert_eq!(queries.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn strict_process_deferral_does_not_seed_the_learned_ip_into_earlier_rules() {
+    let (nameserver, queries) = dns_responder("1.0.0.9".parse().unwrap()).await;
+    let resolver = Arc::new(Unavailable::default());
+    let shared = Arc::new(SharedState {
+        process_resolver: resolver,
+        ..SharedState::new()
+    });
+    let mut config = dns_config(nameserver);
+    config.find_process_mode = Some(FindProcessMode::Strict);
+    config.rules = vec![
+        Rule::IpCidr {
+            value: "1.0.0.9/32".parse().unwrap(),
+            target: "REJECT".into(),
+            no_resolve: true,
+        },
+        Rule::ProcessName {
+            value: "app".into(),
+            target: "REJECT".into(),
+        },
+        asn_rule("DIRECT"),
+        Rule::Match {
+            target: "REJECT".into(),
+        },
+    ];
+    let state = Engine::with_shared(config, shared).unwrap().current();
+    let record = record(&state, "strict.test:443", Network::Tcp, None).await;
+    assert_eq!(record.rule.as_deref(), Some("IPASN,15169"));
+    assert_eq!(queries.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn strict_process_lookup_is_not_requested_for_a_short_circuited_branch() {
+    let resolver = Arc::new(Unavailable::default());
+    let shared = Arc::new(SharedState {
+        process_resolver: resolver.clone(),
+        ..SharedState::new()
+    });
+    let mut config = config(&[]);
+    config.find_process_mode = Some(FindProcessMode::Strict);
+    config.rules = vec![
+        Rule::And {
+            rules: vec![
+                Rule::Domain {
+                    value: "never.test".into(),
+                    target: String::new(),
+                },
+                Rule::Uid {
+                    value: 1000,
+                    target: String::new(),
+                },
+            ],
+            target: "REJECT".into(),
+        },
+        Rule::Match {
+            target: "DIRECT".into(),
+        },
+        asn_rule("DIRECT"),
+    ];
+    let state = Engine::with_shared(config, shared).unwrap().current();
+    let record = record(&state, "other.test:443", Network::Tcp, None).await;
+    assert_eq!(record.rule.as_deref(), Some("Match"));
+    assert_eq!(resolver.0.load(Ordering::Relaxed), 0);
 }

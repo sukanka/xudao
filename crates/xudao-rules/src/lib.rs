@@ -11,5 +11,6 @@ pub use fast_path::{
 pub use rule::domain::DomainDecision;
 pub use rule::{
     DomainMatcher, DomainRegexError, Engine, Flow, IpMatcher, MetadataRequirements, Network,
-    ProviderPatternError, Rule, RuleParseError, RuleSetBehavior, RuleSetMatcher,
+    OrderedMatch, ProviderPatternError, RouteStep, Rule, RuleParseError, RuleSetBehavior,
+    RuleSetMatcher,
 };

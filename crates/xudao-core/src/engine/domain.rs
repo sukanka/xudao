@@ -11,6 +11,12 @@ use crate::tracker::TrackedConnection;
 #[cfg(target_os = "linux")]
 use crate::tracker::{DomainMetadata, DomainSource, DomainStatus};
 
+/// Why rule policy evaluation paused before a decision.
+enum PolicyBreak {
+    Process,
+    Resolve(usize),
+}
+
 // SOCKS can carry an IP in a domain field. Recognize the same literals as
 // the dialer before checking fake-IP mappings or accepting an explicit name.
 #[cfg(target_os = "linux")]
@@ -265,16 +271,39 @@ impl EngineState {
             let mut defer = self.process_resolution == FindProcessMode::Strict
                 && meta.process.is_none()
                 && meta.client_remote.is_some();
+            let mut ordered = xudao_rules::OrderedMatch {
+                allow_ip: true,
+                // Always and Off already ran or skipped process lookup before
+                // admission; only strict deferral may request it later.
+                process_ready: !defer,
+                ..xudao_rules::OrderedMatch::default()
+            };
             loop {
                 #[cfg(target_os = "linux")]
-                let result = self.domain_policy(&mut lookup, meta, network, defer);
+                let result = self.domain_policy(&mut lookup, meta, network, defer, &mut ordered);
                 #[cfg(not(target_os = "linux"))]
-                let result = self.ordinary_policy(&lookup, meta, network, defer);
+                let result = self.ordinary_policy(&lookup, meta, network, defer, &mut ordered);
                 match result {
                     Continue(policy) => break policy,
-                    Break(()) => {
+                    Break(PolicyBreak::Process) => {
                         self.enrich_process(meta, network).await;
                         defer = false;
+                        ordered.process_ready = true;
+                        ordered.start = 0;
+                    }
+                    Break(PolicyBreak::Resolve(index)) => {
+                        let host = lookup.flow.host.clone();
+                        let Some(address) =
+                            self.resolve_rule_ip(host.as_deref().unwrap_or("")).await?
+                        else {
+                            return Err(ProxyError::Protocol(
+                                "destination resolution failed for IP-ASN rule [ip-asn-resolve]"
+                                    .into(),
+                            ));
+                        };
+                        ordered.memo = Some(address);
+                        ordered.start = index;
+                        ordered.allow_ip = false;
                     }
                 }
             }
@@ -303,21 +332,56 @@ impl EngineState {
         Ok((flow, route))
     }
 
+    /// Resolve one application destination through the normal target policy.
+    async fn resolve_rule_ip(&self, host: &str) -> Result<Option<IpAddr>, ProxyError> {
+        let addresses = self
+            .resolver
+            .resolve_proxy_target(host)
+            .await
+            .map_err(|_| {
+                ProxyError::Protocol(
+                    "destination resolution failed for IP-ASN rule [ip-asn-resolve]".into(),
+                )
+            })?;
+        Ok(addresses
+            .iter()
+            .copied()
+            .find(IpAddr::is_ipv4)
+            .or_else(|| addresses.first().copied()))
+    }
+
     fn ordinary_policy<'a>(
         &'a self,
         lookup: &Lookup,
         meta: &ConnectionMeta,
         network: Network,
         defer: bool,
-    ) -> ControlFlow<(), Option<(&'a str, String)>> {
+        ordered: &mut xudao_rules::OrderedMatch,
+    ) -> ControlFlow<PolicyBreak, Option<(&'a str, String)>> {
         let flow = &lookup.flow;
         let mut tuple = rule_flow(&flow.target, flow.host.as_deref(), meta, network);
         // Ordinary HTTP/TLS overrides match the same domain-only tuple as the dialer.
         if lookup.rewrite {
             tuple.dst_ip = None;
         }
-        let matched = if defer {
-            self.rules.match_until_process(&tuple).map_break(|_| ())?
+        if lookup.rewrite {
+            ordered.allow_ip = false;
+        }
+        let matched = if self.rules.needs_lazy_ip() {
+            match self.rules.route_ordered(&tuple, ordered) {
+                xudao_rules::RouteStep::Matched(rule) => Some(rule),
+                xudao_rules::RouteStep::NoMatch => None,
+                xudao_rules::RouteStep::NeedsProcess { .. } => {
+                    return Break(PolicyBreak::Process);
+                }
+                xudao_rules::RouteStep::NeedsIp { index } => {
+                    return Break(PolicyBreak::Resolve(index));
+                }
+            }
+        } else if defer {
+            self.rules
+                .match_until_process(&tuple)
+                .map_break(|_| PolicyBreak::Process)?
         } else {
             self.rules.route_with_rule(&tuple).map(|(_, rule)| rule)
         };
@@ -331,7 +395,8 @@ impl EngineState {
         meta: &ConnectionMeta,
         network: Network,
         defer: bool,
-    ) -> ControlFlow<(), Option<(&'a str, String)>> {
+        ordered: &mut xudao_rules::OrderedMatch,
+    ) -> ControlFlow<PolicyBreak, Option<(&'a str, String)>> {
         let flow = &mut lookup.flow;
         let config = &self.config.routing;
         let unknown = config
@@ -358,17 +423,21 @@ impl EngineState {
                 .as_deref()
                 .map(|name| (name, "AmbiguousDomain"))
                 .or(unknown),
-            _ => return self.ordinary_policy(lookup, meta, network, defer),
+            _ => return self.ordinary_policy(lookup, meta, network, defer, ordered),
         };
         let tuple = rule_flow(&flow.target, None, meta, network);
         let decision = match &lookup.dns {
             DomainCandidates::Ambiguous {
                 names,
                 overflow: false,
-            } if flow.domain.status == DomainStatus::Ambiguous && !config.strict => {
-                self.rules.match_domain_candidates(&tuple, names, defer)?
-            }
-            _ => self.rules.match_unknown_domain(&tuple, defer)?,
+            } if flow.domain.status == DomainStatus::Ambiguous && !config.strict => self
+                .rules
+                .match_domain_candidates(&tuple, names, defer)
+                .map_break(|_| PolicyBreak::Process)?,
+            _ => self
+                .rules
+                .match_unknown_domain(&tuple, defer)
+                .map_break(|_| PolicyBreak::Process)?,
         };
         let policy = match decision {
             DomainDecision::Certain(rule) => (rule.target(), describe_rule(rule)),
@@ -380,7 +449,7 @@ impl EngineState {
                     flow.host = None;
                 }
                 let Some((name, reason)) = fallback else {
-                    return self.ordinary_policy(lookup, meta, network, defer);
+                    return self.ordinary_policy(lookup, meta, network, defer, ordered);
                 };
                 return Continue(Some((name, reason.into())));
             }

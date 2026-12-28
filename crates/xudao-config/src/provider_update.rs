@@ -574,6 +574,12 @@ impl crate::ProviderConfigSource {
         }
         metadata.rule_count = if used { provider.len() } else { 0 };
         config.rules = rules;
+        if crate::geo::has_unexpanded_asn(&config.rules) {
+            return Err(ConfigError::Unsupported(
+                "a provider update introduced IP-ASN rules; reload with a local ASN database"
+                    .to_string(),
+            ));
+        }
         self.expand_geo(config, warnings)
     }
 }

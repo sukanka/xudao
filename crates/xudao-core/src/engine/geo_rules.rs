@@ -43,6 +43,11 @@ fn should_suspend(rule: &Rule, ip_pending: bool, site_pending: bool) -> Result<b
     match rule {
         Rule::GeoIp { .. } if ip_pending => Ok(true),
         Rule::GeoSite { .. } if site_pending => Ok(true),
+        Rule::IpAsn { .. } | Rule::SrcIpAsn { .. } => Err(CoreError::InvalidConfig(
+            "IP-ASN rules were not expanded because a local ASN database is unavailable; \
+             reload with ASN.mmdb or asn.mmdb"
+                .to_string(),
+        )),
         Rule::GeoIp { .. } | Rule::GeoSite { .. } => Err(CoreError::InvalidConfig(
             "GEOIP/GEOSITE rules were not expanded because geo data is unavailable; \
              set general.geoip_path/general.geosite_path or XUDAO_GEOIP_PATH/XUDAO_GEOSITE_PATH"
