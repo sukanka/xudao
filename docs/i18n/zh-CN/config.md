@@ -60,6 +60,11 @@ rules:
 
 `include` 只接受一个本地 `.yaml` 或 `.yml` 文件，不支持列表、glob、URL 或嵌套引用。相对路径按外层 TOML 文件所在目录解析。`-d/--directory` 仍用于 provider 和 GEO 数据，不影响引用路径。每个文件分别受大小限制。文件缺失、扩展名错误或打开失败都会在校验前报错。引用的 YAML 必须先通过解析和类型检查，随后对合并后的配置执行校验，因此 YAML 可以省略由 TOML 提供的值，例如入站端口。HTTP provider 缓存不能与任一配置文件的路径相同。
 
+mihomo 配置和 YAML 提供者文件在类型检查前展开 `<<: *base`，继承映射中的键值。显式键优先，
+`<<: [*a, *b]` 中的同名键以 `*a` 为准。普通带引号的 `"<<"`、`!!str <<` 和用作键的别名
+不会触发合并。重复键、不支持的标签或无效的合并来源会导致加载失败。每个合并列表最多含
+64 个映射，合并最多嵌套 32 层。文件大小、嵌套深度、别名展开和字符串长度仍有上限。
+
 TOML 按以下规则覆盖基础配置。
 
 - `general`、`profile`、`api`、`dns`、`tun`、`ebpf` 和 `sniffer` 按字段覆盖，`dns.hosts` 按主机名覆盖。TOML 中显式写出的 `false`、`0`、空字符串和空列表也会覆盖基础配置。`[api]` 中可以只设置 `secret`，其余 API 字段继续继承。YAML 顶层的 `hosts` 映射到 `[dns.hosts]`。
@@ -158,6 +163,21 @@ conflicting_metadata = "REJECT"
 逻辑规则最多嵌套 32 层。含多个条件的嵌套表达式可写成 `(OR,(DOMAIN,a.test),(DOMAIN,b.test))`
 或 `(OR,((DOMAIN,a.test),(DOMAIN,b.test)))`。顶层规则和单个条件的列表须保留外层括号。
 `NOT` 只能有一个条件。[English](../../config.md#routing-rules)
+
+**自治系统。** `IP-ASN,64500,proxy` 匹配目标 ASN，`SRC-IP-ASN,64500,proxy` 或
+`IP-ASN,64500,proxy,src` 匹配客户端 IP 所属的 ASN。原生 TOML 使用 `type = "ip-asn"` 或
+`type = "src-ip-asn"`，`value` 为整数。两者都可用作逻辑条件。ASN 只写数字，省略 `AS` 前缀。
+
+使用这些规则时，须在数据目录（`-d` 指定，默认配置文件所在目录）放置可信的本地 MMDB v2
+数据库，如 GeoLite2-ASN，文件名为 `ASN.mmdb` 或 `asn.mmdb`，大小不超过 64 MiB。xudao 在
+加载时编译引用的地址前缀，不会自动下载数据库。VPN 私有配置拒绝 ASN 规则。若提供者刷新
+因引入未编译的 ASN 规则而失败，请备好数据库后重载完整配置。
+
+应用选路时，只有执行到目标 `IP-ASN` 条件且缺少目标 IP，才可能在选定代理前将域名交给配置的
+目标解析器。HTTP/TLS 目标改写不会触发该查询。匹配优先使用首个 IPv4 地址，否则使用首个返回
+地址。后续条件可复用该地址，先前的判断保持不变。解析失败时选路终止并报 `[ip-asn-resolve]`。
+追加 `no-resolve`（TOML 为 `no_resolve = true`）可限定只用已有目标 IP。`SRC-IP-ASN` 不发起
+DNS 查询，也不接受 `no-resolve`。
 
 # 隔离路径策略
 
@@ -612,7 +632,11 @@ UDP/443 观察不新增配置项（可选的 [`adaptive_quic`](../../config.md#a
 最多 253 字节，最多含 8 个通配标签。每个提供者最多接受 131,072 个不同的通配模式，
 超出内存或匹配开销上限的规则集会在加载时被拒绝。
 
-`domain` 和 `ipcidr` 提供者各编译成一条 `RuleSet`，后者使用 `no-resolve`。
+`domain` 和 `ipcidr` 提供者各编译成一条 `RuleSet`。mihomo YAML 仅对这两类提供者接受
+`RULE-SET,provider,target,no-resolve`，第四个字段写其他值会导致校验失败。即使省略该选项，
+两者也不会触发 DNS 查询。对映射为 IPv6 的 IPv4 目标，`ipcidr` 先匹配原地址，再匹配其 IPv4
+形式。独立的 `IP-CIDR` 规则仍只匹配原地址。
+
 `classical` 逐条原地展开，条目不含目标，也不能使用 `MATCH`。三种行为均支持 `yaml`（默认）
 和 `text`。文件和 HTTP 提供者还可为 `domain` 或 `ipcidr` 指定 `mrs`。MRS v1 文件必须是
 单个 Zstandard 帧，解压后最多 32 MiB，声明的条目数为 1 至 500,000，行为须与配置一致。
@@ -621,6 +645,12 @@ UDP/443 观察不新增配置项（可选的 [`adaptive_quic`](../../config.md#a
 # 提供者缓存路径
 
 [English](../../config.md#5-mihomo-yaml-frontend)
+
+mihomo YAML 的 HTTP 提供者须配置有效 URL。省略 `path` 或设为 `""` 时，规则和代理提供者
+分别默认使用 `rules/<digest>` 和 `proxies/<digest>`。文件名为配置中原始 URL 字节（含查询串，
+不做规范化）的 MD5 小写十六进制值，无扩展名。仅含空白字符的路径会导致校验失败。文件提供者
+和原生 TOML 仍须显式指定路径。发布缓存前会检查自动生成和显式指定的 HTTP 缓存路径，防止
+覆盖主配置或引用的配置文件，包括通过符号链接指向同一文件的情况。
 
 文件提供者与 Geo 数据库属于输入：相对路径以 `-d` 指定的数据目录（未指定时为配置文件所在目录）为基准解析。`type = "http"` 的 `path` 是缓存路径。Linux 上打包服务使用 `--directory /etc/xudao`，该目录在 `ProtectSystem=strict` 下为只读，因此相对的 HTTP 缓存路径会解析到 `/var/lib/xudao` 下并保留子目录（例如 `./rules/ads.yaml` 变为 `/var/lib/xudao/rules/ads.yaml`）。显式绝对缓存路径按原样使用，自定义数据目录保持 mihomo 的解析行为。会越出 `/var/lib/xudao` 的相对缓存路径（如 `../etc/...`）会以 `provider-cache-path` 拒绝。
 

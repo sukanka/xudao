@@ -1855,11 +1855,13 @@ Compatibility rules:
 - Unsupported rule types are errors unless they can be proven unreachable; do not
   silently ignore an active rule.
 - `xudao:` is the extension namespace for options with no mihomo equivalent.
-- Anchors and aliases are allowed within limits; merge keys are resolved with a
-  documented policy.
-- Duplicate keys are errors.
-- YAML tags are rejected unless explicitly supported.
-- Bound file size, nesting depth, alias count/expansion, and string length.
+- In mihomo configurations and YAML provider documents, `<<: *base` inherits
+  mapping entries before type checking. Explicit keys win. In `<<: [*a, *b]`,
+  `*a` wins on shared keys. A plain quoted `"<<"`, `!!str <<` or an alias used
+  as a key does not merge. Duplicate keys, unsupported tags and invalid merge
+  sources fail loading. Each merge list accepts up to 64 mappings, with at
+  most 32 nested merges. File size, nesting, alias expansion and string
+  lengths remain bounded.
 
 ### Proxy types and transports
 
@@ -1910,8 +1912,9 @@ uses the corresponding `http`, `h2`, and `grpc` tables with the same
 Supported rule types are `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`,
 `DOMAIN-WILDCARD`, `IP-CIDR`, `IP-CIDR6`, `SRC-IP-CIDR`, `SRC-IP-CIDR6`,
 `DST-PORT`, `SRC-PORT`, `IN-PORT`, `IN-NAME`, `NETWORK`, `PROCESS-NAME`,
-`PROCESS-PATH`, `UID`, `MATCH`, `GEOIP`, `GEOSITE`, and the logical
-`AND`/`OR`/`NOT` groups. Logical rules use mihomo's parenthesized condition syntax:
+`PROCESS-PATH`, `UID`, `MATCH`, `GEOIP`, `GEOSITE`, `IP-ASN`, `SRC-IP-ASN`,
+and the logical `AND`/`OR`/`NOT` groups. Logical rules use mihomo's
+parenthesized condition syntax:
 
 ```yaml
 rules:
@@ -1990,6 +1993,27 @@ supply only the UID for eligible local TCP connections and UDP flows. A
 condition with a missing field evaluates false and the flow continues.
 [Android UID lookup](android-owner-uid.md)
 
+**Autonomous systems.** `IP-ASN,64500,proxy` matches the destination ASN.
+`SRC-IP-ASN,64500,proxy` or `IP-ASN,64500,proxy,src` checks the client IP.
+Native TOML uses `type = "ip-asn"` or `type = "src-ip-asn"` with a numeric
+`value`. Both forms work inside logical rules. Use a number without `AS`.
+
+These rules require a trusted local MMDB v2 file such as GeoLite2-ASN, at most
+64 MiB, named `ASN.mmdb` or `asn.mmdb` in the data directory (`-d`, otherwise
+the configuration directory). xudao compiles the referenced prefixes at load
+time and never downloads the database. Private VPN profiles reject ASN rules.
+Provider refreshes that introduce uncompiled ASN rules fail. Reload the full
+configuration with the database present.
+
+During application routing, a destination `IP-ASN` condition can send the
+hostname to the configured target resolver before proxy selection. This happens
+only when evaluation reaches it without an IP. HTTP/TLS destination rewrites
+do not trigger this lookup. Matching uses the first IPv4 result if available,
+otherwise the first address. Only later conditions can reuse that result.
+A failed lookup stops routing with `[ip-asn-resolve]`. Append `no-resolve`
+(TOML `no_resolve = true`) to match only an IP already available at this
+point. `SRC-IP-ASN` never requests DNS and rejects `no-resolve`.
+
 ### Rule providers
 
 Both frontends compile `RULE-SET` in place at load time, preserving rule order.
@@ -2049,14 +2073,28 @@ validation. Each pattern allows up to 253 bytes and eight wildcard labels.
 The loader accepts at most 131,072 distinct wildcard patterns per provider
 and rejects sets that exceed its memory or matching limits.
 
-An `ipcidr` provider uses one IP matcher with `no-resolve`. A `classical`
-provider expands individual rules in place. Omit their targets and `MATCH`.
+Mihomo YAML accepts `RULE-SET,provider,target,no-resolve` for `domain` and
+`ipcidr` only. Other fourth fields fail validation. Neither provider triggers
+DNS even when the option is omitted. For an IPv4-mapped IPv6 destination,
+`ipcidr` checks the original address first and then its IPv4 form. Standalone
+`IP-CIDR` rules still check only the original address.
+
+A `classical` provider expands individual rules in place. Omit their targets
+and `MATCH`.
 All three behaviors accept `yaml` (default) and `text`. File and HTTP providers
 also accept `mrs` for `domain` and `ipcidr` only. MRS v1 requires one Zstandard
 frame, at most 32 MiB decoded, with 1–500,000 declared entries and a matching
 behavior. An invalid refresh leaves the previous rules active.
 
-`path` is required.
+Mihomo YAML HTTP providers require a valid URL. If `path` is omitted or `""`,
+the cache defaults to `rules/<digest>` for rules or `proxies/<digest>` for
+proxies. The filename is the lowercase hexadecimal MD5 of the configured URL
+bytes, including the query string, without normalization or a file extension.
+Whitespace-only paths fail validation. File providers and native TOML still
+require an explicit path. Both derived and explicit HTTP cache paths are
+checked against the main and included configuration files, including symlink
+aliases, before publication.
+
 File providers and Geo databases are inputs: a relative path resolves against
 the data directory passed with `-d` (or the config file's parent when `-d` is
 omitted). For `type: http`, `path` is the cache path. On Linux the packaged
