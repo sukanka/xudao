@@ -5,7 +5,7 @@ use xudao_common::vless::{ClientFingerprint, VlessTlsProfile, VlessUdpMode};
 use xudao_config::{
     DnsMode, FakeIpFilterMode, FindProcessMode, GroupKind, Mode, Outbound, ProviderRefreshError,
     ProviderSource, ProxyProviderKind, SnifferProtocol, StreamTransport, load_from_path_with_base,
-    prepare_from_path_with_routes,
+    parse_mihomo, prepare_from_path_with_routes,
 };
 use xudao_rules::Rule;
 
@@ -41,6 +41,37 @@ fn routing_mark_warns_but_dns_respect_rules_does_not() {
         assert_eq!(count("no rules are configured"), 1);
         assert_eq!(count("no final MATCH"), 1);
     }
+}
+
+#[test]
+fn official_example_sniffer_defaults_match_reference() {
+    // Both the GeoX and RULE-SET Meta-Docs examples use this block.
+    let loaded = parse_mihomo(
+        "mixed-port: 7890
+sniffer:
+  enable: true
+  sniff:
+    HTTP:
+      ports: [80, 8080-8880]
+      override-destination: true
+    TLS:
+      ports: [443, 8443]
+    QUIC:
+      ports: [443, 8443]
+  skip-domain:
+    - \"Mijia Cloud\"
+    - \"+.push.apple.com\"
+rules: ['MATCH,DIRECT']",
+    )
+    .expect("official example");
+    let sniffer = loaded.config.sniffer;
+    assert!(sniffer.enable && sniffer.parse_pure_ip);
+    assert!(sniffer.override_destination);
+    assert_eq!(sniffer.protocols[&SnifferProtocol::Http].len(), 2);
+    assert_eq!(sniffer.protocols[&SnifferProtocol::Tls].len(), 2);
+    assert_eq!(sniffer.protocols[&SnifferProtocol::Quic].len(), 2);
+    assert!(sniffer.protocol_overrides[&SnifferProtocol::Http]);
+    assert_eq!(sniffer.skip_domain.len(), 2);
 }
 
 #[test]

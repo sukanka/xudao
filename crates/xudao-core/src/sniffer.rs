@@ -90,7 +90,9 @@ impl SnifferSettings {
 mod tests {
     use std::collections::BTreeMap;
 
-    use xudao_config::{PortRange as ConfigPortRange, SnifferProtocol as ConfigProtocol};
+    use xudao_config::{
+        PortRange as ConfigPortRange, SnifferProtocol as ConfigProtocol, parse_mihomo,
+    };
 
     use super::*;
 
@@ -221,5 +223,71 @@ mod tests {
         let settings = SnifferSettings::from_config(&config).expect("settings");
         assert!(!settings.override_destination(SniffProtocol::Http));
         assert!(settings.override_destination(SniffProtocol::Tls));
+    }
+
+    #[test]
+    fn official_mihomo_defaults_enable_sniff_and_keep_quic_ip_preserving() {
+        let official = parse_mihomo(
+            "mixed-port: 7890
+sniffer:
+  enable: true
+  sniff:
+    HTTP:
+      ports: [80, 8080-8880]
+      override-destination: true
+    TLS:
+      ports: [443, 8443]
+    QUIC:
+      ports: [443, 8443]
+rules: ['MATCH,DIRECT']",
+        )
+        .expect("official")
+        .config;
+        let settings = SnifferSettings::from_config(&official.sniffer).expect("settings");
+        let source = "198.51.100.7".parse().unwrap();
+        let destination = "203.0.113.9".parse().unwrap();
+        assert_eq!(
+            settings.protocols_for_port(8080, Network::Tcp, source, Some(destination)),
+            Some(vec![SniffProtocol::Http])
+        );
+        assert_eq!(
+            settings.protocols_for_port(443, Network::Tcp, source, Some(destination)),
+            Some(vec![SniffProtocol::Tls])
+        );
+        assert_eq!(
+            settings.protocols_for_port(443, Network::Udp, source, Some(destination)),
+            Some(vec![SniffProtocol::Quic])
+        );
+        assert!(settings.override_destination(SniffProtocol::Http));
+        assert!(settings.override_destination(SniffProtocol::Tls));
+        // The effective QUIC override stays IP-preserving.
+        assert!(!settings.override_destination(SniffProtocol::Quic));
+
+        let mut disabled = official.sniffer.clone();
+        disabled.parse_pure_ip = false;
+        let settings = SnifferSettings::from_config(&disabled).expect("settings");
+        assert!(
+            settings
+                .protocols_for_port(8080, Network::Tcp, source, Some(destination))
+                .is_none()
+        );
+
+        let with_dns = parse_mihomo(
+            "mixed-port: 7890
+sniffer:
+  enable: true
+  sniff:
+    HTTP: {ports: [80]}
+    DNS: {ports: [53]}
+rules: ['MATCH,DIRECT']",
+        )
+        .expect("DNS")
+        .config;
+        let settings = SnifferSettings::from_config(&with_dns.sniffer).expect("settings");
+        assert!(
+            settings
+                .protocols_for_port(80, Network::Tcp, source, Some(destination))
+                .is_none()
+        );
     }
 }

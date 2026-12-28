@@ -42,12 +42,20 @@ pub(crate) struct SnifferInput {
     /// Deprecated mihomo alias: one port list shared by `sniffing`.
     #[serde(default, deserialize_with = "crate::present")]
     port_whitelist: Option<Vec<PortSpecValue>>,
+    /// Original YAML authority to enable mihomo's omitted sniffer defaults.
+    #[serde(skip)]
+    yaml_defaults_eligible: Option<bool>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde::de::IgnoredAny>,
 }
 
 impl SnifferInput {
     pub(crate) fn overlay(&mut self, other: Self) {
+        // Decide eligibility from the original YAML document before a native
+        // include can add or enable a sniffer block.
+        if self.yaml_defaults_eligible.is_none() {
+            self.yaml_defaults_eligible = Some(self.declared_defaults_eligible());
+        }
         self.enable = other.enable.or(self.enable);
         self.force_dns_mapping = other.force_dns_mapping.or(self.force_dns_mapping);
         self.parse_pure_ip = other.parse_pure_ip.or(self.parse_pure_ip);
@@ -61,6 +69,36 @@ impl SnifferInput {
         for (name, protocol) in other.sniff {
             self.merge_protocol(name, protocol);
         }
+    }
+
+    /// Whether this document itself enabled a non-DNS mihomo sniffer.
+    fn declared_defaults_eligible(&self) -> bool {
+        if self.enable != Some(true) {
+            return false;
+        }
+        let mut any_non_dns = false;
+        let mut has_dns = false;
+        let mut inspect = |name: &str| {
+            if let Some(protocol) = SnifferProtocol::parse(name) {
+                if protocol == SnifferProtocol::Dns {
+                    has_dns = true;
+                } else {
+                    any_non_dns = true;
+                }
+            }
+        };
+        if self.sniff.is_empty() {
+            if let Some(names) = &self.sniffing {
+                for name in names {
+                    inspect(name);
+                }
+            }
+        } else {
+            for name in self.sniff.keys() {
+                inspect(name);
+            }
+        }
+        any_non_dns && !has_dns
     }
 
     fn merge_protocol(&mut self, name: String, protocol: Option<ProtocolInput>) {
@@ -245,6 +283,9 @@ pub(crate) fn convert_sniffer(
     reject_unknown_exclusions("sniffer", &sniffer.extra)?;
     warn_extra(warnings, "sniffer", &sniffer.extra);
 
+    let yaml_eligible = sniffer
+        .yaml_defaults_eligible
+        .unwrap_or_else(|| sniffer.declared_defaults_eligible());
     let sniff_empty = sniffer.sniff.is_empty();
     let mut protocols = BTreeMap::new();
     let mut protocol_overrides = BTreeMap::new();
@@ -283,6 +324,24 @@ pub(crate) fn convert_sniffer(
         &mut protocols,
     )?;
 
+    let enabled = sniffer.enable.unwrap_or_default();
+    let non_dns = !protocols.is_empty() && !protocols.contains_key(&SnifferProtocol::Dns);
+    // Mihomo enables pure-IP sniffing and destination replacement by default
+    // for its HTTP/TLS/QUIC sniffer. Keep native TOML and DNS-bearing blocks
+    // on the conservative xudao defaults so DNS payload inspection remains an
+    // explicit opt-in.
+    let implied_defaults = frontend == Frontend::Mihomo && yaml_eligible && enabled && non_dns;
+    if frontend == Frontend::Mihomo
+        && enabled
+        && protocols.contains_key(&SnifferProtocol::Dns)
+        && sniffer.parse_pure_ip.is_none()
+    {
+        warnings.push(
+            "sniffer with DNS requires explicit parse-pure-ip; omitted defaults are not applied"
+                .to_string(),
+        );
+    }
+
     if protocol_overrides.get(&SnifferProtocol::Quic) == Some(&true) {
         warnings.push(
             "sniffer QUIC override-destination is not applied; xudao keeps the original IP"
@@ -291,10 +350,10 @@ pub(crate) fn convert_sniffer(
     }
 
     Ok(SnifferConfig {
-        enable: sniffer.enable.unwrap_or_default(),
+        enable: enabled,
         force_dns_mapping: sniffer.force_dns_mapping.unwrap_or(false),
-        parse_pure_ip: sniffer.parse_pure_ip.unwrap_or(false),
-        override_destination: sniffer.override_destination.unwrap_or(false),
+        parse_pure_ip: sniffer.parse_pure_ip.unwrap_or(implied_defaults),
+        override_destination: sniffer.override_destination.unwrap_or(implied_defaults),
         protocols,
         protocol_overrides,
         skip_src_address: parse_address_list(
@@ -555,7 +614,7 @@ ports = [53, "5300-5302"]
             }]
         );
         assert!(sniffer.protocol_overrides[&SnifferProtocol::Http]);
-        assert!(!sniffer.override_destination_for(SnifferProtocol::Tls));
+        assert!(sniffer.override_destination_for(SnifferProtocol::Tls));
         assert!(
             loaded
                 .warnings
@@ -586,6 +645,131 @@ ports = [53, "5300-5302"]
                 .warnings
                 .iter()
                 .any(|warning| { warning.contains("QUIC override-destination is not applied") })
+        );
+    }
+
+    #[test]
+    fn official_mihomo_defaults_apply_only_to_enabled_non_dns_sniffers() {
+        let official = "sniffer:\n  enable: true\n  sniff:\n    HTTP:\n      ports: [80, 8080-8880]\n      override-destination: true\n    TLS:\n      ports: [443, 8443]\n    QUIC:\n      ports: [443, 8443]\n  skip-domain:\n    - \"Mijia Cloud\"\n    - \"+.push.apple.com\"\n";
+        let loaded = parse_mihomo(&mihomo(official)).expect("official");
+        let sniffer = loaded.config.sniffer;
+        assert!(sniffer.parse_pure_ip && sniffer.override_destination);
+        assert_eq!(sniffer.protocols[&SnifferProtocol::Http].len(), 2);
+        assert_eq!(sniffer.protocols[&SnifferProtocol::Tls].len(), 2);
+        assert_eq!(sniffer.protocols[&SnifferProtocol::Quic].len(), 2);
+        assert!(sniffer.protocol_overrides[&SnifferProtocol::Http]);
+        assert!(sniffer.override_destination_for(SnifferProtocol::Tls));
+        assert_eq!(sniffer.skip_domain.len(), 2);
+
+        let explicit = parse_mihomo(&mihomo(&official.replace(
+            "  enable: true\n",
+            "  enable: true\n  parse-pure-ip: false\n  override-destination: false\n",
+        )))
+        .expect("explicit false");
+        assert!(!explicit.config.sniffer.parse_pure_ip);
+        assert!(!explicit.config.sniffer.override_destination);
+
+        let disabled = parse_mihomo(&mihomo(&official.replace("enable: true", "enable: false")))
+            .expect("disabled");
+        assert!(!disabled.config.sniffer.parse_pure_ip);
+        assert!(!disabled.config.sniffer.override_destination);
+
+        let with_dns = parse_mihomo(&mihomo(
+            &official.replace("    QUIC:", "    DNS: {ports: [53]}\n    QUIC:"),
+        ))
+        .expect("with DNS");
+        assert!(!with_dns.config.sniffer.parse_pure_ip);
+        assert!(!with_dns.config.sniffer.override_destination);
+        assert!(
+            with_dns
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("requires explicit parse-pure-ip"))
+        );
+
+        let native = parse_native(
+            "version = 1\n[inbounds.mixed]\nlisten = \"127.0.0.1:7890\"\n[sniffer]\nenable = true\n[sniffer.sniff.HTTP]\nports = [80]\n",
+        )
+        .expect("native");
+        assert!(!native.config.sniffer.parse_pure_ip);
+        assert!(!native.config.sniffer.override_destination);
+
+        // Native overlays keep explicit false values over mihomo defaults.
+        let overlaid = overlay_sniffer(
+            "enable: true\nsniff:\n  HTTP: {ports: [80]}\n",
+            "parse-pure-ip = false\noverride-destination = false\n",
+        )
+        .expect("overlaid");
+        assert!(!overlaid.parse_pure_ip);
+        assert!(!overlaid.override_destination);
+    }
+
+    #[test]
+    fn included_native_sniffer_never_implies_mihomo_yaml_defaults() {
+        // YAML has no sniffer; the include must not gain pure-IP sniffing or
+        // an implicit destination rewrite.
+        let native_added =
+            overlay_sniffer("sniff: {}\n", "enable = true\n[sniff.HTTP]\nports = [80]")
+                .expect("native added");
+        assert!(!native_added.parse_pure_ip);
+        assert!(!native_added.override_destination);
+        assert_eq!(
+            native_added.protocols[&SnifferProtocol::Http],
+            [PortRange { start: 80, end: 80 }]
+        );
+
+        // An explicit native parse-pure-ip enables sniffing but still must not
+        // add the implicit rewrite.
+        let native_parse = overlay_sniffer(
+            "sniff: {}\n",
+            "enable = true\nparse-pure-ip = true\n[sniff.HTTP]\nports = [80]",
+        )
+        .expect("native parse");
+        assert!(native_parse.parse_pure_ip);
+        assert!(!native_parse.override_destination);
+
+        // A disabled YAML block stays ineligible even when the include enables
+        // the sniffer and adds protocols.
+        let disabled_yaml = overlay_sniffer(
+            "enable: false\nsniff: {}\n",
+            "enable = true\n[sniff.HTTP]\nports = [80]",
+        )
+        .expect("disabled YAML");
+        assert!(!disabled_yaml.parse_pure_ip);
+        assert!(!disabled_yaml.override_destination);
+
+        // The original YAML block keeps its mihomo defaults after a native
+        // include only adds another protocol.
+        let original_yaml = overlay_sniffer(
+            "enable: true\nsniff:\n  HTTP: {ports: [80]}\n",
+            "[sniff.TLS]\nports = [443]",
+        )
+        .expect("original YAML");
+        assert!(original_yaml.parse_pure_ip);
+        assert!(original_yaml.override_destination);
+        assert_eq!(
+            original_yaml.protocols[&SnifferProtocol::Tls],
+            [PortRange {
+                start: 443,
+                end: 443
+            }]
+        );
+
+        // A DNS protocol added by the include keeps mixed-DNS privacy: no
+        // implied defaults are applied.
+        let mut input: SnifferInput =
+            serde_yaml_ng::from_str("enable: true\nsniff:\n  HTTP: {ports: [80]}\n").expect("YAML");
+        let native: SnifferInput =
+            toml::from_str("enable = true\n[sniff.DNS]\nports = [53]").expect("native DNS");
+        input.overlay(native);
+        let mut warnings = Vec::new();
+        let mixed = convert_sniffer(Some(input), &mut warnings, Frontend::Mihomo).expect("mixed");
+        assert!(!mixed.parse_pure_ip);
+        assert!(!mixed.override_destination);
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| { warning.contains("requires explicit parse-pure-ip") })
         );
     }
 
