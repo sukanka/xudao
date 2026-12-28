@@ -214,8 +214,8 @@ and `dig @::1 -p 1053 example.org A`, then repeat each with `+tcp`.
 The DNS TCP listener handles multiple two-byte length-prefixed requests per
 connection, with a 10-second idle timeout while waiting for the next request.
 The resolver records a TTL-bounded IP-to-domain map. `nameservers` accepts bare
-IPs, `udp://`, `tcp://`, DoT (`tls://`), DoH (`https://`), and DoQ (`quic://`)
-endpoints.
+IPs, `udp://`, `tcp://`, DoT (`tls://`), DoH (`https://`), DoQ (`quic://`),
+`system` and [local `rcode://` responses](#dns-upstream-routing).
 Truncated UDP answers are retried over TCP. Fake-IP mode maps allocated addresses
 back to their domains before routing and dialing, so rules and outbounds see the
 domain.
@@ -2395,15 +2395,32 @@ metadata. `global` uses `GLOBAL`;
 targeting `edge` before the final `match`. Without that rule, `DIRECT` fails
 strict DNS.
 
-An explicit `#selector` overrides mode and rules. Rule-selected and strict
-routes keep the same final outbound across address retries and UDP-to-TCP
-retry for that exchange.
+After the last `#`, use at most one selector. A named outbound or nested group
+such as `#edge` overrides mode and rules. `#RULES` requests endpoint routing
+for this server even when `respect_rules` is off. A rule can still select a
+proxy named `RULES`. `#DIRECT` permits a direct exchange only outside strict
+mode. Rule-selected and strict routes keep the same final outbound across
+address retries and UDP-to-TCP retry for that exchange.
 
-With `respect_rules`, xudao routes each usable `system` server from
-`/etc/resolv.conf` separately by its IP, port and UDP transport. Without it,
-plain `system` is direct. `system#edge` always keeps `#edge` on every expanded
-server. Proxy-node resolution and direct-only DNS bootstrap bypass these rules,
-even when their lists contain `system`.
+Separate `key=value` hints with `&`. For example, `#edge&h3=true` selects
+`edge` and leaves HTTP/3 disabled. The resolver ignores hints and warns once
+for `h3` and once for other unsupported parameters, without echoing the
+fragment. Multiple selectors and the TLS options `skip-cert-verify`,
+`insecure`, `allow-insecure` and `no-verify` fail validation.
+
+`system://` and `dhcp://system` are aliases for `system`. Other `dhcp://`
+values fail validation. With `respect_rules` or `system#RULES`, xudao routes
+each usable server from `/etc/resolv.conf` separately by IP, port and UDP
+transport. Otherwise plain `system` uses direct DNS where permitted.
+`system#edge` keeps `#edge` on every expanded server. Proxy-node resolution
+and direct-only DNS bootstrap skip servers tagged with `#RULES`.
+
+When selected, `rcode://<code>` returns a local response with no answer
+records or upstream traffic, even in strict mode. Accepted names are
+`success` (`noerror`), `format_error` (`formerr`), `server_failure` (`servfail`),
+`name_error` (`nxdomain`), `not_implemented` (`notimp`) and `refused`.
+`default-nameserver` and `proxy-server-nameserver` reject fixed responses
+because these lookups need real addresses.
 
 #### DNS bootstrap
 
@@ -2473,9 +2490,8 @@ returning the response. All three transports verify certificates with rustls
 using the configured TLS roots or the default webpki roots. Direct upstreams use
 5-second connect/read timeouts and honor `mark` on Linux.
 
-The last `#` selects an outbound or nested group like a rule target. `#DIRECT`
-dials directly only outside strict mode. `REJECT` and unknown selectors fail
-the nameserver attempt.
+For [DNS route selectors](#dns-upstream-routing), `REJECT` and unknown
+selectors fail the nameserver attempt.
 
 Plain UDP accepts both `192.0.2.53#proxy` and `udp://dns.example:5353#proxy`.
 An untagged `udp://` hostname requires `respect_rules`. Otherwise use IP
@@ -2616,9 +2632,16 @@ TCP and UDP sniffing apply to bare-IP destinations such as transparent
 captures. Explicit domain targets and fake-IP mappings supply their own
 domains and bypass sniffing.
 
-- Payload inspection requires `sniffer.enable` and `parse-pure-ip` (both default
-  to `false`) and a matching protocol port. `sniff.<protocol>.ports` accepts
-  single ports and inclusive ranges such as `8080-8880`. In mihomo YAML a
+- Inspection requires `sniffer.enable` (default `false`), `parse-pure-ip` and a
+  matching port. If the original mihomo YAML enables sniffing and declares HTTP,
+  TLS or QUIC without DNS, omitted `parse-pure-ip` and `override-destination`
+  default to `true`. Explicit values win. Native TOML and sniffers added or
+  first enabled by a TOML overlay default both flags to `false`.
+- Declaring DNS anywhere in the enabled block, including via an overlay, turns
+  off both implied defaults for the whole block. YAML warns if `parse-pure-ip`
+  is omitted. Set it explicitly to `true` to inspect DNS questions.
+- `sniff.<protocol>.ports` accepts single ports and inclusive ranges such as
+  `8080-8880`. In mihomo YAML a
   declared protocol with omitted ports defaults to 80 for HTTP and 443 for TLS
   or QUIC. An explicit `ports: []` disables that protocol. Native TOML adds no
   default ports. An overlay that omits ports keeps inherited lists.
@@ -2652,7 +2675,7 @@ domains and bypass sniffing.
 - Sniffed domains feed rule matching and connection tracking. For HTTP and TLS,
   `override-destination: true` uses that domain for dialing. An explicit
   `sniff.<protocol>.override-destination` of `true` or `false` takes precedence
-  over the global flag (default `false`). QUIC keeps the original IP and warns
+  over the global flag. QUIC keeps the original IP and warns
   on an explicit QUIC override of `true`. DNS always keeps the resolver IP and port.
 - `skip-domain` supports exact names, `+.suffix` (suffix and the suffix root),
   `*.suffix`, and generic `*`/`?` wildcards. A skipped sniff result is ignored,

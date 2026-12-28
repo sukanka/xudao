@@ -816,15 +816,27 @@ Android VPN 的捕获方式。明文 DNS 离开代理后仍是明文；如需加
 可开启 `respect_rules`，去掉 `#edge` 后缀，并在最后的 `match` 前添加一条将 `1.1.1.1/32`
 送往 `edge` 的 `ip-cidr` 规则。缺少该规则时会选中 `DIRECT`，严格 DNS 查询将失败。
 
-显式 `#selector` 优先于模式和规则，最后一个 `#` 后面指定出站或嵌套代理组。按规则选路或开启严格
-模式时，同一次上游请求在重试其他地址、UDP 应答截断后改用 TCP 重试时，均沿用已选定的最终出站。
+最后一个 `#` 后最多指定一个选择器。显式指定出站或嵌套代理组（如 `#edge`）优先于模式和规则。
+即使关闭 `respect_rules`，`#RULES` 也会对该服务器按端点选路。规则仍可选中名为 `RULES` 的
+代理。`#DIRECT` 仅在非严格模式下允许直连。按规则选路或开启严格模式时，同一次上游请求在
+重试其他地址、UDP 应答截断后改用 TCP 重试时，均沿用已选定的最终出站。
 
-开启 `respect_rules` 后，xudao 会对 `system` 从 `/etc/resolv.conf` 展开的每个可用服务器，
-分别按 IP、端口和 UDP 协议选路。关闭时，普通 `system` 直连。`system#edge` 始终为每个展开的
+用 `&` 分隔 `key=value` 参数。例如 `#edge&h3=true` 选择 `edge`，不会启用 HTTP/3。解析器忽略
+这些参数，对 `h3` 和其他不支持的参数分别只告警一次，不回显片段内容。多个选择器或 TLS 选项
+`skip-cert-verify`、`insecure`、`allow-insecure`、`no-verify` 会导致校验失败。
+
+`system://` 和 `dhcp://system` 都是 `system` 的别名，其他 `dhcp://` 写法会导致校验失败。
+开启 `respect_rules` 或指定 `system#RULES` 后，xudao 会对从 `/etc/resolv.conf` 展开的每个可用服务器，
+分别按 IP、端口和 UDP 协议选路。否则，普通 `system` 在允许直连时直连。`system#edge` 为每个展开的
 服务器保留 `#edge`。展开时忽略回环地址和监听器自身地址，以免形成解析循环。代理节点解析和
-仅限直连的 DNS 引导解析不按流量规则选路，即使相应列表中包含 `system` 也一样。
+仅限直连的 DNS 引导解析会跳过标有 `#RULES` 的上游。
 未指定选择器的 `udp://` 主机名需要开启 `respect_rules`；普通直连 UDP 和所有明文 TCP 上游请使用 IP。
 UDP 和 DoQ 需要支持 UDP 的出站。
+
+选中 `rcode://<code>` 时，解析器在本地返回不含应答记录的响应，无需访问上游，严格模式下也一样。
+可用名称为 `success`（`noerror`）、`format_error`（`formerr`）、`server_failure`（`servfail`）、
+`name_error`（`nxdomain`）、`not_implemented`（`notimp`）和 `refused`。`default-nameserver` 和
+`proxy-server-nameserver` 需要解析出真实地址，因此拒绝固定响应。
 
 ## DNS 引导解析
 
@@ -904,7 +916,14 @@ DNS 段的容量。独立的代理节点缓存容量取该值与 256 中的较�
 
 # 域名嗅探
 
-嗅探纯 IP 目标须同时开启 `sniffer.enable` 和 `parse-pure-ip`（均默认 `false`），并匹配协议端口。
+嗅探纯 IP 目标须开启 `sniffer.enable`（默认 `false`）和 `parse-pure-ip`，并匹配协议端口。
+若原始 mihomo YAML 已开启嗅探，声明了 HTTP、TLS 或 QUIC 且未声明 DNS，则 `parse-pure-ip`
+和 `override-destination` 默认均为 `true`。显式设置优先。原生 TOML 以及由 TOML 叠加配置新增
+或首次启用的嗅探器，这两个选项默认均为 `false`。
+
+只要启用的嗅探器声明了 DNS（包括通过叠加配置添加），整个嗅探配置就不再默认开启这两个选项。
+此时 YAML 省略 `parse-pure-ip` 会告警。要嗅探 DNS 问题，须显式将其设为 `true`。
+
 `sniff.<protocol>.ports` 接受单个端口和闭区间，如 `8080-8880`。在 mihomo YAML 中，已声明的
 协议省略端口时，HTTP 默认使用 80，TLS 和 QUIC 默认使用 443。`ports: []` 禁用该协议。
 原生 TOML 不添加默认端口，叠加配置省略端口时沿用已有列表。
@@ -918,7 +937,7 @@ YAML 的 `sniff` 为空或缺失时，可使用已弃用的 `sniffing` 协议列
 会导致校验失败。`skip-domain` 则在解析后丢弃匹配的嗅探结果。
 
 HTTP 和 TLS 可通过 `override-destination: true` 改用嗅探域名拨号。显式设置的
-`sniff.<protocol>.override-destination`（`true` 或 `false`）优先于全局设置（默认 `false`）。
+`sniff.<protocol>.override-destination`（`true` 或 `false`）优先于全局设置。
 QUIC 保留原始 IP，单独为 QUIC 开启该选项会告警。可选的 [DNS 问题嗅探](../../sniff-dns.md)
 默认端口列表为空，始终保留解析器的 IP 和端口。[English](../../config.md#53-domain-sniffing-and-plain-http-forwarding)
 

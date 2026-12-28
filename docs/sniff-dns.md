@@ -41,8 +41,10 @@ concerns sniffing traffic with DNS mappings.
 
 ## Eligibility and privacy
 
-- The default DNS port list is empty. Inspection requires `enable`, `parse-pure-ip`
-  and a matching DNS port. The DNS service's own listener and hijacked requests
+- The default DNS port list is empty. Inspection requires `enable`, an explicit
+  `parse-pure-ip` set to `true` and a matching DNS port. Adding DNS to an enabled
+  mihomo sniffer also affects the [defaults for other protocols](config.md#53-domain-sniffing-and-plain-http-forwarding).
+  The DNS service's own listener and hijacked requests
   follow their usual resolver path. This option applies to flows delivered to the
   proxy engine.
 - Explicit domain targets and fake-IP mappings already identify the peer and bypass
