@@ -69,6 +69,7 @@ use crate::provider_refresh::{ProviderRefreshTask, ProviderUpdates, ReloadNotifi
 use crate::sniffer::SnifferSettings;
 use crate::tracker::{ConnectionInfo, ConnectionNetwork, MAX_TRACKED_CONNECTIONS, Tracker};
 
+mod access;
 mod backup;
 mod domain;
 #[cfg(all(test, target_os = "linux"))]
@@ -1508,6 +1509,9 @@ fn validate_reload_topology(
     if sorted_inbounds(current, true) != sorted_inbounds(next, true) {
         return Err(CoreError::RestartRequired("transparent inbound listener"));
     }
+    if !current.inbound_access_unchanged(next) {
+        return Err(CoreError::RestartRequired("inbound access policy"));
+    }
     if current.tun != next.tun {
         return Err(CoreError::RestartRequired("TUN"));
     }
@@ -1889,6 +1893,7 @@ const EPHEMERAL_BIND_RETRIES: usize = 8;
 #[cfg(target_os = "linux")]
 async fn bind_inbound(
     inbound: &Inbound,
+    udp_enabled: bool,
     mut bind_udp: impl AsyncFnMut(SocketAddr) -> io::Result<UdpSocket>,
 ) -> Result<(SocketAddr, TcpListener, Option<UdpSocket>), CoreError> {
     let bind_error = |addr, source| CoreError::Bind {
@@ -1908,7 +1913,7 @@ async fn bind_inbound(
         let address = listener
             .local_addr()
             .map_err(|source| bind_error(inbound.listen, source))?;
-        if !inbound.protocols.socks {
+        if !inbound.protocols.socks || !udp_enabled {
             return Ok((address, listener, None));
         }
         // SOCKS UDP ASSOCIATE advertises the TCP port, but TCP and UDP
@@ -2075,7 +2080,12 @@ impl Engine {
             if inbound.transparent {
                 continue;
             }
-            let (address, listener, udp) = bind_inbound(inbound, UdpSocket::bind).await?;
+            let (address, listener, udp) = bind_inbound(
+                inbound,
+                state.config.inbound_udp_enabled(&inbound.name),
+                UdpSocket::bind,
+            )
+            .await?;
             bound.push((
                 inbound.name.clone(),
                 address,
@@ -5248,6 +5258,14 @@ impl EngineState {
 
 #[async_trait]
 impl TrafficHandler for Engine {
+    fn inbound_access(
+        &self,
+        inbound: &str,
+        source: IpAddr,
+    ) -> xudao_common::inbound::InboundAccess {
+        self.resolve_inbound_access(inbound, source)
+    }
+
     #[cfg(target_os = "linux")]
     fn tcp_admission(&self) -> Option<Arc<TcpAdmission>> {
         self.tcp_admission.clone()
@@ -7269,7 +7287,7 @@ mod tests {
         let inbound = &mut config.inbounds[0];
         inbound.listen = ([127, 0, 0, 2], 0).into();
         let mut occupied = None;
-        let (address, tcp, udp) = bind_inbound(inbound, async |candidate| {
+        let (address, tcp, udp) = bind_inbound(inbound, true, async |candidate| {
             if occupied.is_none() {
                 occupied = Some(UdpSocket::bind(candidate).await?);
             }
@@ -7306,7 +7324,7 @@ mod tests {
         ] {
             inbound.listen = listen;
             let mut attempts = Vec::new();
-            let error = bind_inbound(inbound, async |candidate| {
+            let error = bind_inbound(inbound, true, async |candidate| {
                 attempts.push(candidate);
                 assert!(attempts.len() <= limit, "unexpected extra bind");
                 if listen.port() == 0 {
@@ -7322,6 +7340,24 @@ mod tests {
             assert!(matches!(error, CoreError::Bind { name, addr, source }
                 if name == inbound.name && Some(&addr) == attempts.last() && source.kind() == kind));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn inbound_bind_skips_udp_when_the_policy_disables_it() -> io::Result<()> {
+        let mut config = Config::default();
+        add_test_inbound(&mut config);
+        let inbound = &config.inbounds[0];
+        let (address, tcp, udp) = bind_inbound(inbound, false, async |candidate| {
+            UdpSocket::bind(candidate).await
+        })
+        .await
+        .expect("bind TCP without UDP");
+        assert!(
+            udp.is_none(),
+            "UDP must not be bound for a disabled listener"
+        );
+        assert_eq!(tcp.local_addr()?, address);
         Ok(())
     }
 

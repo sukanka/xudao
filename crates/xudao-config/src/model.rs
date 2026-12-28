@@ -9,6 +9,8 @@ use xudao_common::http_transport::{Http2Options, HttpCamouflageOptions};
 use xudao_common::vless::{VlessTlsProfile, VlessUdpMode};
 use xudao_rules::{Network, Rule};
 
+pub mod access;
+
 pub const DIRECT: &str = "DIRECT";
 pub const REJECT: &str = "REJECT";
 
@@ -1069,6 +1071,10 @@ pub struct Config {
     pub log_level: LogLevel,
     pub api: Option<ApiConfig>,
     pub inbounds: Vec<Inbound>,
+    /// Canonical per-inbound access policy. Empty keeps legacy no-policy behavior.
+    #[doc(hidden)]
+    #[allow(private_interfaces)]
+    pub inbound_access: BTreeMap<String, access::InboundAccessPolicy>,
     pub outbounds: BTreeMap<String, Outbound>,
     pub groups: BTreeMap<String, ProxyGroup>,
     /// Group names in declaration order for display, not routing. Empty if unspecified.
@@ -1135,6 +1141,7 @@ impl Default for Config {
             log_level: LogLevel::Info,
             api: None,
             inbounds: Vec::new(),
+            inbound_access: BTreeMap::new(),
             outbounds: BTreeMap::new(),
             groups: BTreeMap::new(),
             group_order: Vec::new(),

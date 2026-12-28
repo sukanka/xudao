@@ -21,6 +21,7 @@ prost = "0.13"
 regex.workspace = true
 rustls-pki-types = "1"
 sha2.workspace = true
+subtle = "2"
 russh = { workspace = true, optional = true }
 serde.workspace = true
 serde_yaml_ng.workspace = true
