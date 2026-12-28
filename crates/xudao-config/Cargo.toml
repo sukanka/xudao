@@ -31,6 +31,7 @@ url.workspace = true
 uuid.workspace = true
 xudao-common = { path = "../xudao-common" }
 xudao-rules = { path = "../xudao-rules" }
+zstd.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }

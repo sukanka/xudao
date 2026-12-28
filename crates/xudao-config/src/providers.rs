@@ -13,6 +13,8 @@ use crate::provider_files::ProviderFiles;
 use crate::refresh::MIN_PROVIDER_REFRESH_INTERVAL_SECS;
 use crate::stream_transport::StringOrList;
 
+mod mrs;
+
 const MAX_PROVIDER_ENTRIES: usize = 500_000;
 const MAX_ENTRY_BYTES: usize = 4096;
 
@@ -49,6 +51,7 @@ impl ProviderBehavior {
 pub(crate) enum ProviderFormat {
     Yaml,
     Text,
+    Mrs,
 }
 
 impl ProviderFormat {
@@ -57,6 +60,8 @@ impl ProviderFormat {
             Some(Self::Yaml)
         } else if value.eq_ignore_ascii_case("text") {
             Some(Self::Text)
+        } else if value.eq_ignore_ascii_case("mrs") {
+            Some(Self::Mrs)
         } else {
             None
         }
@@ -66,6 +71,7 @@ impl ProviderFormat {
         match self {
             Self::Yaml => "yaml",
             Self::Text => "text",
+            Self::Mrs => "mrs",
         }
     }
 }
@@ -191,6 +197,12 @@ impl ProviderSet {
                     ))
                 })?,
             };
+            if format == ProviderFormat::Mrs && behavior == ProviderBehavior::Classical {
+                return Err(ConfigError::Unsupported(format!(
+                    "rule provider `{name}` uses mrs with classical behavior; \
+                     mrs supports domain or ipcidr [rule-provider-format]"
+                )));
+            }
             let path = provider.path.as_deref().ok_or_else(|| {
                 ConfigError::Invalid(format!("rule provider `{name}` is missing path"))
             })?;
@@ -425,8 +437,8 @@ fn load_provider(
     {
         return Ok(ProviderRules::Empty);
     }
-    let text = files.read_text("rule provider", name, &spec.path)?;
-    parse_provider(name, &spec.path, spec.format, spec.behavior, &text)
+    let bytes = files.read_bytes("rule provider", name, &spec.path)?;
+    parse_provider(name, &spec.path, spec.format, spec.behavior, &bytes)
 }
 
 fn validate_entries<'a>(
@@ -466,7 +478,14 @@ fn compile_entries<'a>(
         ProviderBehavior::Domain => {
             let mut matcher = DomainMatcher::new();
             for (index, entry) in entries.enumerate() {
-                matcher.push_suffix(normalize_domain(name, index, entry)?);
+                matcher.push_provider_pattern(entry).map_err(|error| {
+                    ConfigError::Invalid(format!(
+                        "rule provider `{name}` entry {} is not a supported domain \
+                         pattern ({}) [rule-provider-pattern]",
+                        index + 1,
+                        provider_pattern_category(&error)
+                    ))
+                })?;
             }
             Ok(ProviderRules::Domain {
                 matcher: Arc::new(matcher.build()),
@@ -500,10 +519,11 @@ pub(crate) fn parse_provider(
     path: &Path,
     format: ProviderFormat,
     behavior: ProviderBehavior,
-    text: &str,
+    data: &[u8],
 ) -> Result<ProviderRules, ConfigError> {
     match format {
         ProviderFormat::Yaml => {
+            let text = provider_text(name, path, data)?;
             let entries = parse_yaml(name, path, text)?;
             let count = validate_entries(name, entries.iter().map(String::as_str))?;
             match behavior {
@@ -513,6 +533,7 @@ pub(crate) fn parse_provider(
             }
         }
         ProviderFormat::Text => {
+            let text = provider_text(name, path, data)?;
             let entries = text
                 .lines()
                 .map(str::trim)
@@ -520,6 +541,86 @@ pub(crate) fn parse_provider(
             let count = validate_entries(name, entries.clone())?;
             compile_entries(name, behavior, count, entries)
         }
+        ProviderFormat::Mrs => parse_mrs(name, path, behavior, data),
+    }
+}
+
+fn provider_text<'a>(name: &str, path: &Path, data: &'a [u8]) -> Result<&'a str, ConfigError> {
+    std::str::from_utf8(data).map_err(|_| {
+        ConfigError::Invalid(format!(
+            "rule provider `{name}` file {} is not valid UTF-8",
+            path.display()
+        ))
+    })
+}
+
+fn parse_mrs(
+    name: &str,
+    path: &Path,
+    behavior: ProviderBehavior,
+    data: &[u8],
+) -> Result<ProviderRules, ConfigError> {
+    let decoded = mrs::decode(data).map_err(|error| {
+        ConfigError::Invalid(format!(
+            "rule provider `{name}` file {} is not a valid MRS rule set \
+             ({error}) [rule-provider-mrs]",
+            path.display()
+        ))
+    })?;
+    match (decoded, behavior) {
+        (mrs::MrsData::Domain { declared, patterns }, ProviderBehavior::Domain) => {
+            validate_entries(name, patterns.iter().map(String::as_str))?;
+            let mut matcher = DomainMatcher::new();
+            for (index, pattern) in patterns.iter().enumerate() {
+                matcher.push_provider_pattern(pattern).map_err(|error| {
+                    ConfigError::Invalid(format!(
+                        "rule provider `{name}` entry {} is not a supported domain \
+                         pattern ({}) [rule-provider-pattern]",
+                        index + 1,
+                        provider_pattern_category(&error)
+                    ))
+                })?;
+            }
+            Ok(ProviderRules::Domain {
+                matcher: Arc::new(matcher.build()),
+                count: declared,
+            })
+        }
+        (mrs::MrsData::IpCidr { declared, prefixes }, ProviderBehavior::IpCidr) => {
+            let mut matcher = IpMatcher::new();
+            for prefix in &prefixes {
+                matcher.push(*prefix);
+            }
+            Ok(ProviderRules::IpCidr {
+                matcher: Arc::new(matcher),
+                count: declared,
+            })
+        }
+        (_, _) => Err(ConfigError::Invalid(format!(
+            "rule provider `{name}` file {} MRS behavior does not match the \
+             configured behavior [rule-provider-mrs]",
+            path.display()
+        ))),
+    }
+}
+
+// The reviewed matcher base grows new error variants; keep a stable category
+// for variants this tree does not name yet. The allow is only needed on bases
+// where every current variant is already covered.
+#[allow(unreachable_patterns)]
+fn provider_pattern_category(error: &xudao_rules::ProviderPatternError) -> &'static str {
+    use xudao_rules::ProviderPatternError;
+    match error {
+        ProviderPatternError::Empty => "empty",
+        ProviderPatternError::TooLong => "too-long",
+        ProviderPatternError::EmptyLabel => "empty-label",
+        ProviderPatternError::InvalidCharacter => "invalid-character",
+        ProviderPatternError::TooManyWildcards => "too-many-wildcards",
+        ProviderPatternError::UnsupportedWildcardPosition => "unsupported-wildcard-position",
+        // Forward-compatible category for newer matcher releases; the exact
+        // variant is intentionally not named so this tree builds on both the
+        // reviewed rules base and its follow-ups.
+        _ => "unsupported",
     }
 }
 
@@ -537,32 +638,6 @@ fn parse_yaml(name: &str, path: &Path, text: &str) -> Result<Vec<String>, Config
         ))
     })?;
     Ok(document.payload)
-}
-
-fn normalize_domain<'a>(name: &str, index: usize, entry: &'a str) -> Result<&'a str, ConfigError> {
-    let entry = entry.trim();
-    let entry = entry
-        .strip_prefix("+.")
-        .or_else(|| entry.strip_prefix('.'))
-        .unwrap_or(entry);
-    let entry = entry.trim_end_matches('.');
-    if entry.is_empty() {
-        return Err(ConfigError::Invalid(format!(
-            "rule provider `{name}` entry {} is an empty domain",
-            index + 1
-        )));
-    }
-    if entry.chars().any(|ch| {
-        ch.is_whitespace()
-            || ch.is_control()
-            || matches!(ch, '*' | '?' | '/' | '<' | '>' | '&' | '=' | '\'' | '"')
-    }) {
-        return Err(ConfigError::Unsupported(format!(
-            "rule provider `{name}` entry {} uses an unsupported domain form",
-            index + 1
-        )));
-    }
-    Ok(entry)
 }
 
 #[cfg(test)]
@@ -622,6 +697,7 @@ mod tests {
                 assert_eq!(target, "REJECT");
                 assert!(matcher.matches("www.example.com"));
                 assert!(matcher.matches("EXAMPLE.ORG"));
+                assert!(!matcher.matches("sub.example.org"));
                 assert!(!matcher.matches("notexample.com"));
             }
             other => panic!("expected compiled domain rule set, got {other:?}"),
@@ -635,14 +711,17 @@ mod tests {
             Path::new("domains.txt"),
             ProviderFormat::Text,
             ProviderBehavior::Domain,
-            "# comment\r\n\r\n  example.com  \r\nEXAMPLE.com\r\n+.example.org\r\n",
+            b"# comment\r\n\r\n  +.example.com  \r\nEXAMPLE.com\r\n+.example.org\r\nbare.example\r\n",
         )
         .expect("parse provider");
         match rules {
             ProviderRules::Domain { matcher, count } => {
-                assert_eq!(count, 3);
+                assert_eq!(count, 4);
                 assert!(matcher.matches("www.example.com"));
+                assert!(matcher.matches("example.com"));
                 assert!(matcher.matches("sub.example.org"));
+                assert!(matcher.matches("bare.example"));
+                assert!(!matcher.matches("sub.bare.example"));
                 assert!(!matcher.matches("other.invalid"));
             }
             other => panic!("expected compiled domain rules, got {other:?}"),
@@ -656,7 +735,7 @@ mod tests {
             Path::new("cidrs.txt"),
             ProviderFormat::Text,
             ProviderBehavior::IpCidr,
-            "# comment\n\nnot-a-cidr\n",
+            b"# comment\n\nnot-a-cidr\n",
         )
         .expect_err("invalid CIDR");
         assert!(
@@ -771,20 +850,62 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_and_wildcard_entries() {
+    fn whole_label_wildcards_are_accepted_and_partial_ones_rejected() {
         let mut providers = ProviderSet::default();
         assert!(providers.expand("missing", "DIRECT").is_err());
 
         let directory = tempfile::tempdir().expect("temp dir");
+        let wildcard = directory.path().join("wild.yaml");
+        std::fs::write(&wildcard, "payload:\n  - '*.example.com'\n").expect("write provider");
+        providers
+            .insert(
+                "wild".to_string(),
+                spec(ProviderBehavior::Domain, ProviderFormat::Yaml, wildcard),
+            )
+            .expect("insert");
+        let rules = providers
+            .expand("wild", "DIRECT")
+            .expect("whole-label wildcard");
+        let matcher = match &rules[0] {
+            Rule::RuleSet {
+                matcher: RuleSetMatcher::Domain(matcher),
+                ..
+            } => matcher,
+            other => panic!("expected compiled domain rule set, got {other:?}"),
+        };
+        assert!(matcher.matches("a.example.com"));
+        assert!(!matcher.matches("example.com"));
+        assert!(!matcher.matches("b.a.example.com"));
+
         let path = directory.path().join("bad.yaml");
-        std::fs::write(&path, "payload:\n  - '*.example.com'\n").expect("write provider");
+        std::fs::write(&path, "payload:\n  - 'a*b.example.com'\n").expect("write provider");
         providers
             .insert(
                 "bad".to_string(),
                 spec(ProviderBehavior::Domain, ProviderFormat::Yaml, path),
             )
             .expect("insert");
-        assert!(providers.expand("bad", "DIRECT").is_err());
+        let error = providers
+            .expand("bad", "DIRECT")
+            .expect_err("partial wildcard");
+        assert!(
+            error.to_string().contains("[rule-provider-pattern]"),
+            "{error}"
+        );
+
+        let unsupported = directory.path().join("unsupported.yaml");
+        std::fs::write(&unsupported, "payload:\n  - 'bad/domain.example'\n")
+            .expect("write provider");
+        providers
+            .insert(
+                "unsupported".to_string(),
+                spec(ProviderBehavior::Domain, ProviderFormat::Yaml, unsupported),
+            )
+            .expect("insert");
+        let error = providers
+            .expand("unsupported", "DIRECT")
+            .expect_err("unsupported character");
+        assert!(error.to_string().contains("invalid-character"), "{error}");
     }
 
     #[test]
@@ -819,5 +940,189 @@ mod tests {
         };
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(providers.metadata()["shared"].rule_count, 1);
+    }
+
+    const MRS_DOMAIN_FORMS: &str = "28b52ffd04009d020014044d525301000701000000420cd0000255c556aaaaaaa8aa1aad00266d6f632e6465786c6c69697066776d662e61752a7873652e2e2b2b61622e2e70616565642e2a06002b03cf1c4827b19a0458c825735ad8466107";
+    const MRS_DOMAIN_EXACT: &str = "28b52ffd0400ed0100b4024d5253010002016000010001ad555555555418676d726f6f632e2e65656c6c70706d6d6161787865652e2b06003333d249b872a326011672c99c164ebc7719";
+    // Generated locally with `mihomo convert-ruleset domain text` over four
+    // synthetic entries: three `+.` suffixes and one exact name.
+    const MRS_CONVERTED_SUBSET: &str = "28b52ffd040025020024034d5253010004e5a000017ad555555544aaaa1f656c706d6178652e6174686d7463706d65616c61627861672e652e2e2b2b2b06003333d249b872a326011672c99c1605d12db5";
+    const MRS_IP: &str = "28b52ffd040055010064014d52530101000200000000ffffc63364ffcb007100ff0700a023c06f2609431186e64415cc181c1c9551d31d";
+
+    fn write_mrs(directory: &Path, name: &str, hex: &str) -> PathBuf {
+        let path = directory.join(name);
+        std::fs::write(&path, hex::decode(hex).expect("fixture hex")).expect("write MRS");
+        path
+    }
+
+    #[test]
+    fn mrs_domain_provider_matches_exact_suffix_and_wildcard() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = write_mrs(directory.path(), "forms.mrs", MRS_DOMAIN_FORMS);
+        let mut providers = ProviderSet::default();
+        providers
+            .insert(
+                "mrs".to_string(),
+                spec(ProviderBehavior::Domain, ProviderFormat::Mrs, path),
+            )
+            .expect("insert");
+        assert_eq!(providers.metadata()["mrs"].format, "mrs");
+        let rules = providers.expand("mrs", "REJECT").expect("expand");
+        let matcher = match &rules[0] {
+            Rule::RuleSet {
+                matcher: RuleSetMatcher::Domain(matcher),
+                ..
+            } => matcher,
+            other => panic!("expected compiled domain rule set, got {other:?}"),
+        };
+        // A bare entry is exact-only (checked on a suffix-free fixture below).
+        // `+.` covers the apex and descendants.
+        assert!(matcher.matches("example.com"));
+        assert!(matcher.matches("sub.example.com"));
+        assert!(matcher.matches("suffix.com"));
+        assert!(matcher.matches("x.suffix.com"));
+        // A `*.` wildcard covers exactly one label.
+        assert!(matcher.matches("a.wild.com"));
+        assert!(!matcher.matches("wild.com"));
+        assert!(!matcher.matches("b.a.wild.com"));
+        assert!(matcher.matches("x.deep.a.example.com"));
+        assert_eq!(providers.metadata()["mrs"].rule_count, 7);
+    }
+
+    #[test]
+    fn mrs_bare_domain_stays_exact_only() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = write_mrs(directory.path(), "exact.mrs", MRS_DOMAIN_EXACT);
+        let mut providers = ProviderSet::default();
+        providers
+            .insert(
+                "exact".to_string(),
+                spec(ProviderBehavior::Domain, ProviderFormat::Mrs, path),
+            )
+            .expect("insert");
+        let rules = providers.expand("exact", "REJECT").expect("expand");
+        let matcher = match &rules[0] {
+            Rule::RuleSet {
+                matcher: RuleSetMatcher::Domain(matcher),
+                ..
+            } => matcher,
+            other => panic!("expected compiled domain rule set, got {other:?}"),
+        };
+        assert!(matcher.matches("example.org"));
+        assert!(!matcher.matches("sub.example.org"));
+        assert!(matcher.matches("example.com"));
+        assert!(matcher.matches("sub.example.com"));
+    }
+
+    #[test]
+    fn mrs_matches_a_converter_subset_fixture() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = write_mrs(directory.path(), "converted.mrs", MRS_CONVERTED_SUBSET);
+        let mut providers = ProviderSet::default();
+        providers
+            .insert(
+                "converted".to_string(),
+                spec(ProviderBehavior::Domain, ProviderFormat::Mrs, path),
+            )
+            .expect("insert");
+        let rules = providers.expand("converted", "REJECT").expect("expand");
+        let matcher = match &rules[0] {
+            Rule::RuleSet {
+                matcher: RuleSetMatcher::Domain(matcher),
+                ..
+            } => matcher,
+            other => panic!("expected compiled domain rule set, got {other:?}"),
+        };
+        assert!(matcher.matches("alpha.example"));
+        assert!(matcher.matches("a.alpha.example"));
+        assert!(matcher.matches("beta.example"));
+        assert!(matcher.matches("exact.example"));
+        assert!(!matcher.matches("x.exact.example"));
+        assert!(!matcher.matches("other.invalid"));
+        assert_eq!(providers.metadata()["converted"].rule_count, 4);
+    }
+
+    #[test]
+    fn mrs_ipcidr_provider_matches_literal_ranges() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = write_mrs(directory.path(), "ip.mrs", MRS_IP);
+        let mut providers = ProviderSet::default();
+        providers
+            .insert(
+                "mrs".to_string(),
+                spec(ProviderBehavior::IpCidr, ProviderFormat::Mrs, path),
+            )
+            .expect("insert");
+        let rules = providers.expand("mrs", "DIRECT").expect("expand");
+        let matcher = match &rules[0] {
+            Rule::RuleSet {
+                matcher: RuleSetMatcher::Ip(matcher),
+                ..
+            } => matcher,
+            other => panic!("expected compiled IP rule set, got {other:?}"),
+        };
+        let inside: std::net::IpAddr = "198.51.100.7".parse().expect("ip");
+        let outside: std::net::IpAddr = "198.51.101.7".parse().expect("ip");
+        assert!(matcher.contains(inside));
+        assert!(matcher.contains("203.0.113.9".parse().expect("ip")));
+        assert!(!matcher.contains(outside));
+        assert_eq!(providers.metadata()["mrs"].rule_count, 2);
+    }
+
+    #[test]
+    fn mrs_rejects_invalid_data_and_behavior_mismatch() {
+        let error = parse_provider(
+            "bad",
+            Path::new("bad.mrs"),
+            ProviderFormat::Mrs,
+            ProviderBehavior::Domain,
+            b"not an MRS file",
+        )
+        .expect_err("invalid MRS");
+        assert!(error.to_string().contains("[rule-provider-mrs]"), "{error}");
+
+        let error = parse_provider(
+            "mismatch",
+            Path::new("forms.mrs"),
+            ProviderFormat::Mrs,
+            ProviderBehavior::IpCidr,
+            &hex::decode(MRS_DOMAIN_FORMS).expect("fixture"),
+        )
+        .expect_err("behavior mismatch");
+        assert!(
+            error.to_string().contains("MRS behavior does not match"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn mrs_rejects_classical_behavior_at_load() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = write_mrs(directory.path(), "forms.mrs", MRS_DOMAIN_FORMS);
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "bad".to_string(),
+            RuleProviderInput {
+                kind: "file".to_string(),
+                behavior: "classical".to_string(),
+                path: Some(path.display().to_string()),
+                url: None,
+                interval: None,
+                format: Some("mrs".to_string()),
+                header: BTreeMap::new(),
+                proxy: None,
+                extra: BTreeMap::new(),
+            },
+        );
+        let mut files = ProviderFiles::load(None);
+        let mut warnings = Vec::new();
+        let error = match ProviderSet::load(entries, None, &mut files, &mut warnings) {
+            Ok(_) => panic!("classical mrs must be rejected"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("[rule-provider-format]"),
+            "{error}"
+        );
     }
 }

@@ -599,6 +599,31 @@ impl<'a> ProviderFiles<'a> {
             .insert(path.to_owned(), Sha256::digest(text.as_bytes()).into());
         Ok(text)
     }
+
+    /// Read a provider body as bytes, for formats such as MRS that are not
+    /// UTF-8 text. Rule providers are validated before this is called, so the
+    /// deferred proxy-provider placeholder does not apply here.
+    pub(crate) fn read_bytes(
+        &self,
+        kind: &str,
+        name: &str,
+        path: &Path,
+    ) -> Result<Vec<u8>, ConfigError> {
+        let bytes = if let Some(bytes) = self.staged.get(path) {
+            bytes.clone()
+        } else {
+            let bytes = self.observed.borrow_mut().read(kind, name, path)?;
+            if self.embedded {
+                self.account_bytes(kind, name, bytes.len())?;
+            }
+            bytes
+        };
+        self.inputs
+            .borrow_mut()
+            .digests
+            .insert(path.to_owned(), Sha256::digest(&bytes).into());
+        Ok(bytes)
+    }
 }
 
 // Called with the publication lock held. Check every destination before writing any.

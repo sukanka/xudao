@@ -527,7 +527,7 @@ impl crate::ProviderConfigSource {
             path,
             ProviderFormat::parse(&metadata.format).ok_or_else(invalid)?,
             ProviderBehavior::parse(&metadata.behavior).ok_or_else(invalid)?,
-            std::str::from_utf8(bytes).map_err(|_| invalid())?,
+            bytes,
         )?;
         let mut rules = Vec::with_capacity(active.len());
         let mut cursor = 0;
@@ -634,6 +634,61 @@ rules: ['RULE-SET,feed,REJECT', 'MATCH,DIRECT']
         assert_eq!(error.code(), "provider-candidate-invalid");
         update("GEOSITE,NEW\n").expect("the available database can validate new codes");
         assert_eq!(fs::read_to_string(&cache).unwrap(), "GEOSITE,NEW\n");
+    }
+
+    #[test]
+    fn invalid_mrs_rule_update_keeps_the_old_snapshot() {
+        const MRS_DOMAIN_EXACT: &str = "28b52ffd0400ed0100b4024d5253010002016000010001ad555555555418676d726f6f632e2e65656c6c70706d6d6161787865652e2b06003333d249b872a326011672c99c164ebc7719";
+        const MRS_DOMAIN_FORMS: &str = "28b52ffd04009d020014044d525301000701000000420cd0000255c556aaaaaaa8aa1aad00266d6f632e6465786c6c69697066776d662e61752a7873652e2e2b2b61622e2e70616565642e2a06002b03cf1c4827b19a0458c825735ad8466107";
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile.yaml");
+        let cache = dir.path().join("rules.mrs");
+        let cached = hex::decode(MRS_DOMAIN_EXACT).unwrap();
+        fs::write(&cache, &cached).unwrap();
+        fs::write(
+            &profile,
+            r#"
+mixed-port: 7890
+rule-providers:
+  feed: {type: http, path: rules.mrs, url: 'https://rules.invalid/secret', behavior: domain, format: mrs}
+rules: ['RULE-SET,feed,REJECT', 'MATCH,DIRECT']
+"#,
+        )
+        .unwrap();
+        let active = prepare_daemon_config(&profile, dir.path(), None, &|_, _| {
+            Err(ConfigError::DeferredGeoDownload("fetch-transport"))
+        })
+        .unwrap()
+        .publish()
+        .unwrap()
+        .config;
+        let prepare = |body: Vec<u8>| {
+            active.prepare_provider_update(&active.rules, ProviderSource::Rule, "feed", Some(body))
+        };
+        let update_candidate =
+            |body: Vec<u8>| prepare(body).and_then(|prepared| prepared.publish(|| {}));
+        let error = prepare(b"not an MRS rule set".to_vec())
+            .and_then(|update| update.publish(|| {}))
+            .unwrap_err();
+        assert_eq!(error.code(), "provider-candidate-invalid");
+        assert_eq!(fs::read(&cache).unwrap(), cached);
+        assert_eq!(active.rule_providers["feed"].rule_count, 2);
+
+        let error = update_candidate(Vec::new()).unwrap_err();
+        assert_eq!(error.code(), "provider-candidate-invalid");
+        assert_eq!(fs::read(&cache).unwrap(), cached);
+        let truncated = cached[..cached.len() - 5].to_vec();
+        let error = update_candidate(truncated).unwrap_err();
+        assert_eq!(error.code(), "provider-candidate-invalid");
+        assert_eq!(fs::read(&cache).unwrap(), cached);
+
+        let changed = hex::decode(MRS_DOMAIN_FORMS).unwrap();
+        let prepared = prepare(changed.clone()).expect("valid MRS update");
+        let rebuilt = prepared.config.as_ref().expect("rebuilt snapshot");
+        assert_eq!(rebuilt.rule_providers["feed"].rule_count, 7);
+        assert_eq!(rebuilt.rule_providers["feed"].format, "mrs");
+        prepared.publish(|| {}).expect("publish MRS update");
+        assert_eq!(fs::read(&cache).unwrap(), changed);
     }
 
     #[test]
