@@ -49,6 +49,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 indexmap = { version = "2", features = ["serde"] }
 ipnet = "2"
 libc = "0.2"
+maxminddb = { version = "0.35", default-features = false }
 md-5 = "0.11"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rand = "0.8"
@@ -67,6 +68,7 @@ rustls = { version = "0.23", default-features = false, features = [
     "std",
     "tls12",
 ] }
+saphyr-parser = "0.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
