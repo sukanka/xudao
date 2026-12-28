@@ -1825,7 +1825,7 @@ covers:
   and `override.udp`;
 - `proxy-groups` with `use`, `filter`, `exclude-filter`, `exclude-type`,
   `include-all`, `include-all-proxies`, `include-all-providers`,
-  `empty-fallback`, `default-selected`, and health-check settings;
+  `empty-fallback`, `default-selected`, `hidden`, and health-check settings;
 - `rules`, `rule-providers`, and in-place compiled `RULE-SET` matchers;
 - top-level `hosts` with exact names, wildcard and suffix patterns, static
   addresses, and domain aliases (5.2);
@@ -2948,10 +2948,11 @@ inbound cannot distinguish REDIRECT from TPROXY.
 `GET /group` and `GET /group/` return `{"proxies":[...]}` with one object per
 active group. `GET /group/<name>` and `GET /group/<name>/` match group names
 exactly, except for the case-insensitive `GLOBAL` alias. A missing group or
-a standalone outbound returns 404. `GET /proxies/<name>` returns one proxy or group. Group objects include
-`type`, `now`, `all`, `alive`, `delay`, `history`, and `icon`; group delay and
-history reflect the currently selected member because the engine stores health
-per outbound. `GET /proxies/<name>/delay` probes the selected route and returns
+a standalone outbound returns 404. `GET /proxies/<name>` returns one proxy or
+group. Group objects include `type`, `now`, `all`, `alive`, `delay`, `history`,
+`hidden`, and an optional `icon`. Group delay and history reflect the selected
+member because the engine stores health per outbound.
+`GET /proxies/<name>/delay` probes the selected route and returns
 `{"delay":<ms>}` or 504 on failure. `GET /group/<name>/delay` returns a
 name-to-delay map and reports failed or untested members as `0`. Dashboard
 probes share the 16-probe concurrency limit with scheduled health checks.
@@ -3138,6 +3139,14 @@ Group listings, including `/group` and the group entries of `/proxies`, use
 the group order declared in TOML or YAML. An explicitly configured `GLOBAL`
 keeps its declared position; the runtime-only `GLOBAL` is listed last. This
 ordering is presentational and does not change the default route.
+
+Set `hidden = true` in a native TOML proxy group or `hidden: true` in a mihomo
+YAML proxy group to let dashboards that support the flag hide the group. The
+boolean defaults to `false`. Group objects in `GET /group`, `GET /group/{name}`,
+`GET /proxies` and `GET /proxies/{name}` always report `hidden`. The runtime-only
+`GLOBAL` reports `false`. A configured `GLOBAL` group uses its own setting.
+Hidden groups keep their API entries and order. The flag leaves nested group
+references, `GLOBAL.all`, member selection and routing unchanged.
 
 `GET /group` lists both configured and runtime groups. `GET /group/GLOBAL`
 returns the group or `404` if `GLOBAL` is a standalone outbound.

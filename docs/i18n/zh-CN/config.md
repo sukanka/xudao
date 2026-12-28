@@ -945,6 +945,12 @@ xudao 暂不支持 mihomo 顶层的 `authentication`、`lan-allowed-ips` 和 `la
 `/group` 和 `/proxies` 中的代理组按 TOML 或 YAML 的声明顺序列出。显式配置的 `GLOBAL` 保持其声明位置，
 运行时生成的 `GLOBAL` 排在最后。该顺序只影响展示，不改变默认路由。
 
+在原生 TOML 的代理组中设置 `hidden = true`，或在 mihomo YAML 的代理组中设置 `hidden: true`，
+支持该选项的仪表盘即可隐藏该组。这个布尔值默认为 `false`。`GET /group`、`GET /group/{name}`、
+`GET /proxies` 和 `GET /proxies/{name}` 返回的代理组对象均包含 `hidden` 字段。运行时生成的
+`GLOBAL` 返回 `false`，显式配置的 `GLOBAL` 代理组使用自身的设置。隐藏的代理组仍按原顺序
+列在 API 中。该选项不影响代理组之间的嵌套引用、`GLOBAL.all`、成员选择或路由。
+
 `GET /group` 列出配置中的代理组和运行时生成的代理组。`GET /group/<name>` 和
 `GET /group/<name>/` 按组名精确匹配，只有 `GLOBAL` 别名不区分大小写。
 `GET /group/GLOBAL` 返回该组的详情。如果 `GLOBAL` 是独立出站，该接口返回 `404`。
