@@ -327,10 +327,22 @@ mihomo YAML 的 `type: inline` 必须提供 `payload` 列表。`proxy-providers`
 节点仍须满足文档结构和字段类型，例如 `port: 70000` 会在 `u16` 反序列化阶段失败。
 排除只发生在协议转换和名称冲突校验之前。
 
-提供者的 `override.udp` 会覆盖其中每个节点的 `udp` 字段，但不会增加协议本身不具备的
-能力。HTTP 和 SSH 仍只支持 TCP，HTTP 在 `udp: true` 时告警。VLESS 按该值启用或禁用
+加载和刷新时，提供者的 `override.udp` 会覆盖所含节点的 `udp` 字段。显式设为 `false` 会让
+应用 UDP 选路跳过该节点。`true` 无法增加协议本身不具备的能力。HTTP 和 SSH 仍只支持 TCP，
+HTTP 在 `udp: true` 时告警。VLESS 按该值启用或禁用
 XUDP。TUIC 不接受 `udp: false`，会以 `[tuic-unsupported-option]` 失败，请设为 `true`
-或省略。该覆盖只作用于该提供者的节点，不是全局 UDP 开关。
+或省略。该覆盖只作用于该提供者的节点。
+
+**提供者的 TLS 和选路。** 加载和刷新时，只有布尔值 `override.skip-cert-verify` 能覆盖节点的
+证书校验设置。显式设为 `false` 会恢复校验。`true` 可能削弱常规 TLS 校验，但不会关闭
+Hysteria2 证书固定或 REALITY 对端认证。在 `override` 中，`skip_cert_verify`、`allow-insecure`
+和 `allow_insecure` 会告警并被忽略。标准键取值无效时报 `[provider-override-invalid]`。
+
+HTTP 提供者的 `proxy` 指定下载所用的出站，`dialer-proxy` 则要求成员连接经过另一层代理。
+若提供者要求使用代理链，加载器会在读取提供者数据前报 `[provider-dialer-proxy]`。只有
+`override: {dialer-proxy: ''}` 能清除有效的提供者代理链，仅在允许成员省略这一跳时使用。
+`override` 中不支持的证书固定、接口绑定或路由标记要求会触发 `[provider-override-unsupported]`。
+单个节点若要求不支持的证书固定、绑定或代理链，会被跳过，引用该节点可能导致校验失败。
 
 # 出站 TCP 多路复用
 
@@ -421,9 +433,18 @@ YAML 用 `support-x25519mlkem768`）。遇到不支持的设置时，TOML 验证
 
 [English](../../config.md#udp-routing-in-automatic-groups)
 
-对 UDP 流量（含经代理的 UDP DNS），`url-test`、`fallback` 和 `load-balance` 会跳过
-不支持 UDP 的成员。嵌套的 `select` 组按显式选择解析。显式选择器或规则指向不支持 UDP
-的出站时直接失败，不会改用 `DIRECT`。HTTP 和 SSH 不支持 UDP，VLESS 的 UDP 支持取决于
+在 mihomo YAML 的代理组中设置 `disable-udp: true`，或在原生 TOML 中设置 `disable_udp = true`。
+两种格式均接受这两种键名，默认值为 `false`。该开关和出站节点显式设置的 `udp: false` 作用于
+应用数据报，包括 UDP/53。TCP、内部 DNS 和健康探测沿用各自的选路策略。
+
+在 Rule 模式下，若命中目标显式禁用了 UDP，xudao 会继续按顺序检查后续规则。`select` 组沿用
+当前选择。若所选路径禁用了 UDP，则跳过整条路径，保留原选择。自动组会排除禁用的分支，重试时
+也一样。若所有分支都被禁用，则继续检查后续规则。跳过后若无可用规则，或 `GLOBAL`、域名兜底
+目标禁用了 UDP，该流会被拒绝，不会隐式改用 `DIRECT`。
+
+协议能力另行判断。对 UDP 流量（含经代理的 UDP DNS），`url-test`、`fallback` 和 `load-balance`
+会跳过不支持 UDP 的成员。若显式路由指向仅支持 TCP 且未显式禁用 UDP 的出站，仍会在该路由
+上失败。HTTP 和 SSH 不支持 UDP，VLESS 的 UDP 支持取决于
 模式和传输，Hysteria2 和 TUIC 原生支持。[ADR 0055](../../adr/0055-udp-group-routing.md)
 
 对 UDP/443，第一轮选择决定何时使用 `DIRECT` 以及 DNS 等基础设施流量的路由。
@@ -645,14 +666,22 @@ UDP/443 观察不新增配置项（可选的 [`adaptive_quic`](../../config.md#a
 最多 253 字节，最多含 8 个通配标签。每个提供者最多接受 131,072 个不同的通配模式，
 超出内存或匹配开销上限的规则集会在加载时被拒绝。
 
-`domain` 和 `ipcidr` 提供者各编译成一条 `RuleSet`。mihomo YAML 仅对这两类提供者接受
-`RULE-SET,provider,target,no-resolve`，第四个字段写其他值会导致校验失败。即使省略该选项，
-两者也不会触发 DNS 查询。对映射为 IPv6 的 IPv4 目标，`ipcidr` 先匹配原地址，再匹配其 IPv4
-形式。独立的 `IP-CIDR` 规则仍只匹配原地址。
+在 mihomo YAML 中，`SUB-RULE,(DST-PORT,443),web` 仅对目标端口为 443 的流量按顺序检查
+`sub-rules.web` 的条目。提供者更新后，其中的 `RULE-SET` 仍保留原条件、目标、位置和
+`no-resolve` 设置。若没有条目匹配，则继续检查 `SUB-RULE` 后面的规则。将 `RULE-SET` 用作
+入口条件或放在 `AND`、`OR`、`NOT` 条件中会报 `[rule-set-condition]`。子规则不能嵌套。
 
-`classical` 逐条原地展开，条目不含目标，也不能使用 `MATCH`。三种行为均支持 `yaml`（默认）
-和 `text`。文件和 HTTP 提供者还可为 `domain` 或 `ipcidr` 指定 `mrs`。MRS v1 文件必须是
-单个 Zstandard 帧，解压后最多 32 MiB，声明的条目数为 1 至 500,000，行为须与配置一致。
+`RULE-SET,provider,target` 的可选第四个字段只接受 `no-resolve`。顶层 `domain` 和 `ipcidr`
+引用各编译成一条 `RuleSet`，均不会主动查询 DNS。对映射为 IPv6 的 IPv4 目标，`ipcidr` 先匹配
+原地址，再匹配其 IPv4 形式。独立的 `IP-CIDR` 规则仍只匹配原地址。
+
+`classical` 逐条原地展开，条目不含目标，也不能使用 `MATCH`。在引用处添加 `no-resolve` 后，
+目标 CIDR、`GEOIP` 和 `IP-ASN` 条目只使用已有 IP。若该提供者包含 `AND`、`OR` 或 `NOT`，
+使用此选项会导致校验失败并报 `[rule-set-no-resolve]`。
+
+三种行为均支持 `yaml`（默认）和 `text`。文件和 HTTP 提供者还可为 `domain` 或 `ipcidr`
+指定 `mrs`。MRS v1 文件必须是单个 Zstandard 帧，解压后最多 32 MiB，声明的条目数为
+1 至 500,000，行为须与配置一致。
 文件上限为 8 MiB。刷新失败时保留原规则。[English](../../config.md#rule-providers)
 
 # 提供者缓存路径
@@ -930,13 +959,35 @@ YAML `dns.ipv6` 控制解析代理节点和直连目标时是否查询 AAAA，�
 客户端显式发起的 AAAA 查询。
 
 YAML `nameserver-policy` 按顺序展开用逗号分隔的键。例如 `geosite:cn,private` 中的两个代码
-都沿用 `geosite:` 前缀。展开时也保留 `rule-set:` 前缀，但不会据此加载 DNS 规则提供者。
+都沿用 `geosite:` 前缀。`rule-set:` 前缀同样适用于列表中的每个名称。
 展开后同一模式对应不同服务器列表时，保留首个列表并告警。空模式会导致校验失败。
 每个键最多展开 256 个模式，总计最多 4096 个。复制的服务器配置最多 65,536 项、共 64 MiB。
 
+YAML 的 `nameserver-policy` 和 `fake-ip-filter` 以及原生 TOML 的 `fake_ip_filter` 均可使用
+`rule-set:names` 或 `rule-set:first,second`。`nameserver-policy` 仅支持在 YAML 中配置，包括通过 TOML `include`
+引用的 YAML。原生 TOML 没有 `nameserver_policy` 表。提供者名称区分大小写。两项合计最多引用
+256 个不同的[规则提供者](#规则提供者)，引用次数最多 4096 次，引用的名称合计最多 256 KiB。
+过滤列表中重复引用的规则集仍计入限额，但只匹配一次。
+
+DNS 复用已编译的 `domain` 规则集，包括 MRS 和内联数据。`classical` 可提供 `DOMAIN`、
+`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD` 和 `DOMAIN-WILDCARD`。在 `DOMAIN-WILDCARD` 中，
+`*` 匹配零个或多个字节，可跨越点号，`?` 匹配一个字节。例如 `*.example` 在此处可匹配
+`a.b.example`。在 `domain` 规则集或直接写入 `fake-ip-filter` 的模式中，该星号只匹配一个标签。
+每个用于 DNS 的 `classical` 规则集最多包含 256 个关键字和 256 个通配模式，每类各限 64 KiB。
+
+DNS 会跳过非域名条目并告警。规则集缺失、暂不可用、类型为 `ipcidr`、为空或没有可用域名时，校验失败。
+含 `DOMAIN-REGEX`、`GEOSITE`、嵌套 `RULE-SET` 或逻辑条件的规则集也会被拒绝。
+
+仅供 DNS 使用的文件和 HTTP 提供者也沿用[常规刷新设置](../../config.md#provider-refresh)。
+更新时同时发布 DNS 和路由规则，校验失败则保留原快照。启动时若没有缓存，且通过代理或在
+严格 DNS 模式下下载所需的域名解析依赖尚未加载的规则集，下载可能在发出 DNS 或 HTTP 请求前
+就失败，不会回退到系统 DNS。请预先准备可信缓存或使用本地提供者。直接指定 IP 可避免该查询。
+
 `fake_ip_filter_mode`（YAML 为 `fake-ip-filter-mode`）默认是 `blacklist`：匹配
 `fake_ip_filter`（如 `+.lan`）的域名走真实解析；`whitelist` 则只给匹配的域名分配虚拟 IP。
-`fake-ip-filter` 中单独的 `*` 只匹配 `printer` 或 `PRINTER.` 这样的单标签名称，不匹配 `printer.example`。
+`fake-ip-filter` 中每个独占一个标签的 `*` 恰好匹配一个非空标签。单独的 `*` 匹配 `printer` 或
+`PRINTER.`。`*.example` 匹配 `a.example`，不匹配 `example` 或 `a.b.example`。`time.*.com`
+中的通配符也遵循相同规则。若要匹配域名本身及其所有子域，请用 `+.example`。
 真实解析仍遵循严格 DNS。对于符合合成条件的域名，AAAA、HTTPS 和 SVCB 查询返回空 NOERROR 应答，
 客户端无法利用这些记录中的真实地址提示绕过合成映射，也不会从这些应答获得基于记录的
 ECH 或 ALPN。其他记录类型照常转发；被过滤的域名仍解析真实地址，redir-host 行为不变。
@@ -1098,6 +1149,10 @@ HTTP 和混合入站转发明文 HTTP 时，若存在访问策略（包括免认
 `GET /proxies` 和 `GET /proxies/{name}` 返回的代理组对象均包含 `hidden` 字段。运行时生成的
 `GLOBAL` 返回 `false`，显式配置的 `GLOBAL` 代理组使用自身的设置。隐藏的代理组仍按原顺序
 列在 API 中。该选项不影响代理组之间的嵌套引用、`GLOBAL.all`、成员选择或路由。
+
+代理组和代理的列表与详情也会返回独立于 `hidden` 的 `udp`。出站节点（含代理提供者的成员）
+只有在协议支持 UDP 且节点未显式禁用时才返回 `true`。禁用 UDP 的组返回 `false`。其余组沿当前
+选择逐层判断，`LoadBalance` 只反映本组的 UDP 开关。该字段不保证特定 UDP 流一定可达。
 
 `GET /group` 列出配置中的代理组和运行时生成的代理组。`GET /group/<name>` 和
 `GET /group/<name>/` 按组名精确匹配，只有 `GLOBAL` 别名不区分大小写。

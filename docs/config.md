@@ -1027,10 +1027,24 @@ unique leaf outbounds.
 
 ### UDP routing in automatic groups
 
-For UDP, including proxied DNS, `url-test`, `fallback` and `load-balance` skip
-members without UDP support. Nested `select` groups resolve to their explicit
-choice. An explicit selector or rule leading to an unsupported outbound fails
-without substituting `DIRECT`. HTTP and SSH lack UDP, VLESS support depends on
+Set `disable-udp: true` on a mihomo YAML group or `disable_udp = true` in
+native TOML. Both spellings work in either format and default to `false`.
+This switch and an explicit `udp: false` on an outbound affect application
+datagrams, including UDP/53. TCP, internal DNS and health probes keep their
+own routing policies.
+
+In Rule mode, if the matched target explicitly disables UDP, xudao continues
+to the next matching rule. A `select` group follows the chosen member. If
+that path disables UDP, xudao skips the entire selection without changing it.
+Automatic groups exclude disabled branches, including on retries. If all
+branches are disabled, rule evaluation continues. If no eligible rule remains
+after a skip, or the `GLOBAL` or domain fallback target is disabled, the flow
+is rejected. xudao never inserts an implicit `DIRECT` route.
+
+Transport support is a separate check. For UDP, including proxied DNS,
+`url-test`, `fallback` and `load-balance` skip members without UDP support.
+An explicit route to a TCP-only transport with no explicit UDP restriction
+still fails at that route. HTTP and SSH lack UDP, VLESS support depends on
 its mode and transport, and Hysteria2 and TUIC carry UDP natively.
 [ADR 0055](adr/0055-udp-group-routing.md)
 
@@ -1860,10 +1874,11 @@ covers:
   `geodata-loader`, `geo-auto-update`, `geo-update-interval`, and `geox-url`;
 - `proxies` and the supported proxy types;
 - `proxy-providers` with local files, HTTP subscription caches, inline payloads,
-  `exclude-type`, name prefixes and suffixes, and `override.udp`;
+  `exclude-type`, name prefixes and suffixes, `override.udp` and
+  `override.skip-cert-verify`;
 - `proxy-groups` with `use`, `filter`, `exclude-filter`, `exclude-type`,
   `include-all`, `include-all-proxies`, `include-all-providers`,
-  `empty-fallback`, `default-selected`, `hidden`, and health-check settings;
+  `empty-fallback`, `default-selected`, `hidden`, `disable-udp`, and health-check settings;
 - `rules`, `rule-providers`, and in-place compiled `RULE-SET` matchers;
 - top-level `hosts` with exact names, wildcard and suffix patterns, static
   addresses, and domain aliases (5.2);
@@ -1921,7 +1936,7 @@ pins. [Port hopping](#hysteria2-port-hopping) · [Certificate pinning](#hysteria
 `servername`/`sni`, `tls`, and `cipher` are parsed. The WebSocket `Host` header
 is used for the HTTP upgrade and as the TLS SNI fallback when no explicit
 `servername`/`sni` is set. The `server-name` and `server_name` aliases map to
-`servername`. The `allow-insecure` and `allow_insecure` aliases map to
+`servername`. On individual nodes, `allow-insecure` and `allow_insecure` map to
 `skip-cert-verify`, which defaults to `false`. Trojan, ordinary VLESS TLS,
 VMess TLS, and unpinned Hysteria2 honor `true` with a warning. A configured
 Hysteria2 pin and REALITY peer authentication are enforced with either setting.
@@ -2049,8 +2064,8 @@ point. `SRC-IP-ASN` never requests DNS and rejects `no-resolve`.
 ### Rule providers
 
 Both frontends compile `RULE-SET` in place at load time, preserving rule order.
-For `domain` and `ipcidr`, `/rules` shows one `RuleSet` with the provider name
-as its payload.
+For a top-level `domain` or `ipcidr` reference, `/rules` shows one `RuleSet`
+with the provider name as its payload.
 
 ```yaml
 rule-providers:
@@ -2105,14 +2120,24 @@ validation. Each pattern allows up to 253 bytes and eight wildcard labels.
 The loader accepts at most 131,072 distinct wildcard patterns per provider
 and rejects sets that exceed its memory or matching limits.
 
-Mihomo YAML accepts `RULE-SET,provider,target,no-resolve` for `domain` and
-`ipcidr` only. Other fourth fields fail validation. Neither provider triggers
-DNS even when the option is omitted. For an IPv4-mapped IPv6 destination,
-`ipcidr` checks the original address first and then its IPv4 form. Standalone
-`IP-CIDR` rules still check only the original address.
+In mihomo YAML, `SUB-RULE,(DST-PORT,443),web` evaluates the entries in
+`sub-rules.web` in order only for port 443. A `RULE-SET` entry there keeps
+its condition, target, position and `no-resolve` setting across provider
+updates. If no entry matches, evaluation continues after `SUB-RULE`.
+Using `RULE-SET` as the condition itself or inside `AND`, `OR` or `NOT` fails
+with `[rule-set-condition]`. Sub-rules cannot nest.
+
+`RULE-SET,provider,target` accepts only `no-resolve` as an optional fourth
+field. `domain` and `ipcidr` never trigger DNS on their own. For an IPv4-mapped
+IPv6 destination, `ipcidr` checks the original address first and then its IPv4
+form. Standalone `IP-CIDR` rules still check only the original address.
 
 A `classical` provider expands individual rules in place. Omit their targets
-and `MATCH`.
+and `MATCH`. Adding `no-resolve` to the reference restricts destination CIDR,
+`GEOIP` and `IP-ASN` entries to an already available IP. If that provider
+contains `AND`, `OR` or `NOT`, the option fails validation with
+`[rule-set-no-resolve]`.
+
 All three behaviors accept `yaml` (default) and `text`. File and HTTP providers
 also accept `mrs` for `domain` and `ipcidr` only. MRS v1 requires one Zstandard
 frame, at most 32 MiB decoded, with 1–500,000 declared entries and a matching
@@ -2239,11 +2264,27 @@ document structure and field types, so `port: 70000` fails during `u16`
 deserialization. Exclusion happens before protocol conversion and name-conflict
 checks.
 
-Provider `override.udp` sets the same `udp` field on every included node. It
-does not add UDP support. HTTP stays TCP-only and warns on `udp: true`. SSH
+Provider `override.udp` replaces each included node's `udp` value on load and
+refresh. An explicit `false` keeps the node out of application UDP selection.
+`true` cannot add transport support. HTTP stays TCP-only and warns on `udp: true`. SSH
 stays TCP-only. VLESS follows the flag (XUDP when true, disabled when false).
 TUIC rejects `udp: false` with `[tuic-unsupported-option]`, so leave it true or
-unset. This is a per-provider rewrite, not a global UDP switch.
+unset. The override applies only to that provider.
+
+**Provider TLS and routing.** On load and refresh, only the boolean
+`override.skip-cert-verify` replaces a node's verification setting. Explicit
+`false` restores verification. `true` can weaken ordinary TLS checks but never
+disables Hysteria2 certificate pins or REALITY authentication. In `override`,
+`skip_cert_verify`, `allow-insecure` and `allow_insecure` warn and have no
+effect. Invalid types fail with `[provider-override-invalid]`.
+
+An HTTP provider's `proxy` routes its download. `dialer-proxy` requests a
+chain for member connections. An active provider chain fails before the
+provider is read (`[provider-dialer-proxy]`). Only `override: {dialer-proxy: ''}`
+can clear a valid provider chain. Use it only if members may connect without
+that hop. Unsupported pin, interface or routing-mark requirements in `override`
+fail with `[provider-override-unsupported]`. An individual node requiring an
+unsupported pin, binding or chain is skipped, so references to it can fail.
 
 Group `include-all*`, group and provider `exclude-type`, and provider
 `override.udp` were previously reported under `has unsupported keys` and
@@ -2601,11 +2642,34 @@ Resolution behavior:
   nameservers and then the configured fallback list.
 - YAML `nameserver-policy` expands comma-separated keys in order. For example,
   `geosite:cn,private` applies the prefix to both codes. `rule-set:` also
-  retains its prefix during expansion but does not load DNS rule providers.
+  applies to every name in its list.
   If the same pattern has different server lists after expansion, xudao warns
   and keeps the first list. Empty patterns fail validation. Limits are 256
-  patterns per key and 4096 total,
-  with at most 65,536 copied server specifications and 64 MiB of copies.
+  patterns per key and 4096 total, with at most 65,536 copied server
+  specifications and 64 MiB of copies.
+- Use `rule-set:names` or `rule-set:first,second` in YAML `nameserver-policy`
+  and `fake-ip-filter`, or in native TOML `fake_ip_filter`. Configure
+  `nameserver-policy` in YAML, including YAML loaded through TOML `include`.
+  There is no native `nameserver_policy` table. Provider names are case-sensitive.
+  Both settings together allow 256 distinct [rule providers](#rule-providers),
+  4096 references and 256 KiB of referenced names. Repeated filter references
+  count toward the limits but are matched only once.
+- DNS reuses compiled `domain` sets, including MRS and inline data. A `classical`
+  set can supply `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD` and `DOMAIN-WILDCARD`.
+  In `DOMAIN-WILDCARD`, `*` spans zero or more bytes including dots and `?`
+  matches one byte. For example, `*.example` matches `a.b.example` here.
+  In a `domain` set or a plain `fake-ip-filter` pattern, that star matches
+  exactly one label. Each classical set allows up to 256 keywords and 256
+  wildcard patterns for DNS, with a separate 64 KiB limit for each category.
+- DNS skips non-domain entries with a warning. Missing, unavailable, `ipcidr`
+  or empty sets fail validation, as do sets with no usable domains,
+  `DOMAIN-REGEX`, `GEOSITE`, nested `RULE-SET` or logical conditions.
+- DNS-only file and HTTP providers follow the usual [refresh settings](#provider-refresh).
+  Updates publish DNS and routing rules together. Invalid updates keep the
+  previous snapshot. At startup, an uncached download through a proxy or under
+  strict DNS can fail before any DNS or HTTP request if resolving its hostname
+  depends on a rule set that is still loading. There is no system DNS fallback.
+  Preseed trusted caches or use local providers. A literal IP avoids that lookup.
 - `fake-ip-filter` and `nameserver-policy` share a matcher for the same GeoSite
   code and attribute with each other and with routing. Both support the same
   exact, suffix, keyword, and bounded regex entries.
@@ -2618,8 +2682,11 @@ Resolution behavior:
   first host address, bounded at 64k entries) with a TTL-bounded reverse map.
   `fake_ip_filter_mode` (YAML `fake-ip-filter-mode`) defaults to `blacklist`:
   matches such as `+.lan` use real DNS. With `whitelist` only matches get fake
-  IPs. In `fake-ip-filter`, a bare `*` matches only single-label names such as
-  `printer` or `PRINTER.`. A name such as `printer.example` does not match.
+  IPs. In `fake-ip-filter`, each whole-label `*` matches exactly one nonempty
+  label. A bare `*` matches `printer` or `PRINTER.`. `*.example` matches
+  `a.example` but excludes `example` and `a.b.example`. The same rule applies
+  to interior stars such as `time.*.com`. Use `+.example` for the domain and
+  all its subdomains.
   Real lookups still obey strict DNS. A answers use a 1-second TTL (clamped
   to 1-60). For names eligible for a synthetic A answer, AAAA, HTTPS, and SVCB
   queries return empty NOERROR responses, so clients cannot use real-IP hints
@@ -3105,7 +3172,7 @@ active group. `GET /group/<name>` and `GET /group/<name>/` match group names
 exactly, except for the case-insensitive `GLOBAL` alias. A missing group or
 a standalone outbound returns 404. `GET /proxies/<name>` returns one proxy or
 group. Group objects include `type`, `now`, `all`, `alive`, `delay`, `history`,
-`hidden`, and an optional `icon`. Group delay and history reflect the selected
+`hidden`, `udp`, and an optional `icon`. Group delay and history reflect the selected
 member because the engine stores health per outbound.
 `GET /proxies/<name>/delay` probes the selected route and returns
 `{"delay":<ms>}` or 504 on failure. `GET /group/<name>/delay` returns a
@@ -3304,6 +3371,13 @@ boolean defaults to `false`. Group objects in `GET /group`, `GET /group/{name}`,
 `GLOBAL` reports `false`. A configured `GLOBAL` group uses its own setting.
 Hidden groups keep their API entries and order. The flag leaves nested group
 references, `GLOBAL.all`, member selection and routing unchanged.
+
+Group and proxy lists and details also report `udp` independently of `hidden`.
+For outbounds, including proxy-provider members, `udp` is true only when the
+transport supports UDP and the node has not explicitly disabled it. A disabled
+group reports `false`. Other groups follow the current member through nested
+selections, except `LoadBalance`, which reports only its own UDP setting.
+The field does not guarantee that a particular UDP flow can connect.
 
 `GET /group` lists both configured and runtime groups. `GET /group/GLOBAL`
 returns the group or `404` if `GLOBAL` is a standalone outbound.
