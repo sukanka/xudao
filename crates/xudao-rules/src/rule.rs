@@ -1431,9 +1431,9 @@ impl Rule {
                 RuleSetMatcher::Domain(matcher) => {
                     flow.domain.is_some_and(|domain| matcher.matches(domain))
                 }
-                RuleSetMatcher::Ip(matcher) => {
-                    flow.dst_ip.is_some_and(|address| matcher.contains(address))
-                }
+                RuleSetMatcher::Ip(matcher) => flow
+                    .dst_ip
+                    .is_some_and(|address| provider_ip_contains(matcher, address)),
             },
             Self::SrcIpCidr { value, .. } => {
                 flow.src_ip.is_some_and(|address| value.contains(&address))
@@ -1561,6 +1561,17 @@ fn unmap_ip(address: IpAddr) -> IpAddr {
             .map_or(IpAddr::V6(address), IpAddr::V4),
         IpAddr::V4(_) => address,
     }
+}
+
+/// Rule-provider IP sets accept both an IPv4-mapped IPv6 destination and an
+/// explicitly mapped IPv6 network. Native IP-CIDR rules keep their raw
+/// comparison, and genuine IPv6 destinations are never unmapped.
+fn provider_ip_contains(matcher: &IpMatcher, address: IpAddr) -> bool {
+    if matcher.contains(address) {
+        return true;
+    }
+    let unmapped = unmap_ip(address);
+    unmapped != address && matcher.contains(unmapped)
 }
 
 fn parse_condition_list(input: &str, depth: usize) -> Result<Vec<Rule>, RuleParseError> {
@@ -3029,6 +3040,117 @@ mod tests {
         assert_eq!(
             engine.route(&flow(Some("other.test"), None, 443)),
             Some("proxy")
+        );
+    }
+
+    #[test]
+    fn rule_provider_ip_sets_canonicalize_mapped_ipv4() {
+        let mut ips = IpMatcher::new();
+        ips.push("127.0.0.1/32".parse().expect("v4 cidr"));
+        ips.push("2001:db8::/32".parse().expect("v6 cidr"));
+        let rules = vec![
+            Rule::RuleSet {
+                name: "remote".to_string(),
+                behavior: RuleSetBehavior::IpCidr,
+                matcher: RuleSetMatcher::Ip(Arc::new(ips)),
+                target: "REJECT".to_string(),
+            },
+            Rule::Match {
+                target: "proxy".to_string(),
+            },
+        ];
+        let engine = Engine::new(rules);
+
+        let mapped: IpAddr = "::ffff:127.0.0.1".parse().expect("mapped ip");
+        assert_eq!(engine.route(&flow(None, Some(mapped), 443)), Some("REJECT"));
+        assert_eq!(
+            engine.route(&flow(None, Some("2001:db8::1".parse().expect("ip")), 443)),
+            Some("REJECT")
+        );
+        assert_eq!(
+            engine.route(&flow(
+                None,
+                Some("::ffff:127.0.0.2".parse().expect("mapped ip")),
+                443
+            )),
+            Some("proxy")
+        );
+        assert_eq!(
+            engine.route(&flow(None, Some("2001:db9::1".parse().expect("ip")), 443)),
+            Some("proxy")
+        );
+
+        let ordered = Engine::new(vec![Rule::RuleSet {
+            name: "remote".to_string(),
+            behavior: RuleSetBehavior::IpCidr,
+            matcher: RuleSetMatcher::Ip(Arc::new({
+                let mut ips = IpMatcher::new();
+                ips.push("127.0.0.1/32".parse().expect("v4 cidr"));
+                ips
+            })),
+            target: "REJECT".to_string(),
+        }]);
+        assert!(matches!(
+            ordered.route_ordered(&flow(None, Some(mapped), 443), &OrderedMatch::default()),
+            RouteStep::Matched(_)
+        ));
+        assert!(matches!(
+            ordered.route_ordered(
+                &flow(
+                    None,
+                    Some("::ffff:127.0.0.2".parse().expect("mapped ip")),
+                    443
+                ),
+                &OrderedMatch::default()
+            ),
+            RouteStep::NoMatch
+        ));
+
+        let logical = Engine::new(vec![Rule::And {
+            rules: vec![Rule::RuleSet {
+                name: "remote".to_string(),
+                behavior: RuleSetBehavior::IpCidr,
+                matcher: RuleSetMatcher::Ip(Arc::new({
+                    let mut ips = IpMatcher::new();
+                    ips.push("127.0.0.1/32".parse().expect("v4 cidr"));
+                    ips
+                })),
+                target: String::new(),
+            }],
+            target: "REJECT".to_string(),
+        }]);
+        assert_eq!(
+            logical.route(&flow(None, Some(mapped), 443)),
+            Some("REJECT")
+        );
+
+        // Native IP-CIDR keeps its intentional raw comparison.
+        let native = Engine::new(vec![Rule::IpCidr {
+            value: "127.0.0.1/32".parse().expect("v4 cidr"),
+            target: "REJECT".to_string(),
+            no_resolve: true,
+        }]);
+        assert_eq!(native.route(&flow(None, Some(mapped), 443)), None);
+
+        // An explicitly mapped IPv6 provider entry still matches raw, and does
+        // not widen plain IPv4 reaches.
+        let explicit = Engine::new(vec![Rule::RuleSet {
+            name: "explicit".to_string(),
+            behavior: RuleSetBehavior::IpCidr,
+            matcher: RuleSetMatcher::Ip(Arc::new({
+                let mut ips = IpMatcher::new();
+                ips.push("::ffff:127.0.0.1/128".parse().expect("mapped cidr"));
+                ips
+            })),
+            target: "REJECT".to_string(),
+        }]);
+        assert_eq!(
+            explicit.route(&flow(None, Some(mapped), 443)),
+            Some("REJECT")
+        );
+        assert_eq!(
+            explicit.route(&flow(None, Some("127.0.0.1".parse().expect("v4 ip")), 443)),
+            None
         );
     }
 
