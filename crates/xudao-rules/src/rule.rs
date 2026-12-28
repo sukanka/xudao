@@ -40,7 +40,7 @@ const MAX_PROVIDER_WILDCARD_LABELS: u8 = 8;
 const MAX_PROVIDER_HOST_LABELS: usize = 128;
 const MAX_PROVIDER_TRIE_NODES: usize = 262_144;
 const MAX_PROVIDER_TRIE_PATTERNS: usize = 131_072;
-const MAX_PROVIDER_MATCH_STEPS: usize = 4_096;
+const MAX_PROVIDER_MATCH_VISITS: u32 = 16_384;
 
 #[derive(Debug, Error)]
 pub enum DomainRegexError {
@@ -200,13 +200,29 @@ enum ProviderPrefix {
     Sub,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ProviderNode {
     literal: BTreeMap<Box<str>, u32>,
     wildcard: Option<u32>,
     terminal: bool,
     apex: bool,
     sub: bool,
+    visits: u32,
+    literal_max: u32,
+}
+
+impl Default for ProviderNode {
+    fn default() -> Self {
+        Self {
+            literal: BTreeMap::new(),
+            wildcard: None,
+            terminal: false,
+            apex: false,
+            sub: false,
+            visits: 1,
+            literal_max: 0,
+        }
+    }
 }
 
 /// Indexed mihomo rule-provider patterns with whole-label `*` wildcards.
@@ -216,8 +232,11 @@ struct ProviderNode {
 /// extra leading labels, and a `.` prefix requires at least one. Literal
 /// children use a `BTreeMap` so distinct siblings insert and look up in
 /// logarithmic time, and node growth, pattern count and match work are each
-/// bounded by an explicit limit. Matching normalizes ASCII case once and
-/// performs no allocation.
+/// bounded by an explicit limit. Insert also maintains the tight visit bound
+/// `V(node) = 1 + V(wildcard) + max(V(literal))`; a pattern whose admission
+/// would push `V(root)` past the visit limit is rejected, so accepted tries
+/// are traversed completely without a runtime step check. Matching normalizes
+/// ASCII case once and performs no allocation.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct ProviderTrie {
     nodes: Vec<ProviderNode>,
@@ -230,12 +249,21 @@ impl ProviderTrie {
         pattern: &str,
         prefix: ProviderPrefix,
     ) -> Result<(), ProviderPatternError> {
+        if self.terminal_already_set(pattern, prefix) {
+            return Ok(());
+        }
         if self.patterns >= MAX_PROVIDER_TRIE_PATTERNS {
             return Err(ProviderPatternError::CapacityExceeded);
         }
         if self.nodes.is_empty() {
             self.nodes.push(ProviderNode::default());
         }
+        let added = u32::try_from(self.new_node_count(pattern)).unwrap_or(u32::MAX);
+        if self.nodes[0].visits.saturating_add(added) > MAX_PROVIDER_MATCH_VISITS {
+            return Err(ProviderPatternError::CapacityExceeded);
+        }
+        let mut path = [0u32; MAX_PROVIDER_HOST_LABELS];
+        let mut path_len = 1usize;
         let mut node = 0u32;
         for label in pattern.rsplit('.') {
             node = if label == "*" {
@@ -250,33 +278,86 @@ impl ProviderTrie {
             } else {
                 self.literal_child(node, label)?
             };
+            path[path_len] = node;
+            path_len += 1;
         }
-        let terminal = &mut self.nodes[node as usize];
         match prefix {
-            ProviderPrefix::Exact => {
-                let duplicate = terminal.terminal;
-                terminal.terminal = true;
-                if duplicate {
-                    return Ok(());
-                }
+            ProviderPrefix::Exact => self.nodes[node as usize].terminal = true,
+            ProviderPrefix::Plus => self.nodes[node as usize].apex = true,
+            ProviderPrefix::Sub => self.nodes[node as usize].sub = true,
+        }
+        for position in (1..path_len).rev() {
+            let parent = path[position - 1];
+            let child = path[position];
+            let child_visits = self.nodes[child as usize].visits;
+            let wildcard = self.nodes[parent as usize].wildcard;
+            let wildcard_visits = wildcard.map_or(0, |child| self.nodes[child as usize].visits);
+            let parent = &mut self.nodes[parent as usize];
+            if wildcard != Some(child) && child_visits > parent.literal_max {
+                parent.literal_max = child_visits;
             }
-            ProviderPrefix::Plus => {
-                let duplicate = terminal.apex;
-                terminal.apex = true;
-                if duplicate {
-                    return Ok(());
-                }
-            }
-            ProviderPrefix::Sub => {
-                let duplicate = terminal.sub;
-                terminal.sub = true;
-                if duplicate {
-                    return Ok(());
-                }
-            }
+            parent.visits = 1u32
+                .saturating_add(wildcard_visits)
+                .saturating_add(parent.literal_max);
         }
         self.patterns = self.patterns.saturating_add(1);
         Ok(())
+    }
+
+    fn terminal_already_set(&self, pattern: &str, prefix: ProviderPrefix) -> bool {
+        if self.nodes.is_empty() {
+            return false;
+        }
+        let mut node = 0u32;
+        for label in pattern.rsplit('.') {
+            let next = if label == "*" {
+                self.nodes[node as usize].wildcard
+            } else {
+                self.nodes[node as usize]
+                    .literal
+                    .get(label.to_ascii_lowercase().as_str())
+                    .copied()
+            };
+            let Some(next) = next else {
+                return false;
+            };
+            node = next;
+        }
+        let node = &self.nodes[node as usize];
+        match prefix {
+            ProviderPrefix::Exact => node.terminal,
+            ProviderPrefix::Plus => node.apex,
+            ProviderPrefix::Sub => node.sub,
+        }
+    }
+
+    fn new_node_count(&self, pattern: &str) -> usize {
+        if self.nodes.is_empty() {
+            return pattern.split('.').count();
+        }
+        let mut node = Some(0u32);
+        let mut count = 0usize;
+        for label in pattern.rsplit('.') {
+            let Some(current) = node else {
+                count += 1;
+                continue;
+            };
+            let next = if label == "*" {
+                self.nodes[current as usize].wildcard
+            } else {
+                self.nodes[current as usize]
+                    .literal
+                    .get(label.to_ascii_lowercase().as_str())
+                    .copied()
+            };
+            if next.is_some() {
+                node = next;
+            } else {
+                count += 1;
+                node = None;
+            }
+        }
+        count
     }
 
     fn new_node(&mut self) -> Result<u32, ProviderPatternError> {
@@ -328,15 +409,7 @@ impl ProviderTrie {
                 count += 1;
             }
         }
-        let mut steps = 0usize;
-        self.match_at(
-            0,
-            normalized,
-            &starts,
-            count,
-            count as isize - 1,
-            &mut steps,
-        )
+        self.match_at(0, normalized, &starts, count, count as isize - 1)
     }
 
     fn match_at(
@@ -346,12 +419,7 @@ impl ProviderTrie {
         starts: &[usize],
         count: usize,
         index: isize,
-        steps: &mut usize,
     ) -> bool {
-        *steps += 1;
-        if *steps > MAX_PROVIDER_MATCH_STEPS {
-            return false;
-        }
         let current = &self.nodes[node as usize];
         if index < 0 {
             return current.terminal || current.apex;
@@ -370,14 +438,14 @@ impl ProviderTrie {
             return false;
         }
         if let Some(child) = current.wildcard
-            && self.match_at(child, host, starts, count, index - 1, steps)
+            && self.match_at(child, host, starts, count, index - 1)
         {
             return true;
         }
         let Some(child) = current.literal.get(label) else {
             return false;
         };
-        self.match_at(*child, host, starts, count, index - 1, steps)
+        self.match_at(*child, host, starts, count, index - 1)
     }
 }
 
@@ -2212,6 +2280,89 @@ mod tests {
         assert!(matcher.matches("a.dot.example"));
         assert!(matcher.matches("x.wild.example"));
         assert!(matcher.matches("plus.example"));
+    }
+
+    #[test]
+    fn provider_trie_regresses_overlap_witness() {
+        let mut matcher = DomainMatcher::new();
+        let host = format!("good.{}example", "a.".repeat(80));
+        assert_eq!(host.len(), 172);
+
+        let valid = format!("*.{}.example", "a.".repeat(79) + "a");
+        matcher
+            .push_provider_pattern(&valid)
+            .expect("valid pattern");
+        let prefix = "a.".repeat(72) + "a";
+        for mask in 0..56u8 {
+            let mut masked = String::new();
+            for index in 74..=79usize {
+                if mask & (1 << (79 - index)) != 0 {
+                    masked.push('*');
+                } else {
+                    masked.push('a');
+                }
+                if index < 79 {
+                    masked.push('.');
+                }
+            }
+            let pattern = format!("z.{prefix}.{masked}.*.example");
+            matcher
+                .push_provider_pattern(&pattern)
+                .expect("miss pattern");
+        }
+
+        assert_eq!(matcher.len(), 57);
+        assert!(matcher.matches(&host));
+    }
+
+    #[test]
+    fn duplicate_terminal_at_pattern_cap_is_accepted() {
+        let mut matcher = DomainMatcher::new();
+        for index in 0..MAX_PROVIDER_TRIE_PATTERNS {
+            matcher
+                .push_provider_pattern(&format!("p{index}.*.example"))
+                .expect("provider pattern");
+        }
+        matcher
+            .push_provider_pattern("P0.*.EXAMPLE")
+            .expect("case-insensitive duplicate at the cap");
+        assert!(matches!(
+            matcher.push_provider_pattern("p131072.*.example"),
+            Err(ProviderPatternError::CapacityExceeded)
+        ));
+        assert_eq!(matcher.len(), MAX_PROVIDER_TRIE_PATTERNS);
+        let matcher = matcher.build();
+        assert!(matcher.matches("p0.value.example"));
+    }
+
+    #[test]
+    fn provider_trie_rejects_excessive_overlapping_work() {
+        let mut matcher = DomainMatcher::new();
+        let prefix = "a.".repeat(72) + "a";
+        let mut rejected = false;
+        for mask in 0..1024u16 {
+            let mut masked = String::new();
+            for bit in 0..10 {
+                if mask & (1 << bit) != 0 {
+                    masked.push('*');
+                } else {
+                    masked.push('a');
+                }
+                if bit < 9 {
+                    masked.push('.');
+                }
+            }
+            let pattern = format!("z.{prefix}.{masked}.*.example");
+            match matcher.push_provider_pattern(&pattern) {
+                Ok(()) => {}
+                Err(ProviderPatternError::CapacityExceeded) => {
+                    rejected = true;
+                    break;
+                }
+                Err(error) => panic!("unexpected admission error: {error:?}"),
+            }
+        }
+        assert!(rejected, "overlapping work should be rejected at load time");
     }
 
     #[test]
