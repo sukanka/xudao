@@ -3359,6 +3359,15 @@ proxy by name if there are no groups, or `DIRECT` if neither exists. Valid
 choices survive reload. The Linux CLI can restore them on restart with
 [`profile.store-selected`](cli-profile.md#group-selection).
 
+Only routing rules can target the generated selector, using uppercase `GLOBAL`.
+Group members, fallback targets and provider download routes still require
+configured targets. Explicit names remain ASCII case-insensitive. Defaults,
+pins and UDP restrictions still apply. Filtering or skipping a node whose final
+name matches `GLOBAL` ignoring ASCII case, including any provider prefix and
+suffix, fails validation with `[implicit-global-conflict]` even if unused.
+When a rule targets literal `GLOBAL`, live provider updates cannot switch it
+between a configured target and the generated selector.
+
 Group listings, including `/group` and the group entries of `/proxies`, use
 the group order declared in TOML or YAML. An explicitly configured `GLOBAL`
 keeps its declared position; the runtime-only `GLOBAL` is listed last. This
