@@ -2112,3 +2112,163 @@ depends_on = ["XUD-374", "XUD-479"]
 write_scopes = []
 acceptance = "Repeat the anonymous GET once and stop at verification."
 result = "The API again returned an HTTP/2 403 challenge. Signed-in browser navigation remains unverified."
+
+[[tasks]]
+id = "XUD-498"
+title = "Accept XUDP health, adaptive QUIC and group visibility"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-464"]
+write_scopes = []
+acceptance = "Separate peer refusals from clean or malformed closes, preserve explicit routes and check both controller views."
+result = "At b6772f7, XUD-488/489/497 accounted for VLESS XUDP refusals in automatic UDP/443 health and extended opt-in QUIC fallback to XUDP by host and selected proxy. XUD-515 exposed hidden without changing group membership."
+
+[[tasks]]
+id = "XUD-527"
+title = "Integrate the reviewed mihomo compatibility changes"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-498"]
+write_scopes = []
+acceptance = "Check the audited config families against reference fixtures, verify both profiles and preserve explicit access and egress restrictions."
+result = "Product tip 86eac8f includes bounded YAML merges, providers, DNS policy and sniffing, ordered rules and local ASN lookup, proxy access, transport eligibility and the implicit GLOBAL rule-target guard. XUD-664/679 synchronized the guides and release highlights."
+
+[[tasks]]
+id = "XUD-496"
+title = "Align v0.2.19 release metadata"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-527"]
+write_scopes = ["Cargo.toml", "Cargo.lock", "android/app/build.gradle.kts", "packaging/arch/PKGBUILD"]
+acceptance = "Verify workspace, Android and Arch versions and stable release detection."
+result = "755c1949 set 13 workspace packages to 0.2.19, Arch to 0.2.19-1 and Android versionCode to 18. The same metadata was reapplied in 405f429."
+
+[[tasks]]
+id = "XUD-680"
+title = "Verify the initial v0.2.19 candidate"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-496"]
+write_scopes = []
+acceptance = "Check release detection, version alignment, product-only ancestry and candidate identity before testing."
+result = "Verified 755c1949 for local gates. XUD-684 superseded this candidate after the Android host test failure."
+
+[[tasks]]
+id = "XUD-499"
+title = "Qualify the local v0.2.19 build"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-680"]
+write_scopes = []
+acceptance = "Run the workspace gates and isolate application behavior from package verification."
+result = "Formatting and Clippy passed on 755c1949. Workspace tests recorded 2,065 passes, zero failures and 45 ignored. XUD-500/501/511 passed 28 HTTP/3, 34 VLESS, 25 XUDP and 38 curl checks. XUD-519 passed 44 group checks."
+
+[[tasks]]
+id = "XUD-546"
+title = "Compare the release candidate with pinned mihomo examples"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-499"]
+write_scopes = []
+acceptance = "Separate raw file validation, localized inputs and actual rule-target availability in isolated checks."
+result = "Both engines rejected the raw 2,950-line template. Of 56 isolated proxy examples, xudao materialized 9 cleanly and 2 with ignored fields, skipped 43 and rejected 2. XUD-661 passed both supplemental examples with only two empty URLs filled per example and local caches."
+
+[[tasks]]
+id = "XUD-682"
+title = "Reproduce the Android host JNI test failure"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-499"]
+write_scopes = []
+acceptance = "Determine whether the DNS reply or the asynchronous counter check failed."
+result = "The reply was correct. Sampling before the writer published its final count reproduced the failure in 23 of 400 parallel runs."
+
+[[tasks]]
+id = "XUD-683"
+title = "Check Android DNS egress after writer shutdown"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-527"]
+write_scopes = ["crates/xudao-android/tests/udp_engine.rs"]
+acceptance = "Keep the exact one-packet, tuple and owner checks while removing the timing race."
+result = "04f01e7 reads the final count after the writer joins. The host JNI tests and Clippy passed without runtime changes, sleeps or weaker assertions."
+
+[[tasks]]
+id = "XUD-684"
+title = "Assemble the corrected release revision"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-682", "XUD-683"]
+write_scopes = []
+acceptance = "Verify the test-only change and reapply the release metadata on clean public history."
+result = "405f429 differs from 755c1949 only in the Android UDP integration test. Independent repetition passed 2,000 of 2,000 runs."
+
+[[tasks]]
+id = "XUD-685"
+title = "Requalify the corrected v0.2.19 candidate"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-682", "XUD-683"]
+write_scopes = []
+acceptance = "Repeat parallel JNI stress and workspace checks and compare the locally built CLI and eBPF object."
+result = "No counter failures in 400 parallel runs after the fix. The corrected workspace gates passed. The two local CLI builds and eBPF objects matched byte for byte and by SHA-256."
+
+[[tasks]]
+id = "XUD-502"
+title = "Publish and verify the stable v0.2.19 release"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-546", "XUD-684", "XUD-685"]
+write_scopes = []
+acceptance = "Verify public ancestry, workflows, tag, Latest status, release assets and local product integration."
+result = "Public master advanced 49 commits from 260ecff to 405f429. All six corrected candidate and master workflows passed. Eight packages and the checksum list matched GitHub metadata. The local product merge is d03400b."
+
+[[tasks]]
+id = "XUD-503"
+title = "Verify the official Arch package and rollback inputs"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-502", "XUD-479"]
+write_scopes = []
+acceptance = "Check the extracted executable with existing caches, preserve the previous package and protect configuration and state backups."
+result = "Both profiles passed offline with four warnings each, matching XUD-530. The service-account check passed and the verified 0.2.18-1 package and backup were retained."
+
+[[tasks]]
+id = "XUD-504"
+title = "Replay XUDP checks on the published Arch executable"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-502"]
+write_scopes = []
+acceptance = "Independently verify the artifact and compare the isolated transport controls with the local candidate."
+result = "After retrying a loopback port collision, all 25 XUDP cases passed on the published executable with matching counters."
+
+[[tasks]]
+id = "XUD-505"
+title = "Upgrade the local Arch service to 0.2.19-1"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-503", "XUD-504"]
+write_scopes = []
+acceptance = "Upgrade only xudao, restart once and check package integrity, settings, selection state and capture."
+result = "One controlled restart at 06:32:02 UTC+8 on 2026-12-29. All 25 files verified. Binary hashes matched, configuration was unchanged, all 26 selections and one fixed preference survived, and adaptive QUIC remained off. No rollback was needed."
+
+[[tasks]]
+id = "XUD-512"
+title = "Independently verify runtime stability and capture"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-505"]
+write_scopes = []
+acceptance = "Check the running version, process, controller, saved choices and dual-stack socket capture without touching user traffic."
+result = "All 21 samples over 300.5 seconds succeeded with a stable process, no automatic restarts and no new errors. Five saved choices matched runtime. TCP and UDP TCX and both table 2023 routes were active. A known managed geo fetch warning recurred."
+
+[[tasks]]
+id = "XUD-647"
+title = "Report the mihomo compatibility audit in Simplified Chinese"
+owner = "pm"
+status = "done"
+depends_on = ["XUD-546", "XUD-512"]
+write_scopes = ["docs/i18n/zh-CN/team/mihomo-compat-v0.2.19.md"]
+acceptance = "Separate raw and modified upstream examples, local candidate tests and published package observations without identifying private inputs."
+result = "111dd2d records the pinned official inputs, both 56-entry matrices, deployment verification and remaining warnings in the private report."
