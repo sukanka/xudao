@@ -599,6 +599,8 @@ pub struct ProxyGroup {
     pub lazy: Option<bool>,
     /// Dashboard icon URL.
     pub icon: Option<String>,
+    /// Dashboard presentation flag. It never changes routing or membership.
+    pub hidden: bool,
 }
 
 impl ProxyGroup {
@@ -620,6 +622,7 @@ impl ProxyGroup {
             timeout_ms: None,
             lazy: None,
             icon: None,
+            hidden: false,
         }
     }
 

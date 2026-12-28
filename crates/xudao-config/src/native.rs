@@ -442,6 +442,8 @@ pub(crate) struct NativeGroup {
     tolerance: Option<u64>,
     #[serde(default, rename = "max-failed-times", alias = "max_failed_times")]
     max_failed_times: Option<u32>,
+    #[serde(default)]
+    hidden: bool,
     #[serde(flatten)]
     extra: BTreeMap<String, toml::Value>,
 }
@@ -885,6 +887,7 @@ pub(crate) fn convert_groups(
         parsed_group.interval_secs = interval_secs;
         parsed_group.tolerance_ms = tolerance_ms;
         parsed_group.max_failed_times = group.max_failed_times;
+        parsed_group.hidden = group.hidden;
         groups.insert(name, parsed_group);
     }
 

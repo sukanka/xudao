@@ -1665,9 +1665,11 @@ inbounds.mixed.listen = '127.0.0.1:7890'
 [proxy-groups.Zippy]
 type = 'url-test'
 proxies = ['REJECT', 'DIRECT']
+hidden = true
 [proxy-groups.GLOBAL]
 type = 'select'
 proxies = ['Zippy', 'Backup']
+hidden = true
 [proxy-groups.Backup]
 type = 'fallback'
 proxies = ['DIRECT', 'REJECT']
@@ -1678,8 +1680,8 @@ proxies = ['DIRECT', 'REJECT']
             r#"
 mixed-port: 7890
 proxy-groups:
-  - {name: Zippy, type: url-test, proxies: [REJECT, DIRECT]}
-  - {name: GLOBAL, type: select, proxies: [Zippy, Backup]}
+  - {name: Zippy, type: url-test, proxies: [REJECT, DIRECT], hidden: true}
+  - {name: GLOBAL, type: select, proxies: [Zippy, Backup], hidden: true}
   - {name: Backup, type: fallback, proxies: [DIRECT, REJECT]}
 "#,
         )
@@ -1692,8 +1694,23 @@ proxy-groups:
             );
             assert_eq!(config.groups["GLOBAL"].members, ["Zippy", "Backup"]);
             assert_eq!(config.groups["Zippy"].members, ["REJECT", "DIRECT"]);
+            assert!(config.groups["Zippy"].hidden);
+            assert!(config.groups["GLOBAL"].hidden);
+            assert!(!config.groups["Backup"].hidden);
         }
         assert!(Config::default().group_order.is_empty());
+        assert!(
+            parse_native(
+                "version = 1\ninbounds.mixed.listen = '127.0.0.1:7890'\n[proxy-groups.bad]\ntype = 'select'\nproxies = ['DIRECT']\nhidden = 'yes'\n[[rules]]\ntype = 'match'\ntarget = 'bad'\n"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_mihomo(
+                "mixed-port: 7890\nproxy-groups: [{name: bad, type: select, proxies: [DIRECT], hidden: 'yes'}]\nrules: ['MATCH,bad']\n"
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2695,22 +2712,26 @@ proxies:
   - {name: zeta, type: socks5, server: 127.0.0.1, port: 1}
   - {name: alpha, type: socks5, server: 127.0.0.1, port: 1}
 proxy-groups:
-  - {name: auto, type: select, include-all: true}
-  - {name: replaced, type: select, include-all: true}
+  - {name: auto, type: select, include-all: true, hidden: true}
+  - {name: replaced, type: select, include-all: true, hidden: false}
+  - {name: shown, type: select, include-all: true}
 rules: ['MATCH,auto']
 "#,
         )
         .expect("write YAML");
         std::fs::write(
             &path,
-            "version = 1\ninclude = 'profile.yaml'\n[proxy-groups.replaced]\ntype = 'select'\nproxies = ['DIRECT']\n",
+            "version = 1\ninclude = 'profile.yaml'\n[proxy-groups.replaced]\ntype = 'select'\nproxies = ['DIRECT']\nhidden = true\n",
         )
         .expect("write TOML");
         let config = load_from_path(&path).expect("composed").config;
         assert_eq!(config.groups["auto"].members, ["alpha", "zeta"]);
         assert!(config.groups["auto"].providers.is_empty());
+        assert!(config.groups["auto"].hidden);
         assert_eq!(config.groups["replaced"].members, ["DIRECT"]);
         assert!(config.groups["replaced"].providers.is_empty());
+        assert!(config.groups["replaced"].hidden);
+        assert!(!config.groups["shown"].hidden);
     }
 
     fn socket_flags(ebpf: &crate::EbpfConfig, field: &str) -> (bool, bool) {

@@ -554,6 +554,7 @@ fn group_json(state: &ApiState, config: &Config, name: &str, group: &ProxyGroup)
         "now": now,
         "alive": state.engine.is_alive(name),
         "delay": delay,
+        "hidden": group.hidden,
     });
     value["history"] = Value::Array(history_json(health.as_ref()));
     value["all"] = if name == GLOBAL && !config.groups.contains_key(GLOBAL) {
@@ -1685,6 +1686,7 @@ mod tests {
             .insert("node".to_string(), Outbound::Direct);
         let mut group = ProxyGroup::new("manual", GroupKind::Select, vec!["node".to_string()]);
         group.icon = Some("https://example.invalid/manual.png".to_string());
+        group.hidden = true;
         config.groups.insert("manual".to_string(), group);
         let engine = Arc::new(Engine::new(config).expect("engine"));
         engine.health().record("node", Some(37));
@@ -1720,6 +1722,7 @@ mod tests {
         assert_eq!(group["delay"], 37);
         assert_eq!(group["history"].as_array().map(Vec::len), Some(1));
         assert_eq!(group["icon"], "https://example.invalid/manual.png");
+        assert_eq!(group["hidden"], true);
 
         let single = request(
             server.address(),
@@ -1741,6 +1744,26 @@ mod tests {
         let value: Value = serde_json::from_str(response_body(&group_single)).expect("group JSON");
         assert_eq!(value["name"], "manual");
         assert_eq!(value["type"], "Selector");
+        assert_eq!(value["hidden"], true);
+
+        let groups = request(
+            server.address(),
+            "GET /group HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(groups.starts_with("HTTP/1.1 200"), "{groups}");
+        let value: Value = serde_json::from_str(response_body(&groups)).expect("groups JSON");
+        let listed = value["proxies"].as_array().expect("group list");
+        let manual = listed
+            .iter()
+            .find(|group| group["name"] == "manual")
+            .expect("hidden group stays listed");
+        assert_eq!(manual["hidden"], true);
+        let global = listed
+            .iter()
+            .find(|group| group["name"] == GLOBAL)
+            .expect("implicit GLOBAL stays listed");
+        assert_eq!(global["hidden"], false);
 
         let missing = request(
             server.address(),

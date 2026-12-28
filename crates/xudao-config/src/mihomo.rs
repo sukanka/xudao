@@ -186,6 +186,8 @@ pub(crate) struct MihomoGroup {
     timeout: Option<u64>,
     #[serde(default)]
     icon: Option<String>,
+    #[serde(default)]
+    hidden: bool,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -739,6 +741,7 @@ impl MihomoConfig {
                 interval: group.interval_secs,
                 tolerance: group.tolerance_ms,
                 max_failed_times: group.max_failed_times,
+                hidden: group.hidden,
                 ..MihomoGroup::default()
             }));
         self.rule_providers.extend(native::convert_rule_providers(
@@ -3236,6 +3239,7 @@ fn expand_group(
     parsed.timeout_ms = timeout_ms;
     parsed.lazy = lazy;
     parsed.icon = group.icon.clone();
+    parsed.hidden = group.hidden;
     Ok(parsed)
 }
 
