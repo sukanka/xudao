@@ -33,6 +33,7 @@ const MAX_DOMAIN_REGEX_SET_BYTES: usize = 64 * 1024;
 const MAX_COMPILED_REGEX_BYTES: usize = 1024 * 1024;
 const REGEX_DFA_CACHE_BYTES: usize = 512 * 1024;
 const MAX_HOSTNAME_BYTES: usize = 253;
+const MAX_DOMAIN_WILDCARD_BYTES: usize = MAX_HOSTNAME_BYTES;
 
 #[derive(Debug, Error)]
 pub enum DomainRegexError {
@@ -76,6 +77,94 @@ impl DomainRegexSet {
         normalized.make_ascii_lowercase();
         std::str::from_utf8(normalized).is_ok_and(|domain| self.0.is_match(domain))
     }
+}
+
+/// Compiled mihomo `DOMAIN-WILDCARD` pattern.
+///
+/// Upstream lowercases the pattern and the rule host, then matches the whole
+/// hostname with `*` (zero or more bytes, including label separators) and `?`
+/// (exactly one byte). The pattern is bounded at configuration load; matching
+/// walks bytes without allocating and packs only the last `*` for backtracking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WildcardMatcher {
+    pattern: Box<str>,
+}
+
+impl WildcardMatcher {
+    pub fn new(pattern: &str) -> Result<Self, RuleParseError> {
+        if pattern.is_empty() {
+            return Err(RuleParseError::Invalid(
+                "DOMAIN-WILDCARD pattern is empty".to_string(),
+            ));
+        }
+        if pattern.len() > MAX_DOMAIN_WILDCARD_BYTES {
+            return Err(RuleParseError::Invalid(format!(
+                "DOMAIN-WILDCARD pattern exceeds {MAX_DOMAIN_WILDCARD_BYTES} bytes"
+            )));
+        }
+        Ok(Self {
+            pattern: pattern.to_ascii_lowercase().into_boxed_str(),
+        })
+    }
+
+    pub fn pattern(&self) -> &str {
+        &self.pattern
+    }
+
+    pub fn matches(&self, domain: &str) -> bool {
+        if domain.len() > MAX_HOSTNAME_BYTES {
+            return false;
+        }
+        let bytes = domain.as_bytes();
+        if !bytes.iter().any(|byte| byte.is_ascii_uppercase()) {
+            return wildcard_match(self.pattern.as_bytes(), bytes);
+        }
+
+        let mut buffer = [0; MAX_HOSTNAME_BYTES];
+        let normalized = &mut buffer[..bytes.len()];
+        normalized.copy_from_slice(bytes);
+        normalized.make_ascii_lowercase();
+        wildcard_match(self.pattern.as_bytes(), normalized)
+    }
+}
+
+/// Match one lowercase pattern against one lowercase hostname.
+///
+/// This follows mihomo's `component/wildcard` matcher: `*` matches zero or
+/// more bytes and `?` matches exactly one byte. The pattern and hostname are
+/// already bounded by the caller, so the linear scan stays bounded.
+fn wildcard_match(pattern: &[u8], text: &[u8]) -> bool {
+    let mut pattern_index = 0usize;
+    let mut text_index = 0usize;
+    let mut star: Option<usize> = None;
+    let mut star_text = 0usize;
+    while text_index < text.len() {
+        let matched = match pattern.get(pattern_index) {
+            Some(b'*') => {
+                star = Some(pattern_index);
+                star_text = text_index;
+                pattern_index += 1;
+                continue;
+            }
+            Some(b'?') => true,
+            Some(byte) => *byte == text[text_index],
+            None => false,
+        };
+        if matched {
+            pattern_index += 1;
+            text_index += 1;
+        } else if let Some(star_index) = star {
+            pattern_index = star_index + 1;
+            star_text += 1;
+            text_index = star_text;
+        } else {
+            return false;
+        }
+    }
+    while pattern.get(pattern_index) == Some(&b'*') {
+        pattern_index += 1;
+    }
+    pattern_index == pattern.len()
 }
 
 /// A compact domain matcher.
@@ -308,6 +397,11 @@ pub enum Rule {
         matcher: Arc<DomainMatcher>,
         target: String,
     },
+    DomainWildcard {
+        value: String,
+        matcher: WildcardMatcher,
+        target: String,
+    },
     IpCidr {
         value: IpNet,
         target: String,
@@ -399,6 +493,7 @@ impl Rule {
             | Self::DomainSuffix { target, .. }
             | Self::DomainKeyword { target, .. }
             | Self::DomainRegex { target, .. }
+            | Self::DomainWildcard { target, .. }
             | Self::IpCidr { target, .. }
             | Self::RuleSet { target, .. }
             | Self::SrcIpCidr { target, .. }
@@ -427,6 +522,7 @@ impl Rule {
             Self::DomainSuffix { .. } => "DomainSuffix",
             Self::DomainKeyword { .. } => "DomainKeyword",
             Self::DomainRegex { .. } => "DomainRegex",
+            Self::DomainWildcard { .. } => "DomainWildcard",
             Self::IpCidr { .. } => "IPCIDR",
             Self::RuleSet { .. } => "RuleSet",
             Self::SrcIpCidr { .. } => "SrcIPCIDR",
@@ -453,6 +549,7 @@ impl Rule {
             | Self::DomainSuffix { value, .. }
             | Self::DomainKeyword { value, .. }
             | Self::DomainRegex { value, .. }
+            | Self::DomainWildcard { value, .. }
             | Self::InName { value, .. } => value.clone(),
             Self::IpCidr { value, .. } | Self::SrcIpCidr { value, .. } => value.to_string(),
             Self::RuleSet { name, .. } => name.clone(),
@@ -574,6 +671,15 @@ impl Rule {
                 require_len(&fields, 3)?;
                 Ok(Self::DomainKeyword {
                     value: require_value(fields[1])?,
+                    target: require_target(fields[2])?,
+                })
+            }
+            "DOMAIN-WILDCARD" => {
+                require_len(&fields, 3)?;
+                let value = require_value(fields[1])?;
+                Ok(Self::DomainWildcard {
+                    matcher: WildcardMatcher::new(&value)?,
+                    value,
                     target: require_target(fields[2])?,
                 })
             }
@@ -743,6 +849,9 @@ impl Rule {
                 contains_ignore_ascii_case(domain.as_bytes(), value.as_bytes())
             }),
             Self::DomainRegex { matcher, .. } => {
+                flow.domain.is_some_and(|domain| matcher.matches(domain))
+            }
+            Self::DomainWildcard { matcher, .. } => {
                 flow.domain.is_some_and(|domain| matcher.matches(domain))
             }
             Self::IpCidr { value, .. } => {
@@ -952,6 +1061,15 @@ fn parse_condition(input: &str) -> Result<Rule, RuleParseError> {
             require_len(&fields, 2)?;
             Ok(Rule::DomainKeyword {
                 value: require_value(fields[1])?,
+                target,
+            })
+        }
+        "DOMAIN-WILDCARD" => {
+            require_len(&fields, 2)?;
+            let value = require_value(fields[1])?;
+            Ok(Rule::DomainWildcard {
+                matcher: WildcardMatcher::new(&value)?,
+                value,
                 target,
             })
         }
@@ -1422,6 +1540,98 @@ mod tests {
             engine.route(&flow(Some("cdn.EXAMPLE.net"), None, 443)),
             Some("proxy")
         );
+    }
+
+    #[test]
+    fn domain_wildcard_follows_upstream_star_and_question_semantics() {
+        let rule = Rule::parse_mihomo("DOMAIN-WILDCARD,*.google.com,proxy").expect("rule");
+        let engine = Engine::new(vec![rule]);
+        for host in ["www.google.com", "a.b.google.com", ".google.com"] {
+            assert_eq!(
+                engine.route(&flow(Some(host), None, 443)),
+                Some("proxy"),
+                "{host}"
+            );
+        }
+        for host in [
+            "google.com",
+            "notgoogle.com",
+            "www.google.com.evil",
+            "www.google.com.",
+        ] {
+            assert_eq!(engine.route(&flow(Some(host), None, 443)), None, "{host}");
+        }
+
+        let question = Rule::parse_mihomo("DOMAIN-WILDCARD,a?c.example,proxy").expect("rule");
+        let engine = Engine::new(vec![question]);
+        for host in ["abc.example", "a.c.example"] {
+            assert_eq!(
+                engine.route(&flow(Some(host), None, 443)),
+                Some("proxy"),
+                "{host}"
+            );
+        }
+        for host in ["ac.example", "abbc.example", "ab.example"] {
+            assert_eq!(engine.route(&flow(Some(host), None, 443)), None, "{host}");
+        }
+
+        let prefix = Rule::parse_mihomo("DOMAIN-WILDCARD,*google.com,proxy").expect("rule");
+        let engine = Engine::new(vec![prefix]);
+        assert_eq!(
+            engine.route(&flow(Some("google.com"), None, 443)),
+            Some("proxy")
+        );
+        assert_eq!(
+            engine.route(&flow(Some("mail.google.com"), None, 443)),
+            Some("proxy")
+        );
+
+        let any = Rule::parse_mihomo("DOMAIN-WILDCARD,*,proxy").expect("rule");
+        let engine = Engine::new(vec![any]);
+        assert_eq!(
+            engine.route(&flow(Some("anything.test"), None, 443)),
+            Some("proxy")
+        );
+    }
+
+    #[test]
+    fn domain_wildcard_is_case_insensitive_and_condition_scoped() {
+        let rule = Rule::parse_mihomo("DOMAIN-WILDCARD,*.Mihomo.COM,proxy").expect("rule");
+        let engine = Engine::new(vec![rule.clone()]);
+        assert_eq!(
+            engine.route(&flow(Some("WWW.mihomo.com"), None, 80)),
+            Some("proxy")
+        );
+
+        let conditional =
+            Rule::parse_mihomo("AND,((DOMAIN-WILDCARD,*.Example.COM),(DST-PORT,443)),secure")
+                .expect("rule");
+        let engine = Engine::new(vec![conditional]);
+        assert_eq!(
+            engine.route(&flow(Some("api.example.com"), None, 443)),
+            Some("secure")
+        );
+        assert_eq!(engine.route(&flow(Some("api.example.com"), None, 80)), None);
+        assert_eq!(engine.route(&flow(Some("api.other.com"), None, 443)), None);
+        assert_eq!(rule.kind(), "DomainWildcard");
+        assert_eq!(rule.payload(), "*.Mihomo.COM");
+    }
+
+    #[test]
+    fn domain_wildcard_rejects_empty_and_oversized_patterns() {
+        assert!(matches!(
+            Rule::parse_mihomo("DOMAIN-WILDCARD,,proxy"),
+            Err(RuleParseError::Invalid(_))
+        ));
+        let oversized = format!(
+            "DOMAIN-WILDCARD,{},proxy",
+            "a".repeat(MAX_DOMAIN_WILDCARD_BYTES + 1)
+        );
+        assert!(matches!(
+            Rule::parse_mihomo(&oversized),
+            Err(RuleParseError::Invalid(_))
+        ));
+        assert!(WildcardMatcher::new(&"a".repeat(MAX_DOMAIN_WILDCARD_BYTES)).is_ok());
     }
 
     #[test]

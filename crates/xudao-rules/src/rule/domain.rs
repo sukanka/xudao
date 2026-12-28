@@ -113,6 +113,7 @@ impl Rule {
             | Self::DomainSuffix { .. }
             | Self::DomainKeyword { .. }
             | Self::DomainRegex { .. }
+            | Self::DomainWildcard { .. }
             | Self::GeoSite { .. } => Continue(Unknown),
             Self::GeoSiteSet { matcher, .. }
             | Self::RuleSet {
