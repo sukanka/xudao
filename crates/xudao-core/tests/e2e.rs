@@ -1452,6 +1452,7 @@ fn tls_sniffer_config(port: u16) -> SnifferConfig {
         override_destination: false,
         protocols,
         skip_domain: Vec::new(),
+        ..SnifferConfig::default()
     }
 }
 

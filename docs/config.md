@@ -214,8 +214,8 @@ and `dig @::1 -p 1053 example.org A`, then repeat each with `+tcp`.
 The DNS TCP listener handles multiple two-byte length-prefixed requests per
 connection, with a 10-second idle timeout while waiting for the next request.
 The resolver records a TTL-bounded IP-to-domain map. `nameservers` accepts bare
-IPs, `udp://`, `tcp://`, DoT (`tls://`), DoH (`https://`), and DoQ (`quic://`)
-endpoints.
+IPs, `udp://`, `tcp://`, DoT (`tls://`), DoH (`https://`), DoQ (`quic://`),
+`system` and [local `rcode://` responses](#dns-upstream-routing).
 Truncated UDP answers are retried over TCP. Fake-IP mode maps allocated addresses
 back to their domains before routing and dialing, so rules and outbounds see the
 domain.
@@ -224,7 +224,7 @@ domain.
 browsers fall back to TCP instead of bypassing the proxy. Set it to false if
 QUIC should go direct. A Hysteria2 outbound that can use UDP/443 requires
 `block_quic = false`, whether 443 is its base port or a hop port. For per-host
-Hysteria2 fallback that keeps other QUIC paths open, see
+fallback through Hysteria2 or VLESS XUDP that keeps other QUIC paths open, see
 [adaptive QUIC fallback](#adaptive-quic-fallback).
 
 ### Hysteria2 port hopping
@@ -1027,10 +1027,24 @@ unique leaf outbounds.
 
 ### UDP routing in automatic groups
 
-For UDP, including proxied DNS, `url-test`, `fallback` and `load-balance` skip
-members without UDP support. Nested `select` groups resolve to their explicit
-choice. An explicit selector or rule leading to an unsupported outbound fails
-without substituting `DIRECT`. HTTP and SSH lack UDP, VLESS support depends on
+Set `disable-udp: true` on a mihomo YAML group or `disable_udp = true` in
+native TOML. Both spellings work in either format and default to `false`.
+This switch and an explicit `udp: false` on an outbound affect application
+datagrams, including UDP/53. TCP, internal DNS and health probes keep their
+own routing policies.
+
+In Rule mode, if the matched target explicitly disables UDP, xudao continues
+to the next matching rule. A `select` group follows the chosen member. If
+that path disables UDP, xudao skips the entire selection without changing it.
+Automatic groups exclude disabled branches, including on retries. If all
+branches are disabled, rule evaluation continues. If no eligible rule remains
+after a skip, or the `GLOBAL` or domain fallback target is disabled, the flow
+is rejected. xudao never inserts an implicit `DIRECT` route.
+
+Transport support is a separate check. For UDP, including proxied DNS,
+`url-test`, `fallback` and `load-balance` skip members without UDP support.
+An explicit route to a TCP-only transport with no explicit UDP restriction
+still fails at that route. HTTP and SSH lack UDP, VLESS support depends on
 its mode and transport, and Hysteria2 and TUIC carry UDP natively.
 [ADR 0055](adr/0055-udp-group-routing.md)
 
@@ -1059,9 +1073,12 @@ keeps configured order unless a preferred backup is eligible. `load-balance`
 keeps rotating. Other UDP ports retain their usual ranking.
 [ADR 0057](adr/0057-url-test-udp-443.md)
 
-Application UDP/443 also counts post-reply QUIC stalls and transient relay
-errors. Only the first failure per session starts or renews the outbound's
-separate 30-second application cooldown. No reply can clear it.
+For application UDP/443, automatic groups also count post-reply QUIC stalls
+and transient relay errors. A valid VLESS XUDP `END` with the `ERROR` flag
+counts as a relay failure before or after the first reply. An ordinary `END`
+and malformed frames do not count. Only the first failure per session starts
+or renews the outbound's separate 30-second application cooldown. No reply can
+clear it.
 
 For application UDP/443, a second pass runs only if the first pass selects a
 proxy it considers ready while that proxy's application cooldown is active.
@@ -1084,8 +1101,9 @@ flows.
 
 The normal planner, health checks and alternative selection still decide the
 route first. A new QUIC v1 or v2 client Initial on UDP/443 enters fallback only
-when the selected leaf is Hysteria2 and the routing name comes from an explicit
-domain, a fake-IP mapping, an accepted QUIC SNI, or a unique Linux DNS
+when the selected leaf uses Hysteria2 or VLESS with XUDP. Plain VLESS UDP
+(command 2) is excluded. The routing name must come from an explicit domain,
+a fake-IP mapping, an accepted QUIC SNI, or a unique Linux DNS
 association while `[routing] strict` is false. A name known only from an Android
 DNS association or Linux strict DNS history does not qualify. Unknown or
 conflicting names do not qualify. DNS, control-plane traffic and isolated
@@ -1095,11 +1113,16 @@ Initial reaches the relay.
 The engine keeps a bounded, expiring cache per snapshot, keyed by canonical
 routing name and selected leaf, with at most 1024 keys. A replacement snapshot
 starts empty. Each eligible failed session counts once under its first detected
-reason, including during an active cooldown. The reasons are a suspected stall
-after a reply and a retried Initial that went unanswered. Two distinct sessions
-within 60 seconds of one another form a pair. A pair starts a 60-second cooldown.
-Another pair after expiry raises the cooldown to 300 seconds, then 900 seconds at
-most. The key is logically forgotten after 15 minutes of quiet following its
+reason, including during an active cooldown. Both transports count a retried
+Initial still unanswered at its deadline or a suspected
+[post-reply stall](#54-udp-relay). VLESS XUDP also
+counts a valid peer `END` with `ERROR` after the relay successfully sends an
+Initial and before the first reply, without waiting for a retransmission.
+
+Two distinct sessions that fail less than 60 seconds apart for the same host
+and selected leaf start a 60-second cooldown, even if the reasons differ.
+Each fresh pair after expiry raises the cooldown to 300 seconds, then 900 seconds
+at most. The key is logically forgotten after 15 minutes of quiet following its
 expiry or last new failure, and an isolated missed session can delay that. When
 the cache is full, eviction protects active cooldowns. `suppressedInitials`
 counts admissions, not retransmitted Initials within a held admission. A held
@@ -1137,7 +1160,7 @@ original admission deadline, with an earlier retry deadline winning. Nothing is
 replayed.
 
 `block_quic` drops all UDP/443 at a transparent inbound before routing.
-`adaptive_quic` affects only matching Initials for one known host and Hysteria2
+`adaptive_quic` affects only matching Initials for one known host and selected
 leaf. It covers explicit routes as well as automatic-group selections. The
 [automatic recovery preference](#automatic-group-stability) stays independent.
 Aggregate counters appear under `quicFallback` on `/connections` (5.8).
@@ -1451,11 +1474,19 @@ use local geo inputs. [ADR 0035](adr/0035-managed-mihomo-geo-data.md)
 
 ### Provider refresh
 
-Native TOML supports file and HTTP rule providers. The mihomo frontend also
-supports proxy providers (see section 5). Providers with a
-positive `interval` refresh automatically: HTTP providers fetch their cache, and
-file providers poll local metadata for changes. Both support on-demand PUT
+Native TOML supports file and HTTP rule providers. Mihomo YAML also supports
+proxy providers. With a positive `interval`, HTTP providers refresh their
+cache and file providers poll local metadata. Both support on-demand PUT
 with a zero or missing interval. [Live provider updates](provider-live-updates.md) · [Download routing](provider-fetch-routing.md)
+
+**Inline providers.** In mihomo YAML, `type: inline` requires a `payload` list.
+Use proxy mappings for `proxy-providers` and rule strings for `rule-providers`.
+Numeric rule entries become text. Booleans, nulls and nested collections fail
+rule validation. `payload: []` is valid, but referenced rule targets must
+still exist. Inline rules use the declared `behavior` even with `format: mrs`.
+Inline providers ignore `path`, `url` and `interval`. Reload the configuration
+to change their data. Proxy filters, overrides and health checks still apply. Android
+VPN profiles accept local inline data and continue to reject remote providers.
 
 With `dns.strict`, HTTP providers without `proxy` still download directly, but
 use the engine's `DIRECT` transport for initial downloads and live refreshes.
@@ -1476,7 +1507,11 @@ If no safe bootstrap transport is available, preseed the provider cache
 
 ### Controller and proxy access
 
-**Control API.** In native TOML and mihomo YAML, a missing, empty or
+**Control API.** In mihomo YAML, omitting `external-controller` or leaving it
+blank disables the API. `localhost:9090` binds to `127.0.0.1:9090` without a
+DNS lookup. A controller port of `0` fails validation.
+
+In native TOML and mihomo YAML, a missing, empty or
 whitespace-only `secret` triggers the `[api-secret-blank]` configuration
 warning when the controller listens outside `127.0.0.0/8` and `[::1]`. This
 includes `0.0.0.0`, `[::]` and YAML `external-controller: ':9090'`, which
@@ -1496,23 +1531,49 @@ The warning alone does not block startup, `check`, `check --offline` or reload
 with unchanged API settings. Opting into `check --strict` makes any
 configuration warning fatal, including this one.
 
-**Proxy ports.** In mihomo YAML, `mixed-port`, `port` and `socks-port` bind to
-`127.0.0.1` whenever `allow-lan` is false or omitted, even with an explicit
-`bind-address`. With `allow-lan: true`, these listeners use `bind-address`
+**Proxy ports.** In mihomo YAML, setting `mixed-port`, `port` or `socks-port`
+to `0` disables just that listener. The daemon still requires at least one
+inbound. These three ports bind to `127.0.0.1` whenever `allow-lan` is false
+or omitted, even with an explicit `bind-address`. With `allow-lan: true`,
+these listeners use `bind-address`
 (default `0.0.0.0` for an omitted address or `'*'`). The switch has no effect
 on the control API. Native TOML proxy listeners keep their explicit `listen`
 addresses.
 
-xudao cannot enforce top-level mihomo `authentication`, `lan-allowed-ips` or
-`lan-disallowed-ips`. With any of these proxy ports configured, an active
-setting fails validation with `[mihomo-inbound-access]`, even on loopback.
-Omitted keys, `null` and `[]` are inactive. Keep the proxy on loopback and
-put the required authentication or IP filtering in front of it before removing
-these settings. The Android VPN loader discards desktop proxy listeners and
-the controller before checking access.
+**Custom listeners.** Mihomo YAML `listeners` accepts up to 64 plain `http`,
+`socks` or `mixed` entries. Each requires `name` (1–128 bytes, unique ignoring
+ASCII case), `type` and an integer `port` from 1 to 65535. An omitted `listen`
+inherits the proxy bind address. **An explicit `listen` must be a literal IP
+and takes precedence even with `allow-lan: false`.** Only `socks` and `mixed`
+accept the boolean `udp` (default `true`). Duplicate address and port pairs,
+TLS options, per-listener routing and unknown fields fail validation with
+`[mihomo-inbound-access]`.
+
+**Proxy access.** Top-level YAML policy applies to all nontransparent proxy
+listeners, including TOML replacements in an overlay. It leaves controller
+authentication and transparent capture unchanged.
+
+- `lan-disallowed-ips` takes precedence over `lan-allowed-ips`. Omit the allow
+  list to permit any source outside the deny list. **`lan-allowed-ips: []`
+  denies all sources.** IPv4-mapped IPv6 addresses are checked as IPv4.
+  `skip-auth-prefixes` exempts admitted sources from authentication only.
+  Each list accepts up to 1024 CIDRs.
+- `authentication` takes a list of credential strings. The first colon separates
+  the username from the passphrase. Custom listeners inherit this list unless
+  `users` supplies a replacement list of credential mappings. `users: []`
+  disables authentication on that listener. Each list accepts up to 256 users.
+  Each field must be 1–255 bytes without control characters. Usernames must
+  be unique and cannot contain a colon.
+- HTTP uses proxy Basic authentication, including for `CONNECT`. SOCKS5 uses
+  RFC 1929 before `CONNECT` or `UDP ASSOCIATE`. Neither protects credentials
+  in transit. Use these listeners only over trusted or protected links.
+
+With an access policy or `udp: false`, at most 64 nontransparent listeners
+can be active. Android VPN imports discard desktop listeners and the controller.
+Private loads that retain a protected proxy listener fail validation.
 
 An invalid reload leaves the running configuration in place. Restart the daemon
-after changing a listen address or the API secret.
+after changing a listen address, API secret, proxy access policy or listener UDP setting.
 [ADR 0042](adr/0042-controller-and-inbound-access.md) · [zh-CN](i18n/zh-CN/config.md)
 
 ### Linux TCP admission
@@ -1627,9 +1688,9 @@ silently picked one name for a shared IP.
 
 **Missing and conflicting names.** A missing name uses `unknown_domain` only
 when conservative three-valued matching cannot prove one target across unseen
-names (`DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, domain `RULE-SET`,
-`GEOSITE`, and `AND`/`OR`/`NOT`). A definite earlier match still wins; otherwise
-the flow falls to `unknown_domain`, or to ordinary rules when it is unset. A
+names (`DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `DOMAIN-WILDCARD`, domain
+`RULE-SET`, `GEOSITE`, and `AND`/`OR`/`NOT`). A definite earlier match wins.
+Otherwise the flow uses `unknown_domain`, or ordinary rules when it is unset. A
 conflict is an accepted HTTP `Host`, TLS SNI, or QUIC SNI name absent from the
 live, untruncated, non-empty DNS set; DNS questions are excluded. The sniff wins
 by default. When `conflicting_metadata` is configured, a conflict suppresses any
@@ -1812,11 +1873,12 @@ covers:
   `external-controller-cors`, `secret`, `profile`, `geodata-mode`,
   `geodata-loader`, `geo-auto-update`, `geo-update-interval`, and `geox-url`;
 - `proxies` and the supported proxy types;
-- `proxy-providers` with local files, HTTP subscription caches, `exclude-type`,
-  and `override.udp`;
+- `proxy-providers` with local files, HTTP subscription caches, inline payloads,
+  `exclude-type`, name prefixes and suffixes, `override.udp` and
+  `override.skip-cert-verify`;
 - `proxy-groups` with `use`, `filter`, `exclude-filter`, `exclude-type`,
   `include-all`, `include-all-proxies`, `include-all-providers`,
-  `empty-fallback`, `default-selected`, and health-check settings;
+  `empty-fallback`, `default-selected`, `hidden`, `disable-udp`, and health-check settings;
 - `rules`, `rule-providers`, and in-place compiled `RULE-SET` matchers;
 - top-level `hosts` with exact names, wildcard and suffix patterns, static
   addresses, and domain aliases (5.2);
@@ -1827,9 +1889,9 @@ covers:
 - `ebpf` as a documented xudao extension (`enable`, `interfaces`, `local_tcp`,
   `udp_socket` (alias `udp-socket`), `tcp_socket` (alias `tcp-socket`),
   `require`, `max_rules`) as described in [section 4.1](#41-ebpf-fast-path).
-- `sniffer` (enable, DNS mapping, HTTP/TLS/QUIC port ranges, skipped domains
-  and the xudao DNS question extension in section 5.3);
-- `listeners` is not implemented and remains an error when non-empty.
+- `sniffer` (enable, DNS mapping, protocol ports and overrides, address and
+  domain exclusions and the xudao DNS question extension in section 5.3);
+- plain `listeners` and [proxy access controls](#controller-and-proxy-access).
 
 Compatibility rules:
 
@@ -1840,11 +1902,13 @@ Compatibility rules:
 - Unsupported rule types are errors unless they can be proven unreachable; do not
   silently ignore an active rule.
 - `xudao:` is the extension namespace for options with no mihomo equivalent.
-- Anchors and aliases are allowed within limits; merge keys are resolved with a
-  documented policy.
-- Duplicate keys are errors.
-- YAML tags are rejected unless explicitly supported.
-- Bound file size, nesting depth, alias count/expansion, and string length.
+- In mihomo configurations and YAML provider documents, `<<: *base` inherits
+  mapping entries before type checking. Explicit keys win. In `<<: [*a, *b]`,
+  `*a` wins on shared keys. A plain quoted `"<<"`, `!!str <<` or an alias used
+  as a key does not merge. Duplicate keys, unsupported tags and invalid merge
+  sources fail loading. Each merge list accepts up to 64 mappings, with at
+  most 32 nested merges. File size, nesting, alias expansion and string
+  lengths remain bounded.
 
 ### Proxy types and transports
 
@@ -1872,7 +1936,7 @@ pins. [Port hopping](#hysteria2-port-hopping) · [Certificate pinning](#hysteria
 `servername`/`sni`, `tls`, and `cipher` are parsed. The WebSocket `Host` header
 is used for the HTTP upgrade and as the TLS SNI fallback when no explicit
 `servername`/`sni` is set. The `server-name` and `server_name` aliases map to
-`servername`. The `allow-insecure` and `allow_insecure` aliases map to
+`servername`. On individual nodes, `allow-insecure` and `allow_insecure` map to
 `skip-cert-verify`, which defaults to `false`. Trojan, ordinary VLESS TLS,
 VMess TLS, and unpinned Hysteria2 honor `true` with a warning. A configured
 Hysteria2 pin and REALITY peer authentication are enforced with either setting.
@@ -1892,10 +1956,11 @@ uses the corresponding `http`, `h2`, and `grpc` tables with the same
 
 ### Routing rules
 
-Supported rule types are `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`,
-`IP-CIDR6`, `SRC-IP-CIDR`, `SRC-IP-CIDR6`, `DST-PORT`, `SRC-PORT`, `IN-PORT`,
-`IN-NAME`, `NETWORK`, `PROCESS-NAME`, `PROCESS-PATH`, `UID`, `MATCH`, `GEOIP`,
-`GEOSITE`, and the logical `AND`/`OR`/`NOT` groups. Logical rules use mihomo's
+Supported rule types are `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`,
+`DOMAIN-WILDCARD`, `IP-CIDR`, `IP-CIDR6`, `SRC-IP-CIDR`, `SRC-IP-CIDR6`,
+`DST-PORT`, `SRC-PORT`, `IN-PORT`, `IN-NAME`, `NETWORK`, `PROCESS-NAME`,
+`PROCESS-PATH`, `UID`, `MATCH`, `GEOIP`, `GEOSITE`, `IP-ASN`, `SRC-IP-ASN`,
+and the logical `AND`/`OR`/`NOT` groups. Logical rules use mihomo's
 parenthesized condition syntax:
 
 ```yaml
@@ -1905,7 +1970,18 @@ rules:
   - MATCH,DIRECT
 ```
 
-Native TOML expresses the same conditions with a `rules` array:
+In mihomo rules, `DOMAIN-WILDCARD,*.example.com,proxy` matches the entire
+hostname, ignoring ASCII case. `*` matches zero or more bytes and `?` matches
+one byte. Both can match dots, so `a.b.example.com` matches this pattern but
+`example.com` does not. Patterns must be 1–253 bytes. Hostnames over 253 bytes
+never match. Omit the target when using this condition inside a logical rule.
+
+Logical rules allow up to 32 levels. A nested condition with multiple operands
+can use `(OR,(DOMAIN,a.test),(DOMAIN,b.test))` or
+`(OR,((DOMAIN,a.test),(DOMAIN,b.test)))`. Keep the outer list parentheses for
+top-level rules and single operands. `NOT` takes exactly one condition.
+
+Native TOML expresses the first `AND` example with a `rules` array:
 
 ```toml
 [[rules]]
@@ -1964,19 +2040,39 @@ supply only the UID for eligible local TCP connections and UDP flows. A
 condition with a missing field evaluates false and the flow continues.
 [Android UID lookup](android-owner-uid.md)
 
+**Autonomous systems.** `IP-ASN,64500,proxy` matches the destination ASN.
+`SRC-IP-ASN,64500,proxy` or `IP-ASN,64500,proxy,src` checks the client IP.
+Native TOML uses `type = "ip-asn"` or `type = "src-ip-asn"` with a numeric
+`value`. Both forms work inside logical rules. Use a number without `AS`.
+
+These rules require a trusted local MMDB v2 file such as GeoLite2-ASN, at most
+64 MiB, named `ASN.mmdb` or `asn.mmdb` in the data directory (`-d`, otherwise
+the configuration directory). xudao compiles the referenced prefixes at load
+time and never downloads the database. Private VPN profiles reject ASN rules.
+Provider refreshes that introduce uncompiled ASN rules fail. Reload the full
+configuration with the database present.
+
+During application routing, a destination `IP-ASN` condition can send the
+hostname to the configured target resolver before proxy selection. This happens
+only when evaluation reaches it without an IP. HTTP/TLS destination rewrites
+do not trigger this lookup. Matching uses the first IPv4 result if available,
+otherwise the first address. Only later conditions can reuse that result.
+A failed lookup stops routing with `[ip-asn-resolve]`. Append `no-resolve`
+(TOML `no_resolve = true`) to match only an IP already available at this
+point. `SRC-IP-ASN` never requests DNS and rejects `no-resolve`.
+
 ### Rule providers
 
-Rule providers are supported in both frontends. `RULE-SET` compiles in place at
-load time, so rule order is preserved and an entire provider becomes one rule.
-`/rules` shows the configured rule, with type `RuleSet` and the provider name as
-payload, rather than its expanded entries:
+Both frontends compile `RULE-SET` in place at load time, preserving rule order.
+For a top-level `domain` or `ipcidr` reference, `/rules` shows one `RuleSet`
+with the provider name as its payload.
 
 ```yaml
 rule-providers:
   ads:
     type: http
     behavior: domain
-    format: yaml # yaml (default) or text
+    format: yaml # yaml (default), text or mrs
     url: https://example.invalid/ads.txt
     path: ./rules/ads.yaml # cache file for HTTP providers
     interval: 3600 # seconds between polls, 0 or absent disables polling
@@ -1997,7 +2093,7 @@ rules:
 [rule-providers.ads]
 type = "http"
 behavior = "domain"
-format = "yaml"                    # yaml (default) or text
+format = "yaml"                    # yaml (default), text or mrs
 url = "https://example.invalid/ads.txt"
 path = "./rules/ads.yaml"          # cache file for HTTP providers
 interval = "1h"                    # seconds or 30s / 5m / 1h
@@ -2015,12 +2111,47 @@ provider = "ads"
 target = "REJECT"
 ```
 
-`behavior` is `domain`, `ipcidr`, or `classical`. Domain entries use suffix
-semantics, may start with `+.` or `.`, and are compiled into one suffix matcher;
-wildcards are rejected. An `ipcidr` provider is compiled into one IP matcher
-whose rule sets `no-resolve`. A `classical` provider expands its individual
-entries in place because classical entries are full rules without a target and
-may not contain `MATCH`; these providers are normally small. `path` is required.
+**Domain matching changed in both TOML and YAML.** In a `domain` provider,
+`example.com` now matches only that exact name. Use `+.example.com` to keep
+matching the name and all its subdomains, or `.example.com` for subdomains
+only. A `*` occupies exactly one whole label, including inside a pattern such
+as `api.*.example.com`. Partial labels such as `api*` and empty labels fail
+validation. Each pattern allows up to 253 bytes and eight wildcard labels.
+The loader accepts at most 131,072 distinct wildcard patterns per provider
+and rejects sets that exceed its memory or matching limits.
+
+In mihomo YAML, `SUB-RULE,(DST-PORT,443),web` evaluates the entries in
+`sub-rules.web` in order only for port 443. A `RULE-SET` entry there keeps
+its condition, target, position and `no-resolve` setting across provider
+updates. If no entry matches, evaluation continues after `SUB-RULE`.
+Using `RULE-SET` as the condition itself or inside `AND`, `OR` or `NOT` fails
+with `[rule-set-condition]`. Sub-rules cannot nest.
+
+`RULE-SET,provider,target` accepts only `no-resolve` as an optional fourth
+field. `domain` and `ipcidr` never trigger DNS on their own. For an IPv4-mapped
+IPv6 destination, `ipcidr` checks the original address first and then its IPv4
+form. Standalone `IP-CIDR` rules still check only the original address.
+
+A `classical` provider expands individual rules in place. Omit their targets
+and `MATCH`. Adding `no-resolve` to the reference restricts destination CIDR,
+`GEOIP` and `IP-ASN` entries to an already available IP. If that provider
+contains `AND`, `OR` or `NOT`, the option fails validation with
+`[rule-set-no-resolve]`.
+
+All three behaviors accept `yaml` (default) and `text`. File and HTTP providers
+also accept `mrs` for `domain` and `ipcidr` only. MRS v1 requires one Zstandard
+frame, at most 32 MiB decoded, with 1–500,000 declared entries and a matching
+behavior. An invalid refresh leaves the previous rules active.
+
+Mihomo YAML HTTP providers require a valid URL. If `path` is omitted or `""`,
+the cache defaults to `rules/<digest>` for rules or `proxies/<digest>` for
+proxies. The filename is the lowercase hexadecimal MD5 of the configured URL
+bytes, including the query string, without normalization or a file extension.
+Whitespace-only paths fail validation. File providers and native TOML still
+require an explicit path. Both derived and explicit HTTP cache paths are
+checked against the main and included configuration files, including symlink
+aliases, before publication.
+
 File providers and Geo databases are inputs: a relative path resolves against
 the data directory passed with `-d` (or the config file's parent when `-d` is
 omitted). For `type: http`, `path` is the cache path. On Linux the packaged
@@ -2094,9 +2225,12 @@ Proxy-provider `path` values follow the same rule: `type: file` resolves against
 the data directory as an input, while `type: http` caches below `/var/lib/xudao`
 when `-d /etc/xudao` is used.
 
-Provider `filter`/`exclude-filter` match node names before the prefix is
-applied. Group filters match the prefixed names and apply only to automatically
-included nodes, never to explicit `proxies`. Members are explicit proxies in
+Provider `filter`/`exclude-filter` match the original node name. The provider
+then adds `override.additional-prefix` and `override.additional-suffix`
+(1024 bytes combined). The final names must avoid `DIRECT`, `REJECT` and
+existing outbound names, ignoring ASCII case. A provider allows up to 100,000
+nodes and 8 MiB of resulting names. Group filters apply to the final names of
+automatically included nodes only. Members are explicit proxies in
 declaration order, then automatic top-level proxy nodes sorted by name, then
 provider nodes in provider order (explicit `use` order, or provider name
 order for automatic inclusion) and node order. Exact duplicate names keep the
@@ -2106,8 +2240,7 @@ fallback fails validation. A missing `default-selected` produces a warning and
 selects the first member. An unknown `use` provider fails validation only when
 `use` is retained, as in ordinary groups and `include-all-proxies` groups.
 `include-all` and `include-all-providers` replace `use`, so unknown names in
-the original list are not checked. A duplicate resulting node name fails
-validation.
+the original list are not checked.
 
 `include-all` adds every usable top-level proxy node (not proxy groups) and
 every proxy provider, replacing `use` with all providers. `include-all-proxies`
@@ -2131,11 +2264,27 @@ document structure and field types, so `port: 70000` fails during `u16`
 deserialization. Exclusion happens before protocol conversion and name-conflict
 checks.
 
-Provider `override.udp` sets the same `udp` field on every included node. It
-does not add UDP support. HTTP stays TCP-only and warns on `udp: true`. SSH
+Provider `override.udp` replaces each included node's `udp` value on load and
+refresh. An explicit `false` keeps the node out of application UDP selection.
+`true` cannot add transport support. HTTP stays TCP-only and warns on `udp: true`. SSH
 stays TCP-only. VLESS follows the flag (XUDP when true, disabled when false).
 TUIC rejects `udp: false` with `[tuic-unsupported-option]`, so leave it true or
-unset. This is a per-provider rewrite, not a global UDP switch.
+unset. The override applies only to that provider.
+
+**Provider TLS and routing.** On load and refresh, only the boolean
+`override.skip-cert-verify` replaces a node's verification setting. Explicit
+`false` restores verification. `true` can weaken ordinary TLS checks but never
+disables Hysteria2 certificate pins or REALITY authentication. In `override`,
+`skip_cert_verify`, `allow-insecure` and `allow_insecure` warn and have no
+effect. Invalid types fail with `[provider-override-invalid]`.
+
+An HTTP provider's `proxy` routes its download. `dialer-proxy` requests a
+chain for member connections. An active provider chain fails before the
+provider is read (`[provider-dialer-proxy]`). Only `override: {dialer-proxy: ''}`
+can clear a valid provider chain. Use it only if members may connect without
+that hop. Unsupported pin, interface or routing-mark requirements in `override`
+fail with `[provider-override-unsupported]`. An individual node requiring an
+unsupported pin, binding or chain is skipped, so references to it can fail.
 
 Group `include-all*`, group and provider `exclude-type`, and provider
 `override.udp` were previously reported under `has unsupported keys` and
@@ -2184,7 +2333,7 @@ without binding listeners. `system` is accepted as a DNS server value. The
 upstreams; `use-system-hosts` reads `/etc/hosts` when enabled.
 
 See [controller and proxy access](#controller-and-proxy-access) for listener
-addresses, API secrets and unsupported inbound controls. `tcp-concurrent`,
+addresses, API secrets and inbound access policy. `tcp-concurrent`,
 `keep-alive-idle`, `keep-alive-interval`, and `unified-delay` drive outbound
 TCP dialing and health-check measurement (5.9). Linux supports an explicit
 [outbound interface](#linux-outbound-interface) with or without TUN capture.
@@ -2359,15 +2508,32 @@ metadata. `global` uses `GLOBAL`;
 targeting `edge` before the final `match`. Without that rule, `DIRECT` fails
 strict DNS.
 
-An explicit `#selector` overrides mode and rules. Rule-selected and strict
-routes keep the same final outbound across address retries and UDP-to-TCP
-retry for that exchange.
+After the last `#`, use at most one selector. A named outbound or nested group
+such as `#edge` overrides mode and rules. `#RULES` requests endpoint routing
+for this server even when `respect_rules` is off. A rule can still select a
+proxy named `RULES`. `#DIRECT` permits a direct exchange only outside strict
+mode. Rule-selected and strict routes keep the same final outbound across
+address retries and UDP-to-TCP retry for that exchange.
 
-With `respect_rules`, xudao routes each usable `system` server from
-`/etc/resolv.conf` separately by its IP, port and UDP transport. Without it,
-plain `system` is direct. `system#edge` always keeps `#edge` on every expanded
-server. Proxy-node resolution and direct-only DNS bootstrap bypass these rules,
-even when their lists contain `system`.
+Separate `key=value` hints with `&`. For example, `#edge&h3=true` selects
+`edge` and leaves HTTP/3 disabled. The resolver ignores hints and warns once
+for `h3` and once for other unsupported parameters, without echoing the
+fragment. Multiple selectors and the TLS options `skip-cert-verify`,
+`insecure`, `allow-insecure` and `no-verify` fail validation.
+
+`system://` and `dhcp://system` are aliases for `system`. Other `dhcp://`
+values fail validation. With `respect_rules` or `system#RULES`, xudao routes
+each usable server from `/etc/resolv.conf` separately by IP, port and UDP
+transport. Otherwise plain `system` uses direct DNS where permitted.
+`system#edge` keeps `#edge` on every expanded server. Proxy-node resolution
+and direct-only DNS bootstrap skip servers tagged with `#RULES`.
+
+When selected, `rcode://<code>` returns a local response with no answer
+records or upstream traffic, even in strict mode. Accepted names are
+`success` (`noerror`), `format_error` (`formerr`), `server_failure` (`servfail`),
+`name_error` (`nxdomain`), `not_implemented` (`notimp`) and `refused`.
+`default-nameserver` and `proxy-server-nameserver` reject fixed responses
+because these lookups need real addresses.
 
 #### DNS bootstrap
 
@@ -2382,11 +2548,14 @@ following TOML and YAML keys take lists of strings (default `[]`):
 | `direct_nameservers`       | `direct-nameserver`       | Resolve `DIRECT` targets only outside strict mode. Not bootstrap. |
 | `fake_ip_filter`           | `fake-ip-filter`          | Select which names receive synthetic answers in fake-IP mode.     |
 
-For example, `default_nameservers = ["9.9.9.9"]` explicitly permits direct
-bootstrap. In strict mode local DNS server bootstrap tries direct plain UDP/TCP
-IP entries or explicit `system` from `default_nameservers`, then
-`proxy_server_nameservers`. Proxied DoQ and DNS over VLESS XUDP need a numeric
-peer, so xudao resolves the DNS server before opening that path. A proxy that
+Local DNS server bootstrap uses `default_nameservers` in order. Strict mode
+also tries `proxy_server_nameservers` afterward. Both modes accept direct
+UDP, TCP or DoT endpoints with literal IP addresses, including `#DIRECT`.
+For DoT the certificate must cover that IP. An explicit `system` expands the
+system resolver list once. Proxied endpoints and DoT hostnames are skipped.
+
+Proxied DoQ and DNS over VLESS XUDP need a numeric peer, so xudao resolves
+the DNS server before opening that path. A proxy that
 accepts a hostname can instead resolve it remotely. Bootstrap answers are cached.
 
 Proxy-node lookups also keep validated positive A and AAAA answers in a separate
@@ -2409,9 +2578,9 @@ required bootstrap fails the lookup.
 
 Outside strict mode, proxy nodes can fall back to direct entries in the regular
 list. If `nameservers` is empty, xudao uses `default_nameservers` or, if that
-list is also empty, `1.1.1.1` and `8.8.8.8`. Without usable direct UDP/TCP IP
-entries in `default_nameservers`, local DNS server bootstrap also defaults to
-those public resolvers.
+list is also empty, `1.1.1.1` and `8.8.8.8`. Local DNS server bootstrap uses
+those public defaults only when `default_nameservers` is absent or empty.
+If a nonempty list has no usable server or all attempts fail, bootstrap fails.
 
 Native TOML also accepts hyphenated aliases for these keys, `respect_rules` and
 `fake_ip_filter_mode`, and singular forms of the three infrastructure/target
@@ -2434,9 +2603,8 @@ returning the response. All three transports verify certificates with rustls
 using the configured TLS roots or the default webpki roots. Direct upstreams use
 5-second connect/read timeouts and honor `mark` on Linux.
 
-The last `#` selects an outbound or nested group like a rule target. `#DIRECT`
-dials directly only outside strict mode. `REJECT` and unknown selectors fail
-the nameserver attempt.
+For [DNS route selectors](#dns-upstream-routing), `REJECT` and unknown
+selectors fail the nameserver attempt.
 
 Plain UDP accepts both `192.0.2.53#proxy` and `udp://dns.example:5353#proxy`.
 An untagged `udp://` hostname requires `respect_rules`. Otherwise use IP
@@ -2472,6 +2640,36 @@ Resolution behavior:
   `GeoSite.dat`, including `@attribute` filters, while preserving policy order.
   Only outside strict mode can a matched policy fall back to the regular
   nameservers and then the configured fallback list.
+- YAML `nameserver-policy` expands comma-separated keys in order. For example,
+  `geosite:cn,private` applies the prefix to both codes. `rule-set:` also
+  applies to every name in its list.
+  If the same pattern has different server lists after expansion, xudao warns
+  and keeps the first list. Empty patterns fail validation. Limits are 256
+  patterns per key and 4096 total, with at most 65,536 copied server
+  specifications and 64 MiB of copies.
+- Use `rule-set:names` or `rule-set:first,second` in YAML `nameserver-policy`
+  and `fake-ip-filter`, or in native TOML `fake_ip_filter`. Configure
+  `nameserver-policy` in YAML, including YAML loaded through TOML `include`.
+  There is no native `nameserver_policy` table. Provider names are case-sensitive.
+  Both settings together allow 256 distinct [rule providers](#rule-providers),
+  4096 references and 256 KiB of referenced names. Repeated filter references
+  count toward the limits but are matched only once.
+- DNS reuses compiled `domain` sets, including MRS and inline data. A `classical`
+  set can supply `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD` and `DOMAIN-WILDCARD`.
+  In `DOMAIN-WILDCARD`, `*` spans zero or more bytes including dots and `?`
+  matches one byte. For example, `*.example` matches `a.b.example` here.
+  In a `domain` set or a plain `fake-ip-filter` pattern, that star matches
+  exactly one label. Each classical set allows up to 256 keywords and 256
+  wildcard patterns for DNS, with a separate 64 KiB limit for each category.
+- DNS skips non-domain entries with a warning. Missing, unavailable, `ipcidr`
+  or empty sets fail validation, as do sets with no usable domains,
+  `DOMAIN-REGEX`, `GEOSITE`, nested `RULE-SET` or logical conditions.
+- DNS-only file and HTTP providers follow the usual [refresh settings](#provider-refresh).
+  Updates publish DNS and routing rules together. Invalid updates keep the
+  previous snapshot. At startup, an uncached download through a proxy or under
+  strict DNS can fail before any DNS or HTTP request if resolving its hostname
+  depends on a rule set that is still loading. There is no system DNS fallback.
+  Preseed trusted caches or use local providers. A literal IP avoids that lookup.
 - `fake-ip-filter` and `nameserver-policy` share a matcher for the same GeoSite
   code and attribute with each other and with routing. Both support the same
   exact, suffix, keyword, and bounded regex entries.
@@ -2484,16 +2682,28 @@ Resolution behavior:
   first host address, bounded at 64k entries) with a TTL-bounded reverse map.
   `fake_ip_filter_mode` (YAML `fake-ip-filter-mode`) defaults to `blacklist`:
   matches such as `+.lan` use real DNS. With `whitelist` only matches get fake
-  IPs. Real lookups still obey strict DNS. A answers use a 1-second TTL (clamped
+  IPs. In `fake-ip-filter`, each whole-label `*` matches exactly one nonempty
+  label. A bare `*` matches `printer` or `PRINTER.`. `*.example` matches
+  `a.example` but excludes `example` and `a.b.example`. The same rule applies
+  to interior stars such as `time.*.com`. Use `+.example` for the domain and
+  all its subdomains.
+  Real lookups still obey strict DNS. A answers use a 1-second TTL (clamped
   to 1-60). For names eligible for a synthetic A answer, AAAA, HTTPS, and SVCB
   queries return empty NOERROR responses, so clients cannot use real-IP hints
   from those records to bypass the synthetic mapping; such clients also do not
   receive record-based ECH or ALPN parameters from those replies. Other query
   types are forwarded. Filtered names resolve real addresses, and `redir-host`
   behavior is unchanged.
-- A bounded response cache (8192 entries by default) keys on lowercased qname,
-  qtype, qclass, and upstream-list identity. Entries expire with the smallest
-  answer/authority TTL; TTLs are not decremented on cache hits. Fake-IP synthetic
+- Set the response cache capacity with YAML `dns.cache-max-size` (alias
+  `cache-size`) or TOML `dns.cache_max_size` (aliases `cache_size`,
+  `cache-max-size`, `cache-size`). Use one spelling and an integer from 0 to
+  65,536. Omission or `0` selects 4096 entries in mihomo YAML and 8192 in
+  standalone TOML. In a TOML overlay, `0` resets the size to 8192 and omission
+  preserves an existing YAML DNS section's size. The separate proxy-node cache
+  uses the smaller of this capacity and 256.
+- The response cache keys on lowercased qname, qtype, qclass, and upstream-list
+  identity. Entries expire with the smallest answer/authority TTL. Cache hits
+  leave TTLs unchanged. Fake-IP synthetic
   answers are not cached. `cache-algorithm` selects the eviction policy: `lru`
   (the default) or `arc` (Adaptive Replacement Cache). Both policies keep a
   bounded entry count, and eviction never changes TTL expiry or Fake-IP state.
@@ -2561,8 +2771,28 @@ TCP and UDP sniffing apply to bare-IP destinations such as transparent
 captures. Explicit domain targets and fake-IP mappings supply their own
 domains and bypass sniffing.
 
-- `sniffer.enable` turns sniffing on. `sniff.<protocol>.ports` accepts single
-  ports and inclusive ranges such as `8080-8880`.
+- Inspection requires `sniffer.enable` (default `false`), `parse-pure-ip` and a
+  matching port. If the original mihomo YAML enables sniffing and declares HTTP,
+  TLS or QUIC without DNS, omitted `parse-pure-ip` and `override-destination`
+  default to `true`. Explicit values win. Native TOML and sniffers added or
+  first enabled by a TOML overlay default both flags to `false`.
+- Declaring DNS anywhere in the enabled block, including via an overlay, turns
+  off both implied defaults for the whole block. YAML warns if `parse-pure-ip`
+  is omitted. Set it explicitly to `true` to inspect DNS questions.
+- `sniff.<protocol>.ports` accepts single ports and inclusive ranges such as
+  `8080-8880`. In mihomo YAML a
+  declared protocol with omitted ports defaults to 80 for HTTP and 443 for TLS
+  or QUIC. An explicit `ports: []` disables that protocol. Native TOML adds no
+  default ports. An overlay that omits ports keeps inherited lists.
+- With an empty or absent `sniff` map, YAML also accepts the deprecated
+  `sniffing` protocol list. A nonempty `port-whitelist` supplies shared ports.
+  Otherwise protocol defaults apply. A nonempty `sniff` map takes precedence.
+  Native TOML ignores both legacy keys.
+- `skip-src-address` and `skip-dst-address` accept IPv4 and IPv6 addresses or
+  CIDRs. A source or original destination match skips inspection before any
+  payload read for sniffing, including DNS and later QUIC host changes.
+  IPv4 rules also match IPv4-mapped IPv6 addresses. Invalid entries, `geoip:`,
+  `rule-set:` and unknown `skip-` or `skip_` options fail validation.
 - `HTTP` parses the request line and headers up to `CRLFCRLF` (8 KiB maximum)
   and uses the case-insensitive `Host` header; `CONNECT` requests are ignored.
 - `TLS` parses a single TLS record carrying a ClientHello (16 KiB maximum) and
@@ -2578,15 +2808,14 @@ domains and bypass sniffing.
   UDP datagram or length-prefixed TCP frame. Its default port list is empty.
   See the configuration examples, accepted wire forms and privacy behavior.
   [DNS message sniffing](sniff-dns.md)
-- `parse-pure-ip` gates sniffing for bare-IP targets. When disabled, only the
-  real-IP-to-domain map can supply a domain.
 - `force-dns-mapping: true` gives a known real-IP-to-domain mapping precedence
   over sniffing; when no mapping exists the sniffer still runs. When false, the
   mapping is only used if sniffing produced no usable domain.
-- Sniffed domains feed rule matching and connection tracking.
-  `override-destination: true` replaces the HTTP or TLS dial target with the
-  sniffed domain. QUIC keeps the original IP for dialing. DNS preserves
-  the resolver IP and port on both transports.
+- Sniffed domains feed rule matching and connection tracking. For HTTP and TLS,
+  `override-destination: true` uses that domain for dialing. An explicit
+  `sniff.<protocol>.override-destination` of `true` or `false` takes precedence
+  over the global flag. QUIC keeps the original IP and warns
+  on an explicit QUIC override of `true`. DNS always keeps the resolver IP and port.
 - `skip-domain` supports exact names, `+.suffix` (suffix and the suffix root),
   `*.suffix`, and generic `*`/`?` wildcards. A skipped sniff result is ignored,
   exactly as if sniffing had found nothing.
@@ -2594,12 +2823,14 @@ domains and bypass sniffing.
   forwards the ClientHello or HTTP request unchanged. A timeout or parse
   failure falls back to normal routing.
 
-The mixed inbound also accepts plain HTTP forward-proxy requests in absolute
-form (`GET http://host[:port]/... HTTP/1.1`). The default port is 80. The
-request head and body are relayed unchanged, so the origin receives the
-absolute-form request that RFC 9112 requires servers to accept. TLS still uses
-`CONNECT`; an `https://` absolute URI is rejected with `400 Bad Request` rather
-than being forwarded in clear text.
+HTTP and mixed inbounds accept absolute-form requests such as
+`GET http://host[:port]/... HTTP/1.1` (default port 80). With an access policy,
+including authentication exemptions, or when the request carries proxy
+credentials, xudao strips `Proxy-Authorization` and hop-by-hop headers and
+forwards one request per connection. The body requires a single `Content-Length`
+of at most 1 MiB. `Transfer-Encoding` and `Expect` are rejected. Other plain
+HTTP requests pass through unchanged. Use `CONNECT` for TLS. An absolute
+`https://` URI returns `400 Bad Request`.
 
 ### 5.4 UDP relay
 
@@ -2647,17 +2878,15 @@ At debug level, `[udp-quic-no-reply]` and `[udp-quic-stall]` report the known
 domain, transport, inbound type and outbound, available byte counters, and the
 retry decision. They never include payload or credentials. For an automatic
 route, the observer still updates `udpQuality` and path health. With
-[`adaptive_quic`](#adaptive-quic-fallback), a matching explicit Hysteria2 route
-can also feed the per-host fallback cache. The event still does not retire,
-migrate or replay the session. An explicit proxy at UDP/443 stays diagnostic
-only and does not grant a retry or change `udpQuality`. Explicit `DIRECT` and
-isolated paths are excluded.
+[`adaptive_quic`](#adaptive-quic-fallback), matching explicit Hysteria2 and
+VLESS XUDP routes can also feed the per-host fallback cache. On explicit proxy
+routes these events never trigger a retry, retire, migrate or replay the session,
+or change `udpQuality`. Explicit `DIRECT` and isolated paths are excluded.
 
-SOCKS-enabled inbounds (mixed or SOCKS-only) also accept `UDP ASSOCIATE`
-(command 0x03). At startup every inbound that enables `socks` binds one UDP
-relay socket on the same listen address and port as its TCP listener; HTTP-only
-inbounds do not bind UDP and keep rejecting SOCKS handshakes. The TCP control
-connection stays open for the association lifetime and is closed with the
+SOCKS-enabled inbounds accept `UDP ASSOCIATE` (command 0x03) and bind a UDP
+relay socket on the TCP listener's address and port. A custom `udp: false`
+disables both, even without authentication. HTTP-only listeners never bind UDP.
+The TCP control connection stays open for the association lifetime and closes with the
 association when it ends, when the client closes it, or after 60 seconds
 without a datagram in either direction. The relay parses the RFC 1928 UDP
 header (`RSV`, `FRAG`, `ATYP`, address, port) and drops fragmented datagrams
@@ -2895,7 +3124,8 @@ and flow retention.
 An invalid reload keeps the previous snapshot and logs the error. The daemon
 rejects changes to `max_tcp_connections` and the following settings until restart.
 
-- the set, names, listen addresses, or protocols of non-transparent inbounds;
+- the set, names, listen addresses, protocols, UDP settings or
+  [access policy](#controller-and-proxy-access) of non-transparent inbounds
 - the set, names, listen addresses, or `block_quic` of transparent inbounds;
 - any `tun` change;
 - any `[ebpf]` change (`enable`, `interfaces`, `local_tcp`, `udp_socket`,
@@ -2940,10 +3170,11 @@ inbound cannot distinguish REDIRECT from TPROXY.
 `GET /group` and `GET /group/` return `{"proxies":[...]}` with one object per
 active group. `GET /group/<name>` and `GET /group/<name>/` match group names
 exactly, except for the case-insensitive `GLOBAL` alias. A missing group or
-a standalone outbound returns 404. `GET /proxies/<name>` returns one proxy or group. Group objects include
-`type`, `now`, `all`, `alive`, `delay`, `history`, and `icon`; group delay and
-history reflect the currently selected member because the engine stores health
-per outbound. `GET /proxies/<name>/delay` probes the selected route and returns
+a standalone outbound returns 404. `GET /proxies/<name>` returns one proxy or
+group. Group objects include `type`, `now`, `all`, `alive`, `delay`, `history`,
+`hidden`, `udp`, and an optional `icon`. Group delay and history reflect the selected
+member because the engine stores health per outbound.
+`GET /proxies/<name>/delay` probes the selected route and returns
 `{"delay":<ms>}` or 504 on failure. `GET /group/<name>/delay` returns a
 name-to-delay map and reports failed or untested members as `0`. Dashboard
 probes share the 16-probe concurrency limit with scheduled health checks.
@@ -2960,8 +3191,10 @@ or `expected` values and raw queries longer than 8 KiB return 400.
   omitted `expected` accepts any 2xx status.
 
 `GET /providers/proxies/<name>` and `GET /providers/rules/<name>` return the
-same metadata as the list endpoints. PUT on either URL waits for the named
-update and returns 204 on success. `GET /providers/proxies/<name>/healthcheck`
+same metadata as the list endpoints. GET and PUT prefer exact provider names,
+then the first ASCII case-insensitive match in sorted name order. PUT returns
+204 after a successful update. For `vehicleType: Inline` it returns 204 without
+changing data. `GET /providers/proxies/<name>/healthcheck`
 waits for an explicit check of the provider's nodes. Enabled schedules also
 probe nodes outside any group. Lazy schedules start on first use. A group can
 reuse compatible provider results as described in section 4. [Live provider updates](provider-live-updates.md)
@@ -2994,21 +3227,21 @@ of the engine and survive reloads.
 | `setupFailures`      | Transient setup transport error or UDP negotiation refusal                              |
 | `unansweredInitials` | QUIC Initial retry deadline expired without a reply, even if the session stayed open    |
 | `quicStalls`         | Suspected [post-reply stall](#54-udp-relay), at most once per session                   |
-| `relayFailures`      | Transient send or receive error before or after the first reply, including send timeout |
+| `relayFailures`      | Transient I/O error, send timeout or XUDP peer error before or after the first reply    |
 
 A single session can record a reply, a stall and a relay error, so the totals
 do not count unique connections. They are independent of Linux `udpQueues`
 and cannot prove packet loss or HTTP progress inside QUIC.
 
-All `/connections` snapshots also include a top-level `quicFallback` object. It
-reports `enabled`, `activeCooldowns`, `maxRemainingMs`, `quicStalls`,
-`unansweredInitials` and `suppressedInitials`. `enabled` reflects
-[`adaptive_quic`](#adaptive-quic-fallback). `activeCooldowns` counts keys
+All `/connections` snapshots also include a top-level `quicFallback` object.
+`enabled` reflects [`adaptive_quic`](#adaptive-quic-fallback). `activeCooldowns` counts keys
 currently cooling and `maxRemainingMs` is the longest remaining cooldown, or `0`.
-`quicStalls` and `unansweredInitials` count every eligible failed session by its
-first detected reason, including during an active cooldown. `suppressedInitials`
-counts each suppressed admission, not retransmitted Initials within a held
-admission, and does not extend cooldowns.
+`quicStalls`, `unansweredInitials` and `xudpPeerErrors` count each eligible
+failed session by its first detected reason, including during an active cooldown.
+`xudpPeerErrors` counts only explicit XUDP peer errors after a successful
+Initial send and before the first reply. `suppressedInitials` counts each
+suppressed admission once, excludes retransmissions within a held admission
+and does not extend cooldowns.
 These values belong to the current snapshot and reset on reload. The object
 carries no host identifiers.
 
@@ -3126,10 +3359,34 @@ proxy by name if there are no groups, or `DIRECT` if neither exists. Valid
 choices survive reload. The Linux CLI can restore them on restart with
 [`profile.store-selected`](cli-profile.md#group-selection).
 
+Only routing rules can target the generated selector, using uppercase `GLOBAL`.
+Group members, fallback targets and provider download routes still require
+configured targets. Explicit names remain ASCII case-insensitive. Defaults,
+pins and UDP restrictions still apply. Filtering or skipping a node whose final
+name matches `GLOBAL` ignoring ASCII case, including any provider prefix and
+suffix, fails validation with `[implicit-global-conflict]` even if unused.
+When a rule targets literal `GLOBAL`, live provider updates cannot switch it
+between a configured target and the generated selector.
+
 Group listings, including `/group` and the group entries of `/proxies`, use
 the group order declared in TOML or YAML. An explicitly configured `GLOBAL`
 keeps its declared position; the runtime-only `GLOBAL` is listed last. This
 ordering is presentational and does not change the default route.
+
+Set `hidden = true` in a native TOML proxy group or `hidden: true` in a mihomo
+YAML proxy group to let dashboards that support the flag hide the group. The
+boolean defaults to `false`. Group objects in `GET /group`, `GET /group/{name}`,
+`GET /proxies` and `GET /proxies/{name}` always report `hidden`. The runtime-only
+`GLOBAL` reports `false`. A configured `GLOBAL` group uses its own setting.
+Hidden groups keep their API entries and order. The flag leaves nested group
+references, `GLOBAL.all`, member selection and routing unchanged.
+
+Group and proxy lists and details also report `udp` independently of `hidden`.
+For outbounds, including proxy-provider members, `udp` is true only when the
+transport supports UDP and the node has not explicitly disabled it. A disabled
+group reports `false`. Other groups follow the current member through nested
+selections, except `LoadBalance`, which reports only its own UDP setting.
+The field does not guarantee that a particular UDP flow can connect.
 
 `GET /group` lists both configured and runtime groups. `GET /group/GLOBAL`
 returns the group or `404` if `GLOBAL` is a standalone outbound.

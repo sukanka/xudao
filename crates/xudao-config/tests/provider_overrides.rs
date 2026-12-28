@@ -88,6 +88,14 @@ fn override_udp_replaces_each_declared_udp_value() {
         VlessUdpMode::Disabled
     );
     assert_eq!(http_udp_warnings(&forced_off), 0);
+    assert!(forced_on.config.isolated_udp_disabled.is_empty());
+    assert_eq!(
+        forced_off.config.isolated_udp_disabled,
+        ["off", "plain", "on", "vlessoff", "vlesson", "web"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    );
 
     let inherited = load("additional-prefix: 'x-'");
     assert_eq!(
@@ -108,6 +116,13 @@ fn override_udp_replaces_each_declared_udp_value() {
     assert_eq!(
         vless_udp(&inherited.config, "x-vlessoff"),
         VlessUdpMode::Disabled
+    );
+    assert_eq!(
+        inherited.config.isolated_udp_disabled,
+        ["x-off", "x-vlessoff"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
     );
 }
 
@@ -266,6 +281,10 @@ fn provider_update_reapplies_override_udp_and_exclude_type() {
     let loaded = load_from_path(&path).expect("initial providers");
     assert_eq!(loaded.config.groups["g"].members, ["p-keep", "peer"]);
     assert!(!loaded.config.outbounds.contains_key("p-old"));
+    assert_eq!(
+        loaded.config.isolated_udp_disabled,
+        ["p-keep"].into_iter().map(str::to_owned).collect()
+    );
 
     write(
         dir.path(),
@@ -293,4 +312,66 @@ fn provider_update_reapplies_override_udp_and_exclude_type() {
     assert!(!updated.outbounds.contains_key("p-new"));
     assert_eq!(vless_udp(&updated, "p-vlessb"), VlessUdpMode::Disabled);
     assert_eq!(updated.outbounds["peer"], loaded.config.outbounds["peer"]);
+    assert_eq!(
+        updated.isolated_udp_disabled,
+        ["p-keep2", "p-vlessb"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        "old provider flags must be replaced without touching unrelated names"
+    );
+
+    // An invalid refreshed body must leave the prior flags untouched.
+    write(dir.path(), "p.yaml", "proxies: [");
+    let invalid = loaded
+        .config
+        .prepare_provider_update(&loaded.config.rules, ProviderSource::Proxy, "p", None)
+        .is_err();
+    assert!(invalid, "invalid provider body must be rejected");
+    assert_eq!(
+        loaded.config.isolated_udp_disabled,
+        ["p-keep"].into_iter().map(str::to_owned).collect()
+    );
+}
+
+#[test]
+fn explicit_udp_off_preserves_case_and_overlay_true_clears_previous_false() {
+    let dir = tempfile::tempdir().expect("directory");
+    write(
+        dir.path(),
+        "case.yaml",
+        "mixed-port: 7890\nproxies:\n  - {name: MiXeD, type: socks5, server: 127.0.0.1, port: 1081, udp: false}\n  - {name: Other, type: socks5, server: 127.0.0.1, port: 1082, udp: true}\nrules: ['MATCH,MiXeD']\n",
+    );
+    let loaded = load_from_path(&dir.path().join("case.yaml")).expect("case profile");
+    assert_eq!(
+        loaded.config.isolated_udp_disabled,
+        ["MiXeD"].into_iter().map(str::to_owned).collect()
+    );
+
+    write(
+        dir.path(),
+        "overlay.yaml",
+        "mixed-port: 7890\nproxies: [{name: edge, type: socks5, server: 127.0.0.1, port: 1081, udp: false}]\nrules: ['MATCH,edge']\n",
+    );
+    write(
+        dir.path(),
+        "overlay.toml",
+        "version = 1\ninclude = 'overlay.yaml'\n[outbounds.edge]\ntype = 'socks5'\nserver = '127.0.0.1'\nport = 1081\n",
+    );
+    let replaced = load_from_path(&dir.path().join("overlay.toml")).expect("omitted native udp");
+    assert!(
+        replaced.config.isolated_udp_disabled.is_empty(),
+        "omitted overlay udp must clear the earlier explicit false"
+    );
+
+    write(
+        dir.path(),
+        "overlay.toml",
+        "version = 1\ninclude = 'overlay.yaml'\n[outbounds.edge]\ntype = 'socks5'\nserver = '127.0.0.1'\nport = 1081\nudp = false\n",
+    );
+    let kept = load_from_path(&dir.path().join("overlay.toml")).expect("native udp false");
+    assert_eq!(
+        kept.config.isolated_udp_disabled,
+        ["edge"].into_iter().map(str::to_owned).collect()
+    );
 }

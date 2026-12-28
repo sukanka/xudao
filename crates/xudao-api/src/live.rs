@@ -276,6 +276,7 @@ impl Snapshot {
                         quic_stalls: quic_fallback.quic_stalls,
                         unanswered_initials: quic_fallback.unanswered_initials,
                         suppressed_initials: quic_fallback.suppressed_initials,
+                        xudp_peer_errors: quic_fallback.xudp_peer_errors,
                     },
                     #[cfg(target_os = "linux")]
                     tcp_admission: {
@@ -478,6 +479,7 @@ struct QuicFallbackJson {
     quic_stalls: u64,
     unanswered_initials: u64,
     suppressed_initials: u64,
+    xudp_peer_errors: u64,
 }
 
 #[derive(Serialize)]

@@ -116,6 +116,7 @@ async fn connections_websocket_streams_live_snapshots() {
             "quicStalls": 0,
             "unansweredInitials": 0,
             "suppressedInitials": 0,
+            "xudpPeerErrors": 0,
         })
     );
     assert_eq!(

@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use http::header::{HeaderMap, HeaderName, HeaderValue};
+use md5::{Digest, Md5};
 use url::Url;
 use xudao_common::subscription::{ProviderDownload, parse_subscription_userinfo};
 
@@ -125,6 +126,63 @@ pub(crate) fn resolve_http_cache_path(
         }
     }
     Ok(resolve_path(base, path))
+}
+
+/// Directory used for a mihomo HTTP provider cache without an explicit path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HttpCacheKind {
+    Proxy,
+    Rule,
+}
+
+impl HttpCacheKind {
+    fn directory(self) -> &'static str {
+        match self {
+            Self::Proxy => "proxies",
+            Self::Rule => "rules",
+        }
+    }
+
+    fn provider_label(self) -> &'static str {
+        match self {
+            Self::Proxy => "proxy provider",
+            Self::Rule => "rule provider",
+        }
+    }
+}
+
+/// mihomo's default cache path for an HTTP provider: the raw URL bytes are
+/// hashed with lowercase MD5 and placed below `proxies/` or `rules/` with no
+/// extension. The URL itself never becomes part of the path.
+pub(crate) fn default_http_cache_relative(kind: HttpCacheKind, url: &str) -> PathBuf {
+    Path::new(kind.directory()).join(hex::encode(Md5::digest(url.as_bytes())))
+}
+
+/// Resolve an HTTP provider cache path. An omitted or exactly empty path uses
+/// mihomo's default, while whitespace-only paths remain invalid. Explicit
+/// paths keep the existing state-directory and traversal rules.
+pub(crate) fn http_provider_cache_path(
+    base: Option<&Path>,
+    kind: HttpCacheKind,
+    path: Option<&str>,
+    url: Option<&str>,
+    name: &str,
+) -> Result<PathBuf, ConfigError> {
+    let url = url.ok_or_else(|| {
+        ConfigError::Invalid(format!("{} `{name}` is missing url", kind.provider_label()))
+    })?;
+    validate_http_url(url, kind.provider_label(), name)?;
+    let relative = match path {
+        None | Some("") => default_http_cache_relative(kind, url),
+        Some(value) if value.trim().is_empty() => {
+            return Err(ConfigError::Invalid(format!(
+                "{} `{name}` path must not be empty",
+                kind.provider_label()
+            )));
+        }
+        Some(value) => PathBuf::from(value),
+    };
+    resolve_http_cache_path(base, &relative)
 }
 
 /// Confine a relative cache path below the state directory, resolving `.` and
@@ -535,6 +593,57 @@ mod tests {
             resolve_http_cache_path(Some(Path::new("/etc/xudao/")), Path::new("ads.yaml"))
                 .expect("resolve"),
             PathBuf::from("/var/lib/xudao/ads.yaml")
+        );
+    }
+
+    #[test]
+    fn derives_mihomo_default_http_cache_paths() {
+        let url = "https://example.invalid/feed.yaml?x=1";
+        assert_eq!(
+            default_http_cache_relative(HttpCacheKind::Proxy, url),
+            PathBuf::from("proxies/be4f0bdb7a46e06ccb7b0e21c3aa9710")
+        );
+        let rule =
+            default_http_cache_relative(HttpCacheKind::Rule, "https://example.invalid/rules.yaml");
+        assert_eq!(
+            rule,
+            PathBuf::from("rules/5d606798ff54efae1f162b68771c8268")
+        );
+        assert_eq!(rule.extension(), None);
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            resolve_http_cache_path(Some(Path::new("/etc/xudao")), &rule).expect("resolve"),
+            PathBuf::from("/var/lib/xudao/rules/5d606798ff54efae1f162b68771c8268")
+        );
+    }
+
+    #[test]
+    fn http_provider_cache_path_prefers_explicit_and_rejects_blank_paths() {
+        let base = Path::new("/var/lib/xudao");
+        let url = "https://example.invalid/feed";
+        assert_eq!(
+            http_provider_cache_path(
+                Some(base),
+                HttpCacheKind::Proxy,
+                Some("custom.yaml"),
+                Some(url),
+                "feed"
+            )
+            .expect("explicit"),
+            PathBuf::from("/var/lib/xudao/custom.yaml")
+        );
+        assert!(
+            http_provider_cache_path(
+                Some(base),
+                HttpCacheKind::Proxy,
+                Some("   "),
+                Some(url),
+                "feed"
+            )
+            .is_err()
+        );
+        assert!(
+            http_provider_cache_path(Some(base), HttpCacheKind::Proxy, None, None, "feed").is_err()
         );
     }
 

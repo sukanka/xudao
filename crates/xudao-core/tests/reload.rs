@@ -334,6 +334,25 @@ async fn topology_changes_require_a_restart() {
             );
         }
 
+        let mut policy = test_config();
+        policy
+            .set_inbound_access(
+                "mixed",
+                &["127.0.0.1/32"],
+                &[],
+                &[],
+                &[("user", "pass")],
+                true,
+            )
+            .expect("policy");
+        let error = server
+            .reload(policy)
+            .expect_err("changing live access policy must await reauth");
+        assert!(
+            error.to_string().contains("inbound access policy"),
+            "unexpected error: {error}"
+        );
+
         // None of the rejected reloads changed the live listener.
         assert_eq!(mixed_address(&server), proxy);
         let mut client = TcpStream::connect(proxy).await.expect("old listener");
@@ -523,4 +542,28 @@ async fn query_a(server: SocketAddr, name: &str) -> IpAddr {
         RData::A(address) => IpAddr::V4(address.0),
         other => panic!("expected an A answer, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn unchanged_inbound_access_policy_reloads() {
+    timeout(Duration::from_secs(20), async {
+        let mut config = test_config();
+        config
+            .set_inbound_access(
+                "mixed",
+                &["127.0.0.1/32"],
+                &[],
+                &[],
+                &[("user", "pass")],
+                true,
+            )
+            .expect("policy");
+        let engine = Arc::new(Engine::new(config.clone()).expect("engine"));
+        let mut server = Arc::clone(&engine).start().await.expect("server");
+        server
+            .reload(config)
+            .expect("an unchanged access policy must reload");
+    })
+    .await
+    .expect("test timed out");
 }

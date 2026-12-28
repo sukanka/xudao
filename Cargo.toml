@@ -18,7 +18,7 @@ exclude = ["third_party/rsteria2"]
 resolver = "3"
 
 [workspace.package]
-version = "0.2.18"
+version = "0.2.19"
 edition = "2024"
 license = "GPL-3.0-only"
 rust-version = "1.88"
@@ -49,6 +49,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 indexmap = { version = "2", features = ["serde"] }
 ipnet = "2"
 libc = "0.2"
+maxminddb = { version = "0.35", default-features = false }
 md-5 = "0.11"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rand = "0.8"
@@ -67,6 +68,7 @@ rustls = { version = "0.23", default-features = false, features = [
     "std",
     "tls12",
 ] }
+saphyr-parser = "0.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
@@ -101,3 +103,4 @@ uuid = "1"
 webpki-roots = "1"
 x509-parser = { version = "0.18", default-features = false }
 zeroize = "1"
+zstd = { version = "0.13", default-features = false }

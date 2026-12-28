@@ -11,6 +11,17 @@ use crate::tracker::TrackedConnection;
 #[cfg(target_os = "linux")]
 use crate::tracker::{DomainMetadata, DomainSource, DomainStatus};
 
+/// Why rule policy evaluation paused before a decision.
+enum PolicyBreak {
+    Process,
+    Resolve(usize),
+}
+
+struct PolicyState<'a> {
+    skipped: &'a mut bool,
+    admission: Option<&'a Selections>,
+}
+
 // SOCKS can carry an IP in a domain field. Recognize the same literals as
 // the dialer before checking fake-IP mappings or accepting an explicit name.
 #[cfg(target_os = "linux")]
@@ -103,6 +114,7 @@ impl EngineState {
         &self,
         lookup: &Lookup,
         network: Network,
+        source: IpAddr,
     ) -> Option<Vec<SniffProtocol>> {
         let sniffer = self.sniffer.as_ref()?;
         if lookup.flow.host.is_some() {
@@ -116,7 +128,12 @@ impl EngineState {
                 _ => {}
             }
         }
-        sniffer.protocols_for_port(lookup.flow.target.port, network)
+        sniffer.protocols_for_port(
+            lookup.flow.target.port,
+            network,
+            source,
+            lookup.flow.original_ip,
+        )
     }
 
     /// A different QUIC connection can reuse a suppressed real-IP tuple. Only
@@ -126,9 +143,11 @@ impl EngineState {
         target: &Target,
         host: &str,
         packet: &[u8],
+        source: IpAddr,
     ) -> Option<(Lookup, Sniffed)> {
         let sniffer = self.sniffer.as_ref()?;
-        let protocols = sniffer.protocols_for_port(target.port, Network::Udp)?;
+        let protocols =
+            sniffer.protocols_for_port(target.port, Network::Udp, source, target.ip())?;
         let found = sniff::sniff_udp(packet, &protocols)?;
         if found.protocol != SniffProtocol::Quic
             || found.domain == host
@@ -136,9 +155,10 @@ impl EngineState {
         {
             return None;
         }
-        // Only consult fresh DNS evidence for a candidate new admission.
+        // Bare retries and excluded destinations stop before this lookup.
+        // Only an accepted SNI needs fresh DNS evidence for the new admission.
         let lookup = self.lookup_target(target.clone()).ok()?;
-        self.sniff_protocols(&lookup, Network::Udp)?;
+        self.sniff_protocols(&lookup, Network::Udp, source)?;
         Some((lookup, found))
     }
 
@@ -146,8 +166,9 @@ impl EngineState {
         &self,
         lookup: &Lookup,
         stream: &mut dyn xudao_proxy::PeekableStream,
+        source: IpAddr,
     ) -> Option<Sniffed> {
-        let protocols = self.sniff_protocols(lookup, Network::Tcp)?;
+        let protocols = self.sniff_protocols(lookup, Network::Tcp, source)?;
         sniff::sniff_stream(stream, &protocols, sniff::DEFAULT_TIMEOUT).await
     }
 
@@ -251,32 +272,100 @@ impl EngineState {
         if self.process_resolution == FindProcessMode::Always {
             self.enrich_process(meta, network).await;
         }
+        let udp_admission = (network == Network::Udp && self.has_udp_disabled)
+            .then(|| self.group_selection.load_full());
+        let mut skipped_any = false;
+        let mut policy_state = PolicyState {
+            skipped: &mut skipped_any,
+            admission: udp_admission.as_deref(),
+        };
         let policy = if mode == Mode::Rule {
             let mut defer = self.process_resolution == FindProcessMode::Strict
                 && meta.process.is_none()
                 && meta.client_remote.is_some();
+            let mut ordered = xudao_rules::OrderedMatch {
+                allow_ip: true,
+                // Always and Off already ran or skipped process lookup before
+                // admission; only strict deferral may request it later.
+                process_ready: !defer,
+                ..xudao_rules::OrderedMatch::default()
+            };
             loop {
                 #[cfg(target_os = "linux")]
-                let result = self.domain_policy(&mut lookup, meta, network, defer);
+                let result = self.domain_policy(
+                    &mut lookup,
+                    meta,
+                    network,
+                    defer,
+                    &mut ordered,
+                    &mut policy_state,
+                );
                 #[cfg(not(target_os = "linux"))]
-                let result = self.ordinary_policy(&lookup, meta, network, defer);
+                let result = self.ordinary_policy(
+                    &lookup,
+                    meta,
+                    network,
+                    defer,
+                    &mut ordered,
+                    &mut policy_state,
+                );
                 match result {
                     Continue(policy) => break policy,
-                    Break(()) => {
+                    Break(PolicyBreak::Process) => {
                         self.enrich_process(meta, network).await;
                         defer = false;
+                        ordered.process_ready = true;
+                        ordered.start = 0;
+                    }
+                    Break(PolicyBreak::Resolve(index)) => {
+                        let host = lookup.flow.host.clone();
+                        let Some(address) =
+                            self.resolve_rule_ip(host.as_deref().unwrap_or("")).await?
+                        else {
+                            return Err(ProxyError::Protocol(
+                                "destination resolution failed for IP-ASN rule [ip-asn-resolve]"
+                                    .into(),
+                            ));
+                        };
+                        ordered.memo = Some(address);
+                        ordered.start = index;
+                        ordered.allow_ip = false;
                     }
                 }
             }
         } else {
             None
         };
+        if policy.is_none() && *policy_state.skipped {
+            // Matched targets were all ineligible for this UDP flow. Do not
+            // manufacture a DIRECT policy when no explicit rule remains.
+            return Err(ProxyError::Protocol(
+                "no eligible rule remained after skipping UDP-disabled targets".to_string(),
+            ));
+        }
         let mut flow = lookup.flow;
         if lookup.rewrite
             && let Some(host) = &flow.host
         {
             flow.target = Target::new(TargetHost::Domain(host.clone()), flow.target.port)?;
         }
+        // Filtering used this exact snapshot. Hold the selector-write fence
+        // through the synchronous dispatch and reject a different revision, so
+        // planning cannot pick a choice no admitted revision allowed.
+        let admission_guard = match udp_admission.as_ref() {
+            Some(admitted) => {
+                let guard = self.generation_active.read().map_err(|_| {
+                    ProxyError::Protocol("UDP selection fence is poisoned".to_string())
+                })?;
+                if !Arc::ptr_eq(admitted, &self.group_selection.load_full()) {
+                    return Err(ProxyError::Protocol(
+                        "UDP selection changed during admission".to_string(),
+                    ));
+                }
+                Some(guard)
+            }
+            None => None,
+        };
         let route = self
             .resolve_policy(mode, &flow.target, network, policy)
             .inspect_err(|error| {
@@ -290,7 +379,26 @@ impl EngineState {
                     );
                 }
             })?;
+        drop(admission_guard);
         Ok((flow, route))
+    }
+
+    /// Resolve one application destination through the normal target policy.
+    async fn resolve_rule_ip(&self, host: &str) -> Result<Option<IpAddr>, ProxyError> {
+        let addresses = self
+            .resolver
+            .resolve_proxy_target(host)
+            .await
+            .map_err(|_| {
+                ProxyError::Protocol(
+                    "destination resolution failed for IP-ASN rule [ip-asn-resolve]".into(),
+                )
+            })?;
+        Ok(addresses
+            .iter()
+            .copied()
+            .find(IpAddr::is_ipv4)
+            .or_else(|| addresses.first().copied()))
     }
 
     fn ordinary_policy<'a>(
@@ -299,15 +407,66 @@ impl EngineState {
         meta: &ConnectionMeta,
         network: Network,
         defer: bool,
-    ) -> ControlFlow<(), Option<(&'a str, String)>> {
+        ordered: &mut xudao_rules::OrderedMatch,
+        policy: &mut PolicyState<'_>,
+    ) -> ControlFlow<PolicyBreak, Option<(&'a str, String)>> {
         let flow = &lookup.flow;
         let mut tuple = rule_flow(&flow.target, flow.host.as_deref(), meta, network);
         // Ordinary HTTP/TLS overrides match the same domain-only tuple as the dialer.
         if lookup.rewrite {
             tuple.dst_ip = None;
         }
-        let matched = if defer {
-            self.rules.match_until_process(&tuple).map_break(|_| ())?
+        if lookup.rewrite {
+            ordered.allow_ip = false;
+        }
+        let skip_udp = policy.admission.is_some();
+        let matched = if self.rules.needs_lazy_ip() {
+            let step = if skip_udp {
+                let (step, filtered) =
+                    self.rules
+                        .route_ordered_filtered(&tuple, ordered, |target| {
+                            policy
+                                .admission
+                                .is_some_and(|selected| self.udp_subtree_eligible(target, selected))
+                        });
+                *policy.skipped |= filtered;
+                step
+            } else {
+                self.rules.route_ordered(&tuple, ordered)
+            };
+            match step {
+                xudao_rules::RouteStep::Matched(rule) => Some(rule),
+                xudao_rules::RouteStep::NoMatch => None,
+                xudao_rules::RouteStep::NeedsProcess { .. } => {
+                    return Break(PolicyBreak::Process);
+                }
+                xudao_rules::RouteStep::NeedsIp { index } => {
+                    return Break(PolicyBreak::Resolve(index));
+                }
+            }
+        } else if defer {
+            if skip_udp {
+                let (result, filtered) =
+                    self.rules.match_until_process_filtered(&tuple, |target| {
+                        policy
+                            .admission
+                            .is_some_and(|selected| self.udp_subtree_eligible(target, selected))
+                    });
+                *policy.skipped |= filtered;
+                result.map_break(|_| PolicyBreak::Process)?
+            } else {
+                self.rules
+                    .match_until_process(&tuple)
+                    .map_break(|_| PolicyBreak::Process)?
+            }
+        } else if skip_udp {
+            let (result, filtered) = self.rules.route_with_rule_filtered(&tuple, |target| {
+                policy
+                    .admission
+                    .is_some_and(|selected| self.udp_subtree_eligible(target, selected))
+            });
+            *policy.skipped |= filtered;
+            result.map(|(_, rule)| rule)
         } else {
             self.rules.route_with_rule(&tuple).map(|(_, rule)| rule)
         };
@@ -321,7 +480,9 @@ impl EngineState {
         meta: &ConnectionMeta,
         network: Network,
         defer: bool,
-    ) -> ControlFlow<(), Option<(&'a str, String)>> {
+        ordered: &mut xudao_rules::OrderedMatch,
+        policy: &mut PolicyState<'_>,
+    ) -> ControlFlow<PolicyBreak, Option<(&'a str, String)>> {
         let flow = &mut lookup.flow;
         let config = &self.config.routing;
         let unknown = config
@@ -348,17 +509,57 @@ impl EngineState {
                 .as_deref()
                 .map(|name| (name, "AmbiguousDomain"))
                 .or(unknown),
-            _ => return self.ordinary_policy(lookup, meta, network, defer),
+            _ => {
+                return self.ordinary_policy(lookup, meta, network, defer, ordered, policy);
+            }
         };
         let tuple = rule_flow(&flow.target, None, meta, network);
-        let decision = match &lookup.dns {
-            DomainCandidates::Ambiguous {
-                names,
-                overflow: false,
-            } if flow.domain.status == DomainStatus::Ambiguous && !config.strict => {
-                self.rules.match_domain_candidates(&tuple, names, defer)?
+        let skip_udp = policy.admission.is_some();
+        let decision = if skip_udp {
+            match &lookup.dns {
+                DomainCandidates::Ambiguous {
+                    names,
+                    overflow: false,
+                } if flow.domain.status == DomainStatus::Ambiguous && !config.strict => {
+                    let (decision, filtered) = self.rules.match_domain_candidates_filtered(
+                        &tuple,
+                        names,
+                        defer,
+                        |target| {
+                            policy
+                                .admission
+                                .is_some_and(|selected| self.udp_subtree_eligible(target, selected))
+                        },
+                    );
+                    *policy.skipped |= filtered;
+                    decision.map_break(|_| PolicyBreak::Process)?
+                }
+                _ => {
+                    let (decision, filtered) =
+                        self.rules
+                            .match_unknown_domain_filtered(&tuple, defer, |target| {
+                                policy.admission.is_some_and(|selected| {
+                                    self.udp_subtree_eligible(target, selected)
+                                })
+                            });
+                    *policy.skipped |= filtered;
+                    decision.map_break(|_| PolicyBreak::Process)?
+                }
             }
-            _ => self.rules.match_unknown_domain(&tuple, defer)?,
+        } else {
+            match &lookup.dns {
+                DomainCandidates::Ambiguous {
+                    names,
+                    overflow: false,
+                } if flow.domain.status == DomainStatus::Ambiguous && !config.strict => self
+                    .rules
+                    .match_domain_candidates(&tuple, names, defer)
+                    .map_break(|_| PolicyBreak::Process)?,
+                _ => self
+                    .rules
+                    .match_unknown_domain(&tuple, defer)
+                    .map_break(|_| PolicyBreak::Process)?,
+            }
         };
         let policy = match decision {
             DomainDecision::Certain(rule) => (rule.target(), describe_rule(rule)),
@@ -370,7 +571,7 @@ impl EngineState {
                     flow.host = None;
                 }
                 let Some((name, reason)) = fallback else {
-                    return self.ordinary_policy(lookup, meta, network, defer);
+                    return self.ordinary_policy(lookup, meta, network, defer, ordered, policy);
                 };
                 return Continue(Some((name, reason.into())));
             }

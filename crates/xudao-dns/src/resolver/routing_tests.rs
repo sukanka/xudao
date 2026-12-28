@@ -585,3 +585,398 @@ async fn strict_socket_policy_failures_are_terminal_during_selection_and_dial() 
         assert_eq!(dialer.calls(), calls);
     }
 }
+
+/// Answer exactly one length-prefixed DNS query over an accepted DoT stream.
+async fn answer_one_dot_query(
+    mut stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    answer: [u8; 4],
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut length = [0u8; 2];
+    stream.read_exact(&mut length).await.unwrap();
+    let mut query = vec![0u8; usize::from(u16::from_be_bytes(length))];
+    stream.read_exact(&mut query).await.unwrap();
+    let response = support::response_bytes(&query, answer);
+    stream
+        .write_all(&(response.len() as u16).to_be_bytes())
+        .await
+        .unwrap();
+    stream.write_all(&response).await.unwrap();
+    stream.flush().await.unwrap();
+}
+
+fn bootstrap_options(strict: bool, default_nameservers: Vec<String>) -> ResolverOptions {
+    let mut options = if strict {
+        let dialer = RecordingDialer::new("leaf");
+        let mut options = strict_options(&dialer);
+        options.nameservers = vec!["127.0.0.1#pool".into()];
+        options
+    } else {
+        ResolverOptions::new(["127.0.0.1:53"])
+    };
+    options.default_nameservers = default_nameservers;
+    options.connect_timeout = Duration::from_secs(1);
+    options.read_timeout = Duration::from_secs(1);
+    options
+}
+
+#[tokio::test]
+async fn literal_ip_dot_default_nameserver_bootstraps_over_verified_tls() {
+    const BOOTSTRAP_ANSWER: [u8; 4] = [192, 0, 2, 90];
+    for strict in [false, true] {
+        let (server_config, client) = support::tls_pair(&["127.0.0.1"], b"dot");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let stream = support::accept_tls(listener, server_config).await;
+            answer_one_dot_query(stream, BOOTSTRAP_ANSWER).await;
+        });
+
+        let mut options =
+            bootstrap_options(strict, vec![format!("tls://127.0.0.1:{}", address.port())]);
+        options.tls_config = Some(client);
+        let resolver = Resolver::new(options).unwrap();
+
+        let servers = resolver.bootstrap.servers();
+        assert_eq!(servers.len(), 1, "strict={strict}");
+        assert!(matches!(servers[0].kind, NameserverKind::Tls { .. }));
+        assert!(
+            !servers
+                .iter()
+                .any(|server| matches!(server.kind, NameserverKind::Udp(_)))
+        );
+        assert_eq!(
+            resolver.bootstrap_host("bootstrap.test").await.unwrap(),
+            [IpAddr::from(BOOTSTRAP_ANSWER)]
+        );
+        peer.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn hostname_dot_default_nameserver_never_widens_to_public_plain_udp() {
+    for strict in [false, true] {
+        let options = bootstrap_options(strict, vec!["tls://dns.bootstrap.test".into()]);
+        let resolver = Resolver::new(options).unwrap();
+        assert!(
+            resolver.bootstrap.servers().is_empty(),
+            "an explicit hostname DoT set must not add public plain UDP (strict={strict})"
+        );
+        assert_eq!(
+            resolver
+                .bootstrap_host("lookup.test")
+                .await
+                .unwrap_err()
+                .code(),
+            "E_DNS_POLICY"
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_literal_dot_bootstrap_never_falls_back_to_public_udp() {
+    // The peer certificate names a different host, so verification must fail.
+    let (server_config, client) = support::tls_pair(&["other.test"], b"dot");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let _ = tokio_rustls::TlsAcceptor::from(server_config)
+            .accept(stream)
+            .await;
+    });
+
+    let mut options = bootstrap_options(false, vec![format!("tls://127.0.0.1:{}", address.port())]);
+    options.tls_config = Some(client);
+    let resolver = Resolver::new(options).unwrap();
+
+    let servers = resolver.bootstrap.servers();
+    assert_eq!(servers.len(), 1);
+    assert!(matches!(servers[0].kind, NameserverKind::Tls { .. }));
+    assert!(
+        !servers
+            .iter()
+            .any(|server| matches!(server.kind, NameserverKind::Udp(_)))
+    );
+    assert!(resolver.bootstrap_host("lookup.test").await.is_err());
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn explicit_system_bootstrap_honours_resolvers_without_duplicates() {
+    for strict in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("resolv.conf");
+        std::fs::write(&path, "nameserver 192.0.2.61\nnameserver 192.0.2.62\n").unwrap();
+        let mut options = bootstrap_options(strict, vec!["system".into(), "system".into()]);
+        options.resolv_conf = Some(path);
+        let resolver = Resolver::new(options).unwrap();
+
+        let servers = resolver.bootstrap.servers();
+        let addresses: Vec<_> = servers
+            .iter()
+            .filter_map(|server| match &server.kind {
+                NameserverKind::Udp(address) => Some(address.ip().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            addresses,
+            vec!["192.0.2.61".to_string(), "192.0.2.62".to_string()],
+            "repeated system entries must not duplicate resolvers (strict={strict})"
+        );
+        assert_eq!(servers.len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn empty_system_bootstrap_fails_closed() {
+    for strict in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("resolv.conf");
+        std::fs::write(&path, "# no usable nameservers\n").unwrap();
+        let mut options = bootstrap_options(strict, vec!["system".into()]);
+        options.resolv_conf = Some(path);
+        let resolver = Resolver::new(options).unwrap();
+        assert!(
+            resolver.bootstrap.servers().is_empty(),
+            "an empty explicit system set must not widen to public plain UDP (strict={strict})"
+        );
+        assert_eq!(
+            resolver
+                .bootstrap_host("lookup.test")
+                .await
+                .unwrap_err()
+                .code(),
+            "E_DNS_POLICY"
+        );
+    }
+}
+
+#[tokio::test]
+async fn explicit_direct_selectors_are_eligible_but_proxy_selectors_are_not() {
+    for strict in [false, true] {
+        let options = bootstrap_options(
+            strict,
+            vec![
+                "udp://192.0.2.71:53#DIRECT".into(),
+                "tcp://192.0.2.72:53#DIRECT".into(),
+                "tls://192.0.2.73#DIRECT".into(),
+                "udp://192.0.2.74:53#pool".into(),
+                "tls://192.0.2.75#pool".into(),
+                // An intentional duplicate retry stays eligible and ordered.
+                "udp://192.0.2.71:53#DIRECT".into(),
+            ],
+        );
+        let resolver = Resolver::new(options).unwrap();
+        let servers = resolver.bootstrap.servers();
+        assert_eq!(servers.len(), 4, "strict={strict}: {servers:?}");
+        assert!(
+            matches!(&servers[0].kind, NameserverKind::Udp(a) if a.ip() == IpAddr::from([192, 0, 2, 71]))
+                && matches!(&servers[3].kind, NameserverKind::Udp(a) if a.ip() == IpAddr::from([192, 0, 2, 71])),
+            "configured duplicate retries must be kept in order"
+        );
+        assert!(
+            servers.iter().all(|server| server.proxy.is_none()),
+            "a proxy selector must not enter the bootstrap set"
+        );
+        assert!(servers.iter().any(|server| matches!(
+            &server.kind,
+            NameserverKind::Udp(address) if address.ip() == IpAddr::from([192, 0, 2, 71])
+        )));
+        assert!(servers.iter().any(|server| matches!(
+            &server.kind,
+            NameserverKind::Tcp(address) if address.ip() == IpAddr::from([192, 0, 2, 72])
+        )));
+        assert!(servers.iter().any(|server| matches!(
+            &server.kind,
+            NameserverKind::Tls { host, .. } if host == "192.0.2.73"
+        )));
+    }
+}
+
+#[tokio::test]
+async fn rcode_upstreams_answer_locally_without_traffic() {
+    for (raw, expected) in [
+        ("rcode://success", ResponseCode::NoError),
+        ("rcode://nxdomain", ResponseCode::NXDomain),
+        ("rcode://name_error", ResponseCode::NXDomain),
+        ("rcode://refused", ResponseCode::Refused),
+        ("rcode://servfail", ResponseCode::ServFail),
+        ("rcode://notimp", ResponseCode::NotImp),
+        ("rcode://formerr", ResponseCode::FormErr),
+    ] {
+        let resolver = Resolver::new(ResolverOptions::new([raw])).unwrap();
+        assert!(matches!(
+            resolver.normal.servers()[0].kind,
+            NameserverKind::Rcode(_)
+        ));
+        let message = resolver
+            .exchange(Name::from_ascii("blocked.test").unwrap(), RecordType::A)
+            .await
+            .unwrap_or_else(|error| panic!("{raw}: {error}"));
+        assert_eq!(message.metadata.response_code, expected, "{raw}");
+        assert!(message.answers.is_empty(), "{raw}");
+        assert_eq!(message.queries.len(), 1, "{raw}");
+    }
+}
+
+#[tokio::test]
+async fn repeated_h3_hints_emit_only_the_h3_warning() {
+    for order in [
+        [
+            "rcode://success#h3=true&h3=true",
+            "rcode://refused#h3=false&h3=true",
+        ],
+        [
+            "rcode://refused#h3=false&h3=true",
+            "rcode://success#h3=true&h3=true",
+        ],
+    ] {
+        let mut options = ResolverOptions::new(order);
+        options.respect_rules = true;
+        let resolver = Resolver::new(options).unwrap();
+        let warnings = resolver.warnings();
+        assert_eq!(
+            warnings.iter().filter(|w| w.contains("HTTP/3")).count(),
+            1,
+            "one HTTP/3 warning: {warnings:?}"
+        );
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|w| w.contains("unsupported parameters"))
+                .count(),
+            0,
+            "repeated H3 hints must not add the generic warning: {warnings:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn fragment_warning_categories_are_independent_of_order() {
+    for order in [
+        ["rcode://success#other=1", "rcode://refused#h3=true&h3=true"],
+        ["rcode://refused#h3=true&h3=true", "rcode://success#other=1"],
+    ] {
+        let mut options = ResolverOptions::new(order);
+        options.respect_rules = true;
+        let resolver = Resolver::new(options).unwrap();
+        let warnings = resolver.warnings();
+        let h3 = warnings.iter().filter(|w| w.contains("HTTP/3")).count();
+        let other = warnings
+            .iter()
+            .filter(|w| w.contains("unsupported parameters"))
+            .count();
+        assert_eq!(h3, 1, "HTTP/3 category must appear once: {warnings:?}");
+        assert_eq!(other, 1, "other category must appear once: {warnings:?}");
+    }
+}
+
+#[tokio::test]
+async fn fragment_hints_warn_once_without_echoing_private_text() {
+    let mut h3 = ResolverOptions::new(["rcode://success#h3=true"]);
+    h3.respect_rules = true;
+    let warnings = Resolver::new(h3).unwrap().warnings().to_vec();
+    let h3_warning: Vec<_> = warnings
+        .iter()
+        .filter(|warning| warning.contains("HTTP/3"))
+        .collect();
+    assert_eq!(h3_warning.len(), 1);
+    assert!(h3_warning[0].contains("h3"));
+
+    let mut other = ResolverOptions::new(["rcode://success#secret-internal=1"]);
+    other.respect_rules = true;
+    let warnings = Resolver::new(other).unwrap().warnings().to_vec();
+    let generic: Vec<_> = warnings
+        .iter()
+        .filter(|warning| warning.contains("unsupported parameters"))
+        .collect();
+    assert_eq!(generic.len(), 1);
+    assert!(!generic[0].contains("secret-internal"));
+}
+
+#[tokio::test]
+async fn selected_leaf_named_rules_keeps_its_identity() {
+    for strict in [false, true] {
+        let dialer = RecordingDialer::new("RULES");
+        let mut options = if strict {
+            let mut options = strict_options(&dialer);
+            options.nameservers = vec!["udp://dns.test:53#RULES".into()];
+            options
+        } else {
+            let mut options = ResolverOptions::new(["udp://dns.test:53#RULES"]);
+            options.respect_rules = false;
+            options
+        };
+        options.dialer = Some(dialer.clone());
+        let resolver = Resolver::new(options).unwrap();
+        let resolved = if strict {
+            resolver.resolve_proxy_target("client.test").await
+        } else {
+            resolver.resolve("client.test", RecordType::A).await
+        };
+        assert_eq!(resolved.unwrap(), [IpAddr::from(ANSWER)], "strict={strict}");
+        assert_eq!(
+            dialer.calls(),
+            [
+                Call::Select(None, "dns.test".into(), 53, true),
+                Call::Udp("RULES".into(), "dns.test".into(), 53)
+            ],
+            "a leaf named RULES must stay proxied (strict={strict})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn doq_route_keeps_a_leaf_named_rules() {
+    for strict in [false, true] {
+        let dialer = RecordingDialer::new("RULES");
+        let mut options = if strict {
+            let mut options = strict_options(&dialer);
+            options.nameservers = vec!["quic://127.0.0.1:853#RULES".into()];
+            options
+        } else {
+            ResolverOptions::new(["quic://127.0.0.1:853#RULES"])
+        };
+        options.dialer = Some(dialer.clone());
+        let resolver = Resolver::new(options).unwrap();
+        let server = Nameserver::parse("quic://127.0.0.1:853#RULES").unwrap();
+
+        // This is the route `query_doq` receives; it must keep the selected
+        // leaf named RULES instead of turning it into a direct dial.
+        let route = resolver
+            .upstream_route(&server, &server.kind, false)
+            .unwrap();
+        assert!(route.pinned, "strict={strict}");
+        assert_eq!(
+            route.server.proxy.as_deref(),
+            Some("RULES"),
+            "strict={strict}"
+        );
+        assert_eq!(
+            route.server.effective_proxy(),
+            Some("RULES"),
+            "a DoQ leaf named RULES must stay proxied (strict={strict})"
+        );
+        assert!(matches!(
+            dialer.calls().as_slice(),
+            [Call::Select(None, _, 853, true)]
+        ));
+    }
+}
+
+#[test]
+fn rcode_is_rejected_for_infrastructure_nameservers() {
+    // Positive control: this literal endpoint is valid on its own.
+    assert!(Resolver::new(ResolverOptions::new(["udp://127.0.0.1:53#DIRECT"])).is_ok());
+
+    let mut default = ResolverOptions::new(["udp://127.0.0.1:53#DIRECT"]);
+    default.default_nameservers = vec!["rcode://refused".into()];
+    assert!(Resolver::new(default).is_err(), "default-nameserver");
+
+    let mut proxy = ResolverOptions::new(["udp://127.0.0.1:53#DIRECT"]);
+    proxy.proxy_server_nameservers = vec!["rcode://nxdomain".into()];
+    assert!(Resolver::new(proxy).is_err(), "proxy-server-nameserver");
+}

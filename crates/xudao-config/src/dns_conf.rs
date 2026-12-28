@@ -7,7 +7,205 @@ use serde::Deserialize;
 use crate::error::ConfigError;
 use crate::model::{DnsConfig, DnsServerSpec, FakeIpFilterMode};
 
-const KNOWN_SCHEMES: &[&str] = &["udp", "tcp", "https", "tls", "quic"];
+const KNOWN_SCHEMES: &[&str] = &["udp", "tcp", "https", "tls", "quic", "rcode", "dhcp"];
+
+/// Response codes `rcode://` can answer locally.
+const RCODE_NAMES: &[&str] = &[
+    "success",
+    "format_error",
+    "server_failure",
+    "name_error",
+    "not_implemented",
+    "refused",
+    // Accepted spellings from earlier releases and common profile idioms.
+    "noerror",
+    "refused",
+    "nxdomain",
+    "servfail",
+    "notimp",
+    "formerr",
+];
+
+/// Upper bound for a configured DNS answer cache. Larger values are rejected
+/// while loading so a typo or hostile profile cannot request unbounded memory.
+pub(crate) const MAX_DNS_CACHE_SIZE: usize = 65_536;
+
+/// Mihomo defaults an omitted or zero cache size to 4096 entries.
+pub(crate) const MIHOMO_DNS_CACHE_DEFAULT: usize = 4096;
+
+/// Native TOML keeps the resolver's existing 8192-entry default.
+pub(crate) const NATIVE_DNS_CACHE_DEFAULT: usize = 8192;
+
+/// Bound one compound nameserver-policy key before it is split.
+const MAX_NAMESERVER_POLICY_TOKENS_PER_KEY: usize = 256;
+
+/// Bound the total expanded policy patterns to avoid excessive copying.
+const MAX_NAMESERVER_POLICY_EXPANSIONS: usize = 4096;
+
+/// Bound the number of resolver specs copied by policy expansion.
+const MAX_NAMESERVER_POLICY_CLONED_SPECS: usize = 65_536;
+
+/// Bound the resolver-spec bytes copied by policy expansion.
+const MAX_NAMESERVER_POLICY_CLONED_BYTES: usize = 64 * 1024 * 1024;
+
+pub(crate) fn resolve_cache_size(
+    value: Option<i64>,
+    default: usize,
+    field: &str,
+) -> Result<usize, ConfigError> {
+    match value {
+        None | Some(0) => Ok(default),
+        Some(value) if value < 0 => Err(ConfigError::Invalid(format!(
+            "{field}: cache size must be a non-negative integer [dns-cache-size]"
+        ))),
+        Some(value) if value as u64 > MAX_DNS_CACHE_SIZE as u64 => {
+            Err(ConfigError::Invalid(format!(
+                "{field}: cache size {value} exceeds the maximum of {MAX_DNS_CACHE_SIZE} entries [dns-cache-size]"
+            )))
+        }
+        Some(value) => Ok(value as usize),
+    }
+}
+
+/// Split mihomo's comma-separated `nameserver-policy` keys into ordered
+/// patterns. `geosite:` and `rule-set:` keys split only the list after the
+/// prefix, so later tokens keep their prefix. Other keys split the whole key,
+/// matching the reference parser.
+pub(crate) fn expand_nameserver_policy(
+    policy: IndexMap<String, Vec<DnsServerSpec>>,
+    warnings: &mut Vec<String>,
+) -> Result<IndexMap<String, Vec<DnsServerSpec>>, ConfigError> {
+    let mut expanded = IndexMap::with_capacity(policy.len());
+    let mut total = 0usize;
+    let mut cloned_specs = 0usize;
+    let mut cloned_bytes = 0usize;
+    for (raw_key, servers) in policy {
+        let key = raw_key.trim();
+        if key.is_empty() {
+            return Err(ConfigError::Invalid(
+                "dns.nameserver-policy key must not be empty [dns-nameserver-policy-key]".into(),
+            ));
+        }
+        let mut patterns = nameserver_policy_patterns(key)?;
+        total = total
+            .checked_add(patterns.len())
+            .ok_or_else(policy_limit_error)?;
+        if total > MAX_NAMESERVER_POLICY_EXPANSIONS {
+            return Err(ConfigError::Invalid(format!(
+                "dns.nameserver-policy expands to more than {MAX_NAMESERVER_POLICY_EXPANSIONS} patterns [dns-nameserver-policy-limit]"
+            )));
+        }
+        let last = patterns.pop();
+        let (specs_per_clone, bytes_per_clone) = if patterns.is_empty() {
+            (0, 0)
+        } else {
+            nameserver_spec_cost(&servers).ok_or_else(policy_limit_error)?
+        };
+        for pattern in patterns {
+            if let Some(existing) = expanded.get(&pattern) {
+                if existing != &servers {
+                    warnings.push(format!(
+                        "dns.nameserver-policy pattern `{pattern}` appears more than once; keeping the first match"
+                    ));
+                }
+            } else {
+                charge_nameserver_clone(
+                    specs_per_clone,
+                    bytes_per_clone,
+                    &mut cloned_specs,
+                    &mut cloned_bytes,
+                )?;
+                expanded.insert(pattern, servers.clone());
+            }
+        }
+        if let Some(pattern) = last {
+            if let Some(existing) = expanded.get(&pattern) {
+                if existing != &servers {
+                    warnings.push(format!(
+                        "dns.nameserver-policy pattern `{pattern}` appears more than once; keeping the first match"
+                    ));
+                }
+            } else {
+                expanded.insert(pattern, servers);
+            }
+        }
+    }
+    Ok(expanded)
+}
+
+fn nameserver_policy_patterns(key: &str) -> Result<Vec<String>, ConfigError> {
+    if let Some(rest) = strip_policy_prefix(key, "geosite:") {
+        return split_policy_patterns(rest, "geosite:");
+    }
+    if let Some(rest) = strip_policy_prefix(key, "rule-set:") {
+        return split_policy_patterns(rest, "rule-set:");
+    }
+    split_policy_patterns(key, "")
+}
+
+fn strip_policy_prefix<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    value
+        .get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &value[prefix.len()..])
+}
+
+fn split_policy_patterns(value: &str, prefix: &str) -> Result<Vec<String>, ConfigError> {
+    let mut patterns = Vec::new();
+    for token in value.split(',') {
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(ConfigError::Invalid(
+                "dns.nameserver-policy contains an empty pattern [dns-nameserver-policy-key]"
+                    .into(),
+            ));
+        }
+        patterns.push(format!("{prefix}{token}"));
+        if patterns.len() > MAX_NAMESERVER_POLICY_TOKENS_PER_KEY {
+            return Err(ConfigError::Invalid(format!(
+                "dns.nameserver-policy key expands to more than {MAX_NAMESERVER_POLICY_TOKENS_PER_KEY} patterns [dns-nameserver-policy-limit]"
+            )));
+        }
+    }
+    Ok(patterns)
+}
+
+fn nameserver_spec_cost(servers: &[DnsServerSpec]) -> Option<(usize, usize)> {
+    let bytes = servers.iter().try_fold(0usize, |total, server| {
+        total
+            .checked_add(std::mem::size_of::<DnsServerSpec>())?
+            .checked_add(server.value.len())?
+            .checked_add(server.proxy.as_ref().map_or(0, String::len))
+    })?;
+    Some((servers.len(), bytes))
+}
+
+fn charge_nameserver_clone(
+    specs: usize,
+    bytes: usize,
+    cloned_specs: &mut usize,
+    cloned_bytes: &mut usize,
+) -> Result<(), ConfigError> {
+    *cloned_specs = (*cloned_specs)
+        .checked_add(specs)
+        .ok_or_else(policy_limit_error)?;
+    *cloned_bytes = (*cloned_bytes)
+        .checked_add(bytes)
+        .ok_or_else(policy_limit_error)?;
+    if *cloned_specs > MAX_NAMESERVER_POLICY_CLONED_SPECS
+        || *cloned_bytes > MAX_NAMESERVER_POLICY_CLONED_BYTES
+    {
+        return Err(policy_limit_error());
+    }
+    Ok(())
+}
+
+fn policy_limit_error() -> ConfigError {
+    ConfigError::Invalid(
+        "dns.nameserver-policy expansion exceeds the DNS resolver limit [dns-nameserver-policy-limit]"
+            .into(),
+    )
+}
 
 impl DnsConfig {
     /// Check the effective settings before routed provider bootstrap can use them.
@@ -48,9 +246,21 @@ pub(crate) fn parse_servers(
 }
 
 pub(crate) fn parse_server(raw: &str, field: &str) -> Result<DnsServerSpec, ConfigError> {
-    let spec = DnsServerSpec::parse(raw);
+    let mut spec = DnsServerSpec::parse(raw);
     validate_value(&spec.value, field)?;
+    // Every frontend and the downstream system-resolver sweep compare the
+    // stored value, so spell the aliases as the canonical `system`.
+    if is_system_alias(&spec.value) {
+        spec.value = "system".to_string();
+    }
     Ok(spec)
+}
+
+/// `system`, `system://` and the reference's `dhcp://system` are one upstream.
+fn is_system_alias(value: &str) -> bool {
+    value.eq_ignore_ascii_case("system")
+        || value.eq_ignore_ascii_case("system://")
+        || value.eq_ignore_ascii_case("dhcp://system")
 }
 
 /// A `hosts` entry: an IP address, a list of IP addresses, or a domain alias.
@@ -173,7 +383,7 @@ fn validate_value(value: &str, field: &str) -> Result<(), ConfigError> {
             "{field}: DNS server must not be empty"
         )));
     }
-    if value.eq_ignore_ascii_case("system") {
+    if is_system_alias(value) {
         return Ok(());
     }
 
@@ -181,8 +391,25 @@ fn validate_value(value: &str, field: &str) -> Result<(), ConfigError> {
         let scheme = scheme.to_ascii_lowercase();
         if !KNOWN_SCHEMES.contains(&scheme.as_str()) {
             return Err(ConfigError::Invalid(format!(
-                "{field}: DNS server uses an unsupported scheme; expected udp, tcp, https, tls, or quic"
+                "{field}: DNS server uses an unsupported scheme; expected udp, tcp, https, tls, quic, rcode, or dhcp://system"
             )));
+        }
+        if scheme == "dhcp" {
+            return Err(ConfigError::Invalid(format!(
+                "{field}: DNS server dhcp:// address is unsupported; only dhcp://system is accepted"
+            )));
+        }
+        if scheme == "rcode" {
+            return if RCODE_NAMES
+                .iter()
+                .any(|known| rest.trim().eq_ignore_ascii_case(known))
+            {
+                Ok(())
+            } else {
+                Err(ConfigError::Invalid(format!(
+                    "{field}: DNS server has an unsupported response code; expected success, refused, nxdomain, name_error, servfail, notimp, or formerr"
+                )))
+            };
         }
         if rest.trim().is_empty() || rest.starts_with('/') {
             return Err(ConfigError::Invalid(format!(
@@ -217,6 +444,12 @@ mod tests {
             "https://1.1.1.1/dns-query",
             "tls://dns.example",
             "quic://dns.example:853",
+            "system://",
+            "rcode://success",
+            "rcode://refused",
+            "rcode://nxdomain",
+            "rcode://name_error",
+            "rcode://servfail",
         ] {
             assert!(parse_server(value, "dns.nameserver").is_ok(), "{value}");
         }
@@ -228,6 +461,26 @@ mod tests {
         assert!(parse_server("dns.example", "dns.nameserver").is_err());
         assert!(parse_server("https://", "dns.nameserver").is_err());
         assert!(parse_server("", "dns.nameserver").is_err());
+        assert!(parse_server("rcode://bogus", "dns.nameserver").is_err());
+    }
+
+    #[test]
+    fn normalizes_system_aliases_and_rcode_names() {
+        for (raw, expected) in [("system://", "system"), ("dhcp://system", "system")] {
+            let spec = parse_server(raw, "dns.nameserver").expect(raw);
+            assert_eq!(spec.value, expected, "{raw}");
+        }
+        for raw in [
+            "rcode://success",
+            "rcode://format_error",
+            "rcode://server_failure",
+            "rcode://name_error",
+            "rcode://not_implemented",
+            "rcode://refused",
+        ] {
+            assert!(parse_server(raw, "dns.nameserver").is_ok(), "{raw}");
+        }
+        assert!(parse_server("dhcp://eth0", "dns.nameserver").is_err());
     }
 
     #[test]
@@ -303,5 +556,178 @@ mod tests {
         )]);
         let error = parse_hosts(mixed_values, "dns.hosts").expect_err("mixed alias and IP");
         assert!(error.to_string().contains("invalid IP address"), "{error}");
+    }
+
+    #[test]
+    fn resolves_cache_size_defaults_and_bounds() {
+        assert_eq!(
+            resolve_cache_size(None, MIHOMO_DNS_CACHE_DEFAULT, "dns.cache-max-size")
+                .expect("default"),
+            MIHOMO_DNS_CACHE_DEFAULT
+        );
+        assert_eq!(
+            resolve_cache_size(Some(0), NATIVE_DNS_CACHE_DEFAULT, "dns.cache_max_size")
+                .expect("zero default"),
+            NATIVE_DNS_CACHE_DEFAULT
+        );
+        assert_eq!(
+            resolve_cache_size(Some(8192), MIHOMO_DNS_CACHE_DEFAULT, "dns.cache-max-size")
+                .expect("configured"),
+            8192
+        );
+        assert_eq!(
+            resolve_cache_size(
+                Some(MAX_DNS_CACHE_SIZE as i64),
+                MIHOMO_DNS_CACHE_DEFAULT,
+                "dns.cache-max-size"
+            )
+            .expect("maximum"),
+            MAX_DNS_CACHE_SIZE
+        );
+
+        for value in [-1, MAX_DNS_CACHE_SIZE as i64 + 1] {
+            let error =
+                resolve_cache_size(Some(value), MIHOMO_DNS_CACHE_DEFAULT, "dns.cache-max-size")
+                    .expect_err("invalid cache size");
+            assert!(error.to_string().contains("[dns-cache-size]"), "{error}");
+        }
+    }
+
+    fn policy(entries: &[(&str, &[&str])]) -> IndexMap<String, Vec<DnsServerSpec>> {
+        entries
+            .iter()
+            .map(|(key, servers)| {
+                (
+                    (*key).to_string(),
+                    servers
+                        .iter()
+                        .map(|server| DnsServerSpec::parse(server))
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn expands_geosite_and_mixed_nameserver_policy_keys_in_order() {
+        let expanded = expand_nameserver_policy(
+            policy(&[
+                ("geosite:cn,private,apple", &["223.5.5.5"]),
+                ("www.baidu.com,+.google.cn", &["114.114.114.114"]),
+                ("time.*.example", &["1.1.1.1"]),
+                ("Rule-Set:Global,Dns", &["192.0.2.1"]),
+            ]),
+            &mut Vec::new(),
+        )
+        .expect("expand policy");
+        assert_eq!(
+            expanded.keys().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "geosite:cn",
+                "geosite:private",
+                "geosite:apple",
+                "www.baidu.com",
+                "+.google.cn",
+                "time.*.example",
+                "rule-set:Global",
+                "rule-set:Dns"
+            ]
+        );
+        assert_eq!(expanded["geosite:private"][0].value, "223.5.5.5");
+        assert_eq!(expanded["+.google.cn"][0].value, "114.114.114.114");
+    }
+
+    #[test]
+    fn normalizes_compound_prefix_case() {
+        let expanded = expand_nameserver_policy(
+            policy(&[
+                ("GeoSite:CN,Private", &["223.5.5.5"]),
+                ("Rule-Set:Global,Dns", &["1.1.1.1"]),
+            ]),
+            &mut Vec::new(),
+        )
+        .expect("expand policy");
+        assert_eq!(
+            expanded.keys().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "geosite:CN",
+                "geosite:Private",
+                "rule-set:Global",
+                "rule-set:Dns"
+            ]
+        );
+    }
+
+    #[test]
+    fn keeps_first_nameserver_policy_match_and_warns_on_conflict() {
+        let mut warnings = Vec::new();
+        let expanded = expand_nameserver_policy(
+            policy(&[("a.test,b.test", &["1.1.1.1"]), ("b.test", &["8.8.8.8"])]),
+            &mut warnings,
+        )
+        .expect("expand policy");
+        assert_eq!(expanded["b.test"][0].value, "1.1.1.1");
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("b.test"), "{}", warnings[0]);
+        assert!(warnings[0].contains("first match"), "{}", warnings[0]);
+        assert!(!warnings[0].contains("8.8.8.8"), "{}", warnings[0]);
+    }
+
+    #[test]
+    fn rejects_empty_and_oversized_nameserver_policy_expansions() {
+        let error =
+            expand_nameserver_policy(policy(&[("a.test,,b.test", &["1.1.1.1"])]), &mut Vec::new())
+                .expect_err("empty pattern");
+        assert!(error.to_string().contains("empty pattern"), "{error}");
+
+        let mut too_many = IndexMap::new();
+        too_many.insert(
+            (0..=MAX_NAMESERVER_POLICY_TOKENS_PER_KEY)
+                .map(|index| format!("g{index}.test"))
+                .collect::<Vec<_>>()
+                .join(","),
+            vec![DnsServerSpec::parse("1.1.1.1")],
+        );
+        let error = expand_nameserver_policy(too_many, &mut Vec::new())
+            .expect_err("per-key expansion limit");
+        assert!(
+            error.to_string().contains("[dns-nameserver-policy-limit]"),
+            "{error}"
+        );
+
+        let mut global = IndexMap::new();
+        for key in 0..17 {
+            let patterns = (0..MAX_NAMESERVER_POLICY_TOKENS_PER_KEY)
+                .map(|index| format!("g{key}.{index}.test"))
+                .collect::<Vec<_>>()
+                .join(",");
+            global.insert(patterns, vec![DnsServerSpec::parse("1.1.1.1")]);
+        }
+        let error =
+            expand_nameserver_policy(global, &mut Vec::new()).expect_err("global expansion limit");
+        assert!(
+            error.to_string().contains("[dns-nameserver-policy-limit]"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn bounds_aggregate_cloned_resolver_specs_and_bytes() {
+        let mut specs = MAX_NAMESERVER_POLICY_CLONED_SPECS;
+        let mut bytes = 0;
+        assert!(charge_nameserver_clone(1, 0, &mut specs, &mut bytes).is_err());
+
+        let mut specs = 0;
+        let mut bytes = MAX_NAMESERVER_POLICY_CLONED_BYTES;
+        assert!(charge_nameserver_clone(0, 1, &mut specs, &mut bytes).is_err());
+
+        let mut specs = usize::MAX;
+        let mut bytes = 0;
+        assert!(charge_nameserver_clone(1, 0, &mut specs, &mut bytes).is_err());
+
+        let mut specs = 0;
+        let mut bytes = 0;
+        charge_nameserver_clone(1, 1, &mut specs, &mut bytes).expect("within limit");
+        assert_eq!((specs, bytes), (1, 1));
     }
 }

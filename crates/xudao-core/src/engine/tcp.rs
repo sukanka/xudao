@@ -729,6 +729,7 @@ rules: ['MATCH,auto']
                 filter: None,
                 exclude_filter: None,
                 additional_prefix: None,
+                additional_suffix: None,
                 health_check: xudao_config::HealthCheckConfig {
                     enabled: true,
                     lazy: Some(true),

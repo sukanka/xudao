@@ -1,16 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use indexmap::{IndexMap, IndexSet};
 use ipnet::IpNet;
 use serde::Deserialize;
 use xudao_common::vless::VlessUdpMode;
-use xudao_rules::Rule;
+use xudao_rules::{Rule, RuleParseError};
 
-use crate::dns_conf::{HostsValue, parse_fake_ip_filter_mode, parse_hosts, parse_servers};
+use crate::dns_conf::{
+    HostsValue, MIHOMO_DNS_CACHE_DEFAULT, NATIVE_DNS_CACHE_DEFAULT, expand_nameserver_policy,
+    parse_fake_ip_filter_mode, parse_hosts, parse_servers, resolve_cache_size,
+};
 use crate::error::ConfigError;
-use crate::fetch::{resolve_http_cache_path, resolve_path};
+use crate::fetch::{HttpCacheKind, http_provider_cache_path, resolve_path};
 use crate::filter::CompiledFilter;
 use crate::hysteria2::{Hysteria2PortHopping, Hysteria2Scalar};
 use crate::model::{
@@ -24,9 +27,12 @@ use crate::model::{
 use crate::native;
 use crate::provider_files::ProviderFiles;
 use crate::provider_update::AutoMemberUsage;
-use crate::providers::{ProviderSet, RuleProviderInput, normalize_headers, warn_provider_interval};
+use crate::providers::{
+    ProviderSet, RuleProviderInput, normalize_headers, resolve_dns_rule_sets,
+    warn_provider_interval,
+};
 use crate::smux::SmuxInput;
-use crate::sniffer::{SnifferInput, convert_sniffer};
+use crate::sniffer::{Frontend, SnifferInput, convert_sniffer};
 #[cfg(feature = "ssh")]
 use crate::ssh::{SshInput, invalid_ssh};
 use crate::stream_transport::{
@@ -36,10 +42,17 @@ use crate::vless;
 use crate::{BuildResult, MAX_CONFIG_BYTES, warn_extra};
 
 const MAX_PROVIDER_PROXIES: usize = 100_000;
+const MAX_PROVIDER_OVERRIDE_BYTES: usize = 1024;
 
 /// Upper bound on rules compiled from `SUB-RULE` blocks. Every guarded entry
 /// repeats its parent condition, so the expansion is bounded before it is built.
-const MAX_SUB_RULE_RULES: usize = 100_000;
+pub(crate) const MAX_SUB_RULE_RULES: usize = 100_000;
+/// Bounds for mapped access policy inputs.
+const MAX_ACCESS_USERS: usize = 256;
+const MAX_ACCESS_CIDRS: usize = 1024;
+const MAX_CUSTOM_LISTENERS: usize = 64;
+const MAX_MAPPED_INBOUNDS: usize = 64;
+const MAX_ACCESS_TEXT: usize = 4096;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -60,6 +73,8 @@ struct MihomoConfig {
     lan_allowed_ips: serde_yaml_ng::Value,
     #[serde(default)]
     lan_disallowed_ips: serde_yaml_ng::Value,
+    #[serde(default)]
+    skip_auth_prefixes: serde_yaml_ng::Value,
     #[serde(default)]
     mode: Option<String>,
     #[serde(default)]
@@ -186,11 +201,15 @@ pub(crate) struct MihomoGroup {
     timeout: Option<u64>,
     #[serde(default)]
     icon: Option<String>,
+    #[serde(default)]
+    hidden: bool,
+    #[serde(default, alias = "disable_udp")]
+    disable_udp: bool,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct MihomoProxyProvider {
     #[serde(rename = "type")]
@@ -213,6 +232,12 @@ struct MihomoProxyProvider {
     health_check: Option<MihomoHealthCheck>,
     #[serde(default)]
     proxy: Option<String>,
+    // Chains every member through another outbound; distinct from `proxy`,
+    // which selects how the subscription itself is downloaded.
+    #[serde(default)]
+    dialer_proxy: Option<serde_yaml_ng::Value>,
+    #[serde(default)]
+    payload: Option<Vec<MihomoProxy>>,
     #[serde(default, rename = "override")]
     override_config: Option<MihomoProviderOverride>,
     #[serde(flatten)]
@@ -225,7 +250,16 @@ struct MihomoProviderOverride {
     #[serde(default)]
     additional_prefix: Option<String>,
     #[serde(default)]
+    additional_suffix: Option<String>,
+    #[serde(default)]
     udp: Option<bool>,
+    // Kept untyped so a malformed value fails with a stable message that never
+    // echoes the configured text. Only the reference spelling is recognized;
+    // insecure variants stay warned and never weaken verification.
+    #[serde(default)]
+    skip_cert_verify: Option<serde_yaml_ng::Value>,
+    #[serde(default)]
+    dialer_proxy: Option<serde_yaml_ng::Value>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -419,6 +453,8 @@ struct MihomoDns {
     prefer_h3: Option<bool>,
     #[serde(default)]
     cache_algorithm: Option<String>,
+    #[serde(default, alias = "cache-size")]
+    cache_max_size: Option<i64>,
     #[serde(default)]
     fallback_filter: Option<serde_yaml_ng::Value>,
     #[serde(flatten)]
@@ -646,11 +682,24 @@ impl MihomoConfig {
     }
 
     fn overlay_dns(&mut self, dns: native::NativeDns) {
+        if self.dns.is_none() && !dns.has_values() {
+            return;
+        }
         // An existing YAML dns section defaults to enabled. A native section
         // without a YAML counterpart retains the native disabled default.
         let yaml = self.dns.get_or_insert_with(|| MihomoDns {
             enable: Some(false),
+            // A section synthesized only for native overlay fields follows the
+            // native default unless the overlay sets a size explicitly.
+            cache_max_size: Some(NATIVE_DNS_CACHE_DEFAULT as i64),
             ..MihomoDns::default()
+        });
+        let native_cache_max_size = dns.cache_max_size.map(|value| {
+            if value == 0 {
+                NATIVE_DNS_CACHE_DEFAULT as i64
+            } else {
+                value
+            }
         });
         yaml.enable = dns.enable.or(yaml.enable);
         yaml.strict = dns.strict.unwrap_or(yaml.strict);
@@ -665,6 +714,7 @@ impl MihomoConfig {
         yaml.use_hosts = dns.use_hosts.or(yaml.use_hosts);
         yaml.use_system_hosts = dns.use_system_hosts.or(yaml.use_system_hosts);
         yaml.cache_algorithm = dns.cache_algorithm.or(yaml.cache_algorithm.take());
+        yaml.cache_max_size = native_cache_max_size.or(yaml.cache_max_size.take());
         if let Some(servers) = dns.nameservers {
             yaml.nameserver = servers;
         }
@@ -739,6 +789,8 @@ impl MihomoConfig {
                 interval: group.interval_secs,
                 tolerance: group.tolerance_ms,
                 max_failed_times: group.max_failed_times,
+                hidden: group.hidden,
+                disable_udp: group.disable_udp,
                 ..MihomoGroup::default()
             }));
         self.rule_providers.extend(native::convert_rule_providers(
@@ -765,13 +817,12 @@ pub(crate) fn parse_with_files(
     base: Option<&Path>,
     files: &mut ProviderFiles<'_>,
 ) -> Result<(BuildResult, Vec<MihomoGroup>), ConfigError> {
-    let mut raw: MihomoConfig = serde_yaml_ng::from_str(text).map_err(|error| match overlay {
+    let mut raw: MihomoConfig = crate::yaml::load(text).map_err(|error| match overlay {
         Some(overlay) => ConfigError::Invalid(format!(
-            "failed to parse included YAML config {}{} [config-parse]",
-            overlay.include_path.display(),
-            crate::error::yaml_location(&error)
+            "failed to parse included YAML config {}: {error} [config-parse]",
+            overlay.include_path.display()
         )),
-        None => ConfigError::Yaml(error),
+        None => error.into_config_error(),
     })?;
     let mut warnings = Vec::new();
     let yaml_names = raw.proxy_groups.iter().map(|group| &group.name);
@@ -824,18 +875,19 @@ pub(crate) fn parse_with_files(
     // Check every effective declaration before opening even the first provider.
     let proxies = raw
         .proxy_providers
-        .values()
-        .map(|p| (&p.kind, &p.url, &p.path));
+        .iter()
+        .map(|(name, p)| (HttpCacheKind::Proxy, name, &p.kind, &p.url, &p.path));
     let rules = raw
         .rule_providers
-        .values()
-        .map(|p| (&p.kind, &p.url, &p.path));
-    for (kind, url, path) in proxies.chain(rules) {
+        .iter()
+        .map(|(name, p)| (HttpCacheKind::Rule, name, &p.kind, &p.url, &p.path));
+    for (cache_kind, name, kind, url, path) in proxies.chain(rules) {
         files.check_definition(kind, url.is_some())?;
-        if let (Some(overlay), Some(path)) = (overlay, path)
+        if let Some(overlay) = overlay
             && kind.eq_ignore_ascii_case("http")
         {
-            let cache = resolve_http_cache_path(base, Path::new(path))?;
+            let cache =
+                http_provider_cache_path(base, cache_kind, path.as_deref(), url.as_deref(), name)?;
             overlay
                 .check_cache_path(&cache)
                 .map_err(|error| ConfigError::Invalid(format!("{error} [{}]", error.code())))?;
@@ -855,14 +907,6 @@ pub(crate) fn parse_with_files(
         ));
     }
     warn_extra(&mut warnings, "top-level mihomo config", &raw.extra);
-    if !raw.listeners.is_empty() {
-        if !files.embedded() {
-            return Err(ConfigError::Unsupported(
-                "custom listeners are not implemented yet".into(),
-            ));
-        }
-        warnings.push("Android ignores configured custom listeners".into());
-    }
 
     let mode = match raw.mode.as_deref() {
         Some(value) => Mode::parse(value)
@@ -904,36 +948,19 @@ pub(crate) fn parse_with_files(
         warnings.push("geox-url contains an unknown key".to_owned());
     }
 
-    let unsupported_inbound_access = [
-        ("authentication", raw.authentication),
-        ("lan-allowed-ips", raw.lan_allowed_ips),
-        ("lan-disallowed-ips", raw.lan_disallowed_ips),
-    ]
-    .into_iter()
-    .find_map(|(key, value)| match value {
-        serde_yaml_ng::Value::Null => None,
-        serde_yaml_ng::Value::Sequence(items) if items.is_empty() => None,
-        _ => Some(key),
-    });
     let allow_lan = raw.allow_lan.unwrap_or(false);
     let bind = choose_bind(raw.bind_address.as_deref(), allow_lan);
     let mut inbounds = Vec::new();
-    if let Some(port) = raw.mixed_port {
+    if let Some(port) = raw.mixed_port.filter(|port| *port != 0) {
         inbounds.push(make_inbound("mixed", bind, port, InboundProtocols::MIXED)?);
     }
-    if let Some(port) = raw.port {
+    if let Some(port) = raw.port.filter(|port| *port != 0) {
         inbounds.push(make_inbound("http", bind, port, InboundProtocols::HTTP)?);
     }
-    if let Some(port) = raw.socks_port {
+    if let Some(port) = raw.socks_port.filter(|port| *port != 0) {
         inbounds.push(make_inbound("socks", bind, port, InboundProtocols::SOCKS)?);
     }
     inbounds.extend(native::convert_inbounds(native.inbounds, &mut warnings)?);
-    if inbounds.is_empty() && !files.embedded() {
-        return Err(ConfigError::Invalid(
-            "mihomo config does not define mixed-port, port, or socks-port".to_string(),
-        ));
-    }
-
     let tun = convert_tun(raw.tun, &mut warnings)?;
 
     let mut stats = ProxyStats::default();
@@ -967,6 +994,10 @@ pub(crate) fn parse_with_files(
             files.record_outbound_udp(&name, udp);
             stats.skip_cert_verify += usize::from(outbound.skips_certificate_verification());
             outbounds.insert(name, outbound);
+        } else if name.eq_ignore_ascii_case("GLOBAL") {
+            // Dropping the declared leaf would silently reveal the runtime
+            // selector, so the unsafe configuration fails closed instead.
+            return Err(skipped_global());
         }
     }
 
@@ -1018,7 +1049,7 @@ pub(crate) fn parse_with_files(
         )?;
     }
     files.inputs.get_mut().top_level_proxies = top_level_proxies;
-    let dns = convert_dns(raw.dns, raw.hosts, &mut warnings)?;
+    let mut dns = convert_dns(raw.dns, raw.hosts, &mut warnings)?;
     dns.validate_strict()?;
     files.set_download_policy(
         tun.as_ref().is_some_and(|tun| tun.enable)
@@ -1118,15 +1149,21 @@ pub(crate) fn parse_with_files(
         Some(rules) => native::convert_rules(rules, &mut providers, files)?,
         None => convert_rules(&raw.rules, &mut providers, files, &raw.sub_rules)?,
     };
+    let dns_rule_sets = resolve_dns_rule_sets(&mut dns, &mut providers, files, &mut warnings)?;
 
     providers.validate_unused(files)?;
     let rule_providers = providers.metadata();
     let rule_provider_caches = providers.refresh_specs();
     let default_ebpf_enable = !files.embedded() && EbpfConfig::DEFAULT_ENABLE;
     let ebpf = convert_ebpf(raw.ebpf, default_ebpf_enable, &mut warnings);
-    let sniffer = convert_sniffer(raw.sniffer, &mut warnings)?;
+    let sniffer = convert_sniffer(raw.sniffer, &mut warnings, Frontend::Mihomo)?;
 
-    let api = match raw.external_controller.as_deref() {
+    let controller = raw
+        .external_controller
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let api = match controller {
         Some(value) => Some(ApiConfig {
             listen: parse_controller_addr(value)?,
             secret: raw.secret.filter(|value| !value.is_empty()),
@@ -1141,6 +1178,9 @@ pub(crate) fn parse_with_files(
 
     stats.finish(&mut warnings);
 
+    let default_listener_ip = bind.parse::<IpAddr>().map_err(|error| {
+        ConfigError::Invalid(format!("bind-address is not a literal IP: {error}"))
+    })?;
     let mut config = Config {
         mode,
         log_level,
@@ -1154,6 +1194,7 @@ pub(crate) fn parse_with_files(
         policies: native.policies.unwrap_or_default(),
         isolated_udp_disabled: std::mem::take(&mut files.isolated_udp_disabled),
         dns,
+        dns_rule_sets,
         proxy_providers,
         rule_providers,
         rule_provider_caches,
@@ -1183,6 +1224,22 @@ pub(crate) fn parse_with_files(
         routing_mark: raw.routing_mark,
         ..Config::default()
     };
+    let unsupported_inbound_access = apply_inbound_access(
+        &mut config,
+        &raw.authentication,
+        &raw.skip_auth_prefixes,
+        &raw.lan_allowed_ips,
+        &raw.lan_disallowed_ips,
+        &raw.listeners,
+        default_listener_ip,
+        files.embedded(),
+        &mut warnings,
+    )?;
+    if config.inbounds.is_empty() && !files.embedded() {
+        return Err(ConfigError::Invalid(
+            "mihomo config enables no inbound listener".to_string(),
+        ));
+    }
     config.ensure_builtins();
 
     Ok((
@@ -1195,6 +1252,15 @@ pub(crate) fn parse_with_files(
     ))
 }
 
+fn rule_set_hint(error: &RuleParseError) -> Option<String> {
+    matches!(error, RuleParseError::UnsupportedType(kind) if kind.eq_ignore_ascii_case("RULE-SET"))
+        .then(|| {
+            "RULE-SET inside a logical condition is not supported; use a top-level \
+             RULE-SET or a SUB-RULE entry [rule-set-condition]"
+                .to_string()
+        })
+}
+
 fn convert_rules(
     entries: &[String],
     providers: &mut ProviderSet,
@@ -1203,22 +1269,32 @@ fn convert_rules(
 ) -> Result<Vec<Rule>, ConfigError> {
     let mut rules = Vec::with_capacity(entries.len());
     let mut sub_rule_bytes = 0usize;
+    let mut guarded_rules = 0usize;
     for (index, rule) in entries.iter().enumerate() {
         let fields: Vec<&str> = rule.split(',').map(str::trim).collect();
         if fields
             .first()
             .is_some_and(|kind| kind.eq_ignore_ascii_case("SUB-RULE"))
         {
-            convert_sub_rule(index, rule, sub_rules, &mut rules, &mut sub_rule_bytes)?;
+            convert_sub_rule(
+                index,
+                rule,
+                sub_rules,
+                providers,
+                files,
+                &mut rules,
+                &mut sub_rule_bytes,
+                &mut guarded_rules,
+            )?;
             continue;
         }
         if fields
             .first()
             .is_some_and(|kind| kind.eq_ignore_ascii_case("RULE-SET"))
         {
-            if fields.len() != 3 {
+            if fields.len() != 3 && fields.len() != 4 {
                 return Err(ConfigError::Invalid(format!(
-                    "rule {} (`{rule}`): RULE-SET expects 3 fields",
+                    "rule {} (`{rule}`): RULE-SET expects 3 or 4 fields",
                     index + 1
                 )));
             }
@@ -1228,20 +1304,37 @@ fn convert_rules(
                     index + 1
                 )));
             }
+            let no_resolve = match fields.get(3) {
+                None => false,
+                Some(value) if value.eq_ignore_ascii_case("no-resolve") => true,
+                Some(_) => {
+                    return Err(ConfigError::Invalid(format!(
+                        "rule {} (`{rule}`): RULE-SET fourth field must be no-resolve",
+                        index + 1
+                    )));
+                }
+            };
             let expanded = providers
-                .expand_with_files(files, fields[1], fields[2])
+                .expand_with_files_no_resolve(files, fields[1], fields[2], no_resolve)
                 .map_err(|error| {
                     ConfigError::Invalid(format!("rule {} (`{rule}`): {error}", index + 1))
                 })?;
-            files
-                .inputs
-                .borrow_mut()
-                .record_use(fields[1], fields[2], rules.len(), expanded.len());
+            files.inputs.borrow_mut().record_guarded_use(
+                fields[1],
+                fields[2],
+                rules.len(),
+                expanded.len(),
+                no_resolve,
+                None,
+            );
             rules.extend(expanded);
             continue;
         }
         let parsed = Rule::parse_mihomo(rule).map_err(|error| {
-            ConfigError::Invalid(format!("rule {} (`{rule}`): {error}", index + 1))
+            ConfigError::Invalid(
+                rule_set_hint(&error)
+                    .unwrap_or_else(|| format!("rule {} (`{rule}`): {error}", index + 1)),
+            )
         })?;
         rules.push(parsed);
     }
@@ -1256,12 +1349,16 @@ fn convert_rules(
 /// first, preserves the configured entry order, lets a guarded `MATCH` select a
 /// target, and falls through to the next top-level rule when the block has no
 /// matching entry.
+#[allow(clippy::too_many_arguments)]
 fn convert_sub_rule(
     index: usize,
     rule: &str,
     sub_rules: &BTreeMap<String, Vec<String>>,
+    providers: &mut ProviderSet,
+    files: &ProviderFiles<'_>,
     out: &mut Vec<Rule>,
     expanded_bytes: &mut usize,
+    guarded_rules: &mut usize,
 ) -> Result<(), ConfigError> {
     let invalid =
         |detail: String| ConfigError::Invalid(format!("rule {} (`{rule}`): {detail}", index + 1));
@@ -1283,9 +1380,12 @@ fn convert_sub_rule(
     // Reuse the logical parser: it parses a target-less condition, handles
     // `no-resolve`, rejects `MATCH` inside conditions, and rejects unsupported
     // types such as `RULE-SET` and nested `SUB-RULE`.
-    let guard = match Rule::parse_mihomo(&format!("AND,({condition}),{name}"))
-        .map_err(|error| invalid(format!("invalid SUB-RULE condition `{condition}`: {error}")))?
-    {
+    let guard = match Rule::parse_mihomo(&format!("AND,({condition}),{name}")).map_err(|error| {
+        invalid(
+            rule_set_hint(&error)
+                .unwrap_or_else(|| format!("invalid SUB-RULE condition `{condition}`: {error}")),
+        )
+    })? {
         Rule::And { mut rules, .. } if rules.len() == 1 => rules.remove(0),
         _ => {
             return Err(invalid(
@@ -1299,33 +1399,117 @@ fn convert_sub_rule(
     if entries.is_empty() {
         return Err(invalid(format!("sub-rule `{name}` has no rules")));
     }
-    if out.len().saturating_add(entries.len()) > MAX_SUB_RULE_RULES {
-        return Err(invalid(format!(
-            "sub-rules expand beyond the {MAX_SUB_RULE_RULES}-rule limit"
-        )));
-    }
     let guard_bytes = condition.len().saturating_add(name.len());
     for (position, entry) in entries.iter().enumerate() {
         let entry = entry.trim();
-        // Every entry repeats the guard, so bound the copied source bytes
-        // before cloning one more time.
-        *expanded_bytes = (*expanded_bytes).saturating_add(guard_bytes.saturating_add(entry.len()));
+        let fields: Vec<&str> = entry.split(',').map(str::trim).collect();
+        if fields
+            .first()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("RULE-SET"))
+        {
+            if fields.len() != 3 && fields.len() != 4 {
+                return Err(invalid(format!(
+                    "sub-rule `{name}` entry {} (`{entry}`): RULE-SET expects 3 or 4 fields",
+                    position + 1
+                )));
+            }
+            if fields[1].is_empty() || fields[2].is_empty() {
+                return Err(invalid(format!(
+                    "sub-rule `{name}` entry {} (`{entry}`): RULE-SET provider \
+                     and target must not be empty",
+                    position + 1
+                )));
+            }
+            let no_resolve = match fields.get(3) {
+                None => false,
+                Some(value) if value.eq_ignore_ascii_case("no-resolve") => true,
+                Some(_) => {
+                    return Err(invalid(format!(
+                        "sub-rule `{name}` entry {} (`{entry}`): RULE-SET fourth \
+                         field must be no-resolve",
+                        position + 1
+                    )));
+                }
+            };
+            let emitted = providers.emitted_len(files, fields[1]).map_err(|error| {
+                invalid(format!(
+                    "sub-rule `{name}` entry {} (`{entry}`): {error}",
+                    position + 1
+                ))
+            })?;
+            let budget_units = emitted.max(1);
+            if guarded_rules.saturating_add(budget_units) > MAX_SUB_RULE_RULES {
+                return Err(invalid(format!(
+                    "sub-rules expand beyond the {MAX_SUB_RULE_RULES}-rule limit"
+                )));
+            }
+            let expanded_guard_bytes = guard_bytes.saturating_add(entry.len());
+            *expanded_bytes =
+                (*expanded_bytes).saturating_add(expanded_guard_bytes.saturating_mul(budget_units));
+            if *expanded_bytes as u64 > MAX_CONFIG_BYTES {
+                return Err(invalid(format!(
+                    "sub-rules expand beyond the {MAX_CONFIG_BYTES}-byte guard budget"
+                )));
+            }
+            let expanded = providers
+                .expand_with_files_no_resolve(files, fields[1], fields[2], no_resolve)
+                .map_err(|error| {
+                    invalid(format!(
+                        "sub-rule `{name}` entry {} (`{entry}`): {error}",
+                        position + 1
+                    ))
+                })?;
+            let start = out.len();
+            for rule in expanded {
+                out.push(Rule::And {
+                    rules: vec![guard.clone(), rule],
+                    target: fields[2].to_string(),
+                });
+            }
+            let use_index = files.inputs.borrow_mut().record_guarded_use(
+                fields[1],
+                fields[2],
+                start,
+                out.len() - start,
+                no_resolve,
+                Some(guard.clone()),
+            );
+            let mut inputs = files.inputs.borrow_mut();
+            inputs.record_guarded_budget(use_index, guard_bytes, entry.len(), budget_units);
+            *guarded_rules = guarded_rules.saturating_add(budget_units);
+            inputs.account_sub_rules(
+                budget_units,
+                expanded_guard_bytes.saturating_mul(budget_units),
+            );
+            continue;
+        }
+        let parsed = Rule::parse_mihomo(entry).map_err(|error| {
+            invalid(rule_set_hint(&error).unwrap_or_else(|| {
+                format!(
+                    "sub-rule `{name}` entry {} (`{entry}`): {error}",
+                    position + 1
+                )
+            }))
+        })?;
+        let target = parsed.target().to_owned();
+        let charge = guard_bytes.saturating_add(entry.len());
+        if guarded_rules.saturating_add(1) > MAX_SUB_RULE_RULES {
+            return Err(invalid(format!(
+                "sub-rules expand beyond the {MAX_SUB_RULE_RULES}-rule limit"
+            )));
+        }
+        *expanded_bytes = (*expanded_bytes).saturating_add(charge);
         if *expanded_bytes as u64 > MAX_CONFIG_BYTES {
             return Err(invalid(format!(
                 "sub-rules expand beyond the {MAX_CONFIG_BYTES}-byte guard budget"
             )));
         }
-        let parsed = Rule::parse_mihomo(entry).map_err(|error| {
-            invalid(format!(
-                "sub-rule `{name}` entry {} (`{entry}`): {error}",
-                position + 1
-            ))
-        })?;
-        let target = parsed.target().to_owned();
+        *guarded_rules = guarded_rules.saturating_add(1);
         let rules = match parsed {
             Rule::Match { .. } => vec![guard.clone()],
             other => vec![guard.clone(), other],
         };
+        files.inputs.borrow_mut().account_sub_rules(1, charge);
         out.push(Rule::And { rules, target });
     }
     Ok(())
@@ -1333,6 +1517,20 @@ fn convert_sub_rule(
 
 fn is_reserved(name: &str) -> bool {
     name.eq_ignore_ascii_case(DIRECT) || name.eq_ignore_ascii_case(REJECT)
+}
+
+fn skipped_global() -> ConfigError {
+    ConfigError::Unsupported(
+        "declared GLOBAL proxy cannot be filtered or skipped; it would resolve to \
+         the implicit runtime selector [implicit-global-conflict]"
+            .to_string(),
+    )
+}
+
+/// Only a six-byte decorated name can possibly spell GLOBAL.
+fn decorated_is_global(source: &str, prefix: &str, suffix: &str) -> bool {
+    prefix.len() + suffix.len() + source.len() == "GLOBAL".len()
+        && format!("{prefix}{source}{suffix}").eq_ignore_ascii_case("GLOBAL")
 }
 
 fn bootstrap_groups(
@@ -1436,6 +1634,370 @@ fn require_proxy_name(name: &str, context: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
+fn access_error(field: &str, detail: &str) -> ConfigError {
+    ConfigError::Unsupported(format!(
+        "mihomo {field} {detail}; refusing to apply it [mihomo-inbound-access]"
+    ))
+}
+
+fn is_control(byte: u8) -> bool {
+    byte < 0x20 || byte == 0x7f
+}
+
+fn access_strings(
+    value: &serde_yaml_ng::Value,
+    field: &str,
+    limit: usize,
+) -> Result<Option<Vec<String>>, ConfigError> {
+    match value {
+        serde_yaml_ng::Value::Null => Ok(None),
+        serde_yaml_ng::Value::Sequence(items) => {
+            if items.len() > limit {
+                return Err(access_error(field, "has too many entries"));
+            }
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(text) = item.as_str() else {
+                    return Err(access_error(field, "must contain only strings"));
+                };
+                if text.len() > MAX_ACCESS_TEXT {
+                    return Err(access_error(field, "contains an oversized entry"));
+                }
+                values.push(text.to_string());
+            }
+            Ok(Some(values))
+        }
+        _ => Err(access_error(field, "must be a list of strings")),
+    }
+}
+
+fn access_users(
+    value: &serde_yaml_ng::Value,
+    field: &str,
+) -> Result<Vec<(String, String)>, ConfigError> {
+    let serde_yaml_ng::Value::Sequence(items) = value else {
+        return Err(access_error(field, "must be a users list"));
+    };
+    if items.len() > MAX_ACCESS_USERS {
+        return Err(access_error(field, "has too many users"));
+    }
+    let mut users: Vec<(String, String)> = Vec::with_capacity(items.len());
+    let mut seen = BTreeSet::new();
+    for item in items {
+        let serde_yaml_ng::Value::Mapping(map) = item else {
+            return Err(access_error(field, "entries must be mappings"));
+        };
+        let mut username = None;
+        let mut password = None;
+        for (key, value) in map {
+            let Some(key) = key.as_str() else {
+                return Err(access_error(field, "entry keys must be strings"));
+            };
+            match key {
+                "username" => username = value.as_str().map(str::to_string),
+                "password" => password = value.as_str().map(str::to_string),
+                _ => return Err(access_error(field, "entry has an unsupported field")),
+            }
+        }
+        let (Some(username), Some(password)) = (username, password) else {
+            return Err(access_error(field, "entry needs username/password"));
+        };
+        if !seen.insert(username.clone()) {
+            return Err(access_error(field, "entry duplicates a username"));
+        }
+        users.push((username, password));
+    }
+    Ok(users)
+}
+
+struct CustomListener {
+    inbound: Inbound,
+    users: Option<Vec<(String, String)>>,
+    udp: bool,
+}
+
+fn listener_string(value: &serde_yaml_ng::Value, field: &str) -> Result<String, ConfigError> {
+    value
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| access_error(field, "has a wrong field type"))
+}
+
+fn listener_port(value: &serde_yaml_ng::Value, field: &str) -> Result<u16, ConfigError> {
+    let Some(port) = value.as_u64() else {
+        return Err(access_error(field, "port must be an integer"));
+    };
+    if port == 0 || port > u16::MAX as u64 {
+        return Err(access_error(field, "port must be between 1 and 65535"));
+    }
+    Ok(port as u16)
+}
+
+fn listener_bool(value: &serde_yaml_ng::Value, field: &str) -> Result<bool, ConfigError> {
+    value
+        .as_bool()
+        .ok_or_else(|| access_error(field, "udp must be a boolean"))
+}
+
+fn access_listener(
+    value: &serde_yaml_ng::Value,
+    index: usize,
+    default_ip: IpAddr,
+    config: &Config,
+    seen: &[(String, SocketAddr)],
+) -> Result<CustomListener, ConfigError> {
+    let field = format!("custom listener entry {index}");
+    let serde_yaml_ng::Value::Mapping(map) = value else {
+        return Err(access_error(&field, "must be a mapping"));
+    };
+    let mut name = None;
+    let mut kind = None;
+    let mut port = None;
+    let mut listen = None;
+    let mut udp = None;
+    let mut users = None;
+    let mut keys = BTreeSet::new();
+    for (key, value) in map {
+        let Some(key) = key.as_str() else {
+            return Err(access_error(&field, "keys must be strings"));
+        };
+        if !keys.insert(key.to_string()) {
+            return Err(access_error(&field, "has a duplicate field"));
+        }
+        match key {
+            "name" => name = Some(listener_string(value, &field)?),
+            "type" => kind = Some(listener_string(value, &field)?),
+            "port" => port = Some(listener_port(value, &field)?),
+            "listen" => listen = Some(listener_string(value, &field)?),
+            "udp" => udp = Some(listener_bool(value, &field)?),
+            "users" => users = Some(access_users(value, &field)?),
+            "certificate" | "private-key" | "client-auth-type" | "client-auth-cert" | "ech-key"
+            | "reality-config" | "proxy" | "rule" | "routing-mark" => {
+                return Err(access_error(
+                    &field,
+                    "uses an unsupported TLS, proxy or routing option",
+                ));
+            }
+            _ => return Err(access_error(&field, "has an unsupported field")),
+        }
+    }
+    let (Some(name), Some(kind), Some(port)) = (name, kind, port) else {
+        return Err(access_error(&field, "needs name, type and an integer port"));
+    };
+    if name.is_empty()
+        || name.len() > 128
+        || name.bytes().any(is_control)
+        || config
+            .inbounds
+            .iter()
+            .any(|inbound| inbound.name.eq_ignore_ascii_case(&name))
+        || seen
+            .iter()
+            .any(|(existing, _)| existing.eq_ignore_ascii_case(&name))
+    {
+        return Err(access_error(&field, "reuses a listener name"));
+    }
+    let protocols = match kind.as_str() {
+        "socks" => InboundProtocols::SOCKS,
+        "http" => InboundProtocols::HTTP,
+        "mixed" => InboundProtocols::MIXED,
+        _ => return Err(access_error(&field, "uses an unsupported listener type")),
+    };
+    if kind == "http" && udp.is_some() {
+        return Err(access_error(&field, "http listeners do not support udp"));
+    }
+    let ip = match listen {
+        Some(listen) => listen
+            .parse::<IpAddr>()
+            .map_err(|_| access_error(&field, "listen must be a literal IP"))?,
+        None => default_ip,
+    };
+    let address = SocketAddr::new(ip, port);
+    if config
+        .inbounds
+        .iter()
+        .any(|inbound| inbound.listen == address)
+        || seen.iter().any(|(_, existing)| *existing == address)
+    {
+        return Err(access_error(&field, "reuses a listen address"));
+    }
+    Ok(CustomListener {
+        inbound: Inbound {
+            name,
+            listen: address,
+            protocols,
+            transparent: false,
+            block_quic: false,
+        },
+        users,
+        udp: udp.unwrap_or(true),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_inbound_access(
+    config: &mut Config,
+    authentication: &serde_yaml_ng::Value,
+    skip_auth: &serde_yaml_ng::Value,
+    lan_allowed: &serde_yaml_ng::Value,
+    lan_disallowed: &serde_yaml_ng::Value,
+    listeners: &[serde_yaml_ng::Value],
+    default_ip: IpAddr,
+    embedded: bool,
+    warnings: &mut Vec<String>,
+) -> Result<Option<&'static str>, ConfigError> {
+    if listeners.len() > MAX_CUSTOM_LISTENERS {
+        return Err(access_error("custom listeners", "has too many entries"));
+    }
+    let authentication = access_strings(authentication, "authentication", MAX_ACCESS_USERS)?;
+    let skip_auth = access_strings(skip_auth, "skip-auth-prefixes", MAX_ACCESS_CIDRS)?;
+    let lan_allowed = access_strings(lan_allowed, "lan-allowed-ips", MAX_ACCESS_CIDRS)?;
+    let lan_disallowed = access_strings(lan_disallowed, "lan-disallowed-ips", MAX_ACCESS_CIDRS)?;
+    let access_present = authentication.is_some()
+        || skip_auth.is_some()
+        || lan_allowed.is_some()
+        || lan_disallowed.is_some();
+    let protection_key = if authentication.is_some() {
+        "authentication"
+    } else if lan_allowed.is_some() {
+        "lan-allowed-ips"
+    } else if lan_disallowed.is_some() {
+        "lan-disallowed-ips"
+    } else {
+        "skip-auth-prefixes"
+    };
+    if embedded {
+        if access_present || !listeners.is_empty() {
+            warnings.push("Android ignores desktop access policy and custom listeners".into());
+        }
+        // Defer the decision to the private loader: it strips desktop listeners
+        // before checking, and a retained effective listener must still fail.
+        return Ok(access_present.then_some(protection_key));
+    }
+    let mut global_users = Vec::new();
+    if let Some(lines) = &authentication {
+        let mut seen = BTreeSet::new();
+        for (index, line) in lines.iter().enumerate() {
+            let Some((user, password)) = line.split_once(':') else {
+                return Err(access_error(
+                    &format!("authentication entry {index}"),
+                    "must be user:password",
+                ));
+            };
+            if !seen.insert(user.to_string()) {
+                return Err(access_error(
+                    &format!("authentication entry {index}"),
+                    "duplicates a username",
+                ));
+            }
+            global_users.push((user.to_string(), password.to_string()));
+        }
+    }
+    for (index, (user, password)) in global_users.iter().enumerate() {
+        if user.is_empty()
+            || password.is_empty()
+            || user.len() > 255
+            || password.len() > 255
+            || user.contains(':')
+            || user.bytes().any(is_control)
+            || password.bytes().any(is_control)
+        {
+            return Err(access_error(
+                &format!("authentication entry {index}"),
+                "must be a 1-255 byte credential",
+            ));
+        }
+    }
+    let mut custom = Vec::with_capacity(listeners.len());
+    let mut seen: Vec<(String, SocketAddr)> = Vec::new();
+    for (index, value) in listeners.iter().enumerate() {
+        let listener = access_listener(value, index, default_ip, config, &seen)?;
+        seen.push((listener.inbound.name.clone(), listener.inbound.listen));
+        custom.push(listener);
+    }
+    config
+        .inbounds
+        .extend(custom.iter().map(|listener| listener.inbound.clone()));
+    let listener_users = custom.iter().any(|listener| {
+        listener
+            .users
+            .as_ref()
+            .is_some_and(|users| !users.is_empty())
+    });
+    let udp_disabled = custom.iter().any(|listener| !listener.udp);
+    let restricted = !global_users.is_empty()
+        || skip_auth.as_ref().is_some_and(|values| !values.is_empty())
+        || lan_allowed.is_some()
+        || lan_disallowed
+            .as_ref()
+            .is_some_and(|values| !values.is_empty())
+        || listener_users
+        || udp_disabled;
+    if !restricted {
+        return Ok(None);
+    }
+    let effective = config
+        .inbounds
+        .iter()
+        .filter(|inbound| !inbound.transparent)
+        .count();
+    if effective > MAX_MAPPED_INBOUNDS {
+        return Err(access_error(
+            "inbound access policy",
+            "has too many effective listeners",
+        ));
+    }
+    type MappedTarget<'a> = (String, Option<&'a [(String, String)]>, bool);
+    let targets: Vec<MappedTarget<'_>> = config
+        .inbounds
+        .iter()
+        .filter(|inbound| !inbound.transparent)
+        .map(|inbound| {
+            let override_listener = custom
+                .iter()
+                .find(|listener| listener.inbound.name == inbound.name);
+            let users = override_listener.and_then(|listener| listener.users.as_deref());
+            let udp = override_listener.is_none_or(|listener| listener.udp);
+            (inbound.name.clone(), users, udp)
+        })
+        .collect();
+    if targets.is_empty() {
+        return Ok(Some(protection_key));
+    }
+    let mut allowed = lan_allowed
+        .clone()
+        .unwrap_or_else(|| vec!["0.0.0.0/0".to_string(), "::/0".to_string()]);
+    let mut disallowed = lan_disallowed.clone().unwrap_or_default();
+    if lan_allowed.as_ref().is_some_and(|values| values.is_empty()) {
+        disallowed.extend(["0.0.0.0/0".to_string(), "::/0".to_string()]);
+        allowed = vec!["0.0.0.0/0".to_string(), "::/0".to_string()];
+    }
+    let allowed: Vec<&str> = allowed.iter().map(String::as_str).collect();
+    let disallowed: Vec<&str> = disallowed.iter().map(String::as_str).collect();
+    let skip: Vec<&str> = skip_auth
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(String::as_str)
+        .collect();
+    for (name, override_users, udp) in targets {
+        let users = override_users.unwrap_or(&global_users);
+        let user_refs: Vec<(&str, &str)> = users
+            .iter()
+            .map(|(user, password)| (user.as_str(), password.as_str()))
+            .collect();
+        config
+            .set_inbound_access(&name, &allowed, &disallowed, &skip, &user_refs, udp)
+            .map_err(|_| {
+                access_error(
+                    "inbound access policy",
+                    "contains an invalid CIDR or credential",
+                )
+            })?;
+    }
+    Ok(None)
+}
+
 fn choose_bind(bind_address: Option<&str>, allow_lan: bool) -> &str {
     if !allow_lan {
         return "127.0.0.1";
@@ -1478,19 +2040,221 @@ fn parse_controller_addr(value: &str) -> Result<SocketAddr, ConfigError> {
             "external-controller must not be empty".to_string(),
         ));
     }
+    let fixed_port = |port: u16| {
+        if port == 0 {
+            Err(ConfigError::Invalid(format!(
+                "external-controller: port must not be zero in `{value}`"
+            )))
+        } else {
+            Ok(port)
+        }
+    };
     if let Some(port) = value.strip_prefix(':') {
         let port = port.parse::<u16>().map_err(|error| {
             ConfigError::Invalid(format!(
                 "external-controller: invalid port in `{value}`: {error}"
             ))
         })?;
-        return Ok(SocketAddr::from(([0, 0, 0, 0], port)));
+        return Ok(SocketAddr::from(([0, 0, 0, 0], fixed_port(port)?)));
     }
-    value.parse().map_err(|error| {
+    if let Some((host, port)) = value.rsplit_once(':')
+        && host.eq_ignore_ascii_case("localhost")
+    {
+        let port = port.parse::<u16>().map_err(|error| {
+            ConfigError::Invalid(format!(
+                "external-controller: invalid port in `{value}`: {error}"
+            ))
+        })?;
+        // Resolve only the literal loopback name, without runtime DNS.
+        return Ok(SocketAddr::from(([127, 0, 0, 1], fixed_port(port)?)));
+    }
+    let address: SocketAddr = value.parse().map_err(|error| {
         ConfigError::Invalid(format!(
             "external-controller: invalid socket address `{value}`: {error}"
         ))
-    })
+    })?;
+    fixed_port(address.port())?;
+    Ok(address)
+}
+
+/// Explicit false, empty text, or numeric zero leave behaviour unchanged.
+fn option_is_active(value: &serde_yaml_ng::Value) -> bool {
+    match value {
+        serde_yaml_ng::Value::Null => false,
+        serde_yaml_ng::Value::Bool(flag) => *flag,
+        serde_yaml_ng::Value::String(text) => !text.trim().is_empty(),
+        serde_yaml_ng::Value::Number(number) => {
+            number.as_i64().is_some_and(|n| n != 0) || number.as_f64().is_some_and(|n| n != 0.0)
+        }
+        serde_yaml_ng::Value::Sequence(items) => !items.is_empty(),
+        serde_yaml_ng::Value::Mapping(map) => !map.is_empty(),
+        _ => true,
+    }
+}
+
+/// Provider `dialer-proxy` chains every member through another outbound before
+/// the override runs. xudao cannot honor that chain, so it is refused before
+/// any file, cache or network read. An explicit empty override clears it, which
+/// the reference applies after the chain and is safe to honor.
+fn reject_provider_dialer_chain(provider: &MihomoProxyProvider) -> Result<(), ConfigError> {
+    let chain_error = || {
+        ConfigError::Unsupported(
+            "proxy provider dialer-proxy chain is unsupported [provider-dialer-proxy]".to_string(),
+        )
+    };
+    // The underscore spellings are not recognized by the reference, so they are
+    // never accepted as a neutral form. A nonempty value at either level is an
+    // explicit chain requirement and must not be reduced to a warning, and it
+    // must never clear or mask a canonical chain.
+    let underscore_chain = |extra: &BTreeMap<String, serde_yaml_ng::Value>| {
+        extra.get("dialer_proxy").is_some_and(|value| {
+            !matches!(value, serde_yaml_ng::Value::Null)
+                && !matches!(value, serde_yaml_ng::Value::String(text) if text.is_empty())
+        })
+    };
+    if underscore_chain(&provider.extra)
+        || provider
+            .override_config
+            .as_ref()
+            .is_some_and(|config| underscore_chain(&config.extra))
+    {
+        return Err(chain_error());
+    }
+    // Validate the base declaration before any clear can be honored. Only an
+    // absent value, null, an empty string, or a valid non-empty string is a real
+    // declaration; a boolean, number, list or map must be refused even when an
+    // override would otherwise ask to clear the chain.
+    let base_chain = match provider.dialer_proxy.as_ref() {
+        None | Some(serde_yaml_ng::Value::Null) => false,
+        // An explicitly empty string is neutral; whitespace is not a usable
+        // chain name and is refused before any clear can be honored.
+        Some(serde_yaml_ng::Value::String(text)) if text.is_empty() => false,
+        Some(serde_yaml_ng::Value::String(text)) if text.trim().is_empty() => {
+            return Err(chain_error());
+        }
+        Some(serde_yaml_ng::Value::String(_)) => true,
+        Some(_) => return Err(chain_error()),
+    };
+    // Only the canonical override spelling with an explicitly empty string may
+    // clear a validated chain; the reference applies that override after the
+    // chain. Any other value is a chain requirement or an invalid type.
+    match provider
+        .override_config
+        .as_ref()
+        .and_then(|config| config.dialer_proxy.as_ref())
+    {
+        None | Some(serde_yaml_ng::Value::Null) => {}
+        Some(serde_yaml_ng::Value::String(text)) if text.is_empty() => return Ok(()),
+        Some(_) => return Err(chain_error()),
+    }
+    if base_chain {
+        Err(chain_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Why a node with an unenforceable security option must be skipped.
+///
+/// The node is dropped like any other unsupported node, so it can never route;
+/// its references stay unknown and are rejected only when used. Diagnostics name
+/// the option only, never node names or configured values.
+fn unsupported_security_option(proxy: &MihomoProxy, kind: &str) -> Option<ConfigError> {
+    let present = |names: &[&str]| {
+        names
+            .iter()
+            .any(|field| proxy.extra.get(*field).is_some_and(option_is_active))
+    };
+    for (names, label) in [
+        (&["dialer-proxy", "dialer_proxy"][..], "dialer-proxy"),
+        (&["interface-name", "interface_name"][..], "interface-name"),
+        (&["routing-mark", "routing_mark"][..], "routing-mark"),
+    ] {
+        if present(names) {
+            return Some(ConfigError::Unsupported(format!(
+                "proxy option `{label}` is unsupported [proxy-unsupported-option]"
+            )));
+        }
+    }
+    for (names, label) in [
+        (
+            &["pinned-peer-cert-sha256", "pinned_peer_cert_sha256"][..],
+            "pinned-peer-cert-sha256",
+        ),
+        (
+            &["certificate-fingerprint", "certificate_fingerprint"][..],
+            "certificate-fingerprint",
+        ),
+        (&["ca", "ca-str", "ca_str"][..], "ca"),
+        (&["certificate"][..], "certificate"),
+        (&["client-cert", "client_cert"][..], "client-cert"),
+        (&["client-key", "client_key"][..], "client-key"),
+        (&["private-key", "private_key"][..], "private-key"),
+        (&["public-key", "public_key"][..], "public-key"),
+    ] {
+        if present(names) {
+            return Some(ConfigError::Unsupported(format!(
+                "proxy option `{label}` is unsupported [proxy-unsupported-option]"
+            )));
+        }
+    }
+    if let Some(preference) = proxy.ip_version.as_deref() {
+        match preference.trim().to_ascii_lowercase().as_str() {
+            "" | "dual" | "ipv4-prefer" | "ipv6-prefer" => {}
+            _ => {
+                return Some(ConfigError::Unsupported(
+                    "proxy option `ip-version` is unsupported [proxy-unsupported-option]"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+    let name_cert_verify = present(&["name-cert-verify", "name_cert_verify"]);
+    if name_cert_verify {
+        // Hysteria2 reports a pin conflict itself with its own stable error.
+        let pinned = proxy
+            .fingerprint
+            .as_ref()
+            .and_then(|value| value.as_str())
+            .is_some_and(|text| !text.trim().is_empty());
+        if !(kind == "hysteria2" && pinned) {
+            return Some(ConfigError::Unsupported(
+                "proxy option `name-cert-verify` is unsupported [proxy-unsupported-option]"
+                    .to_string(),
+            ));
+        }
+    }
+    let pinned = proxy
+        .fingerprint
+        .as_ref()
+        .and_then(|value| value.as_str())
+        .is_some_and(|text| !text.trim().is_empty());
+    // VLESS keeps its own stable pin rejection and warning.
+    if kind != "hysteria2" && kind != "vless" && pinned {
+        return Some(ConfigError::Unsupported(
+            "proxy option `fingerprint` certificate pin is unsupported for this proxy type [proxy-unsupported-option]"
+                .to_string(),
+        ));
+    }
+    if kind != "vless" {
+        let encryption_active = proxy
+            .extra
+            .get("encryption")
+            .is_some_and(|value| match value {
+                serde_yaml_ng::Value::String(text) => {
+                    let text = text.trim();
+                    !text.is_empty() && !text.eq_ignore_ascii_case("none")
+                }
+                other => option_is_active(other),
+            });
+        if encryption_active {
+            return Some(ConfigError::Unsupported(
+                "proxy option `encryption` is unsupported for this proxy type [proxy-unsupported-option]"
+                    .to_string(),
+            ));
+        }
+    }
+    None
 }
 
 fn convert_proxy(
@@ -1564,6 +2328,10 @@ fn convert_proxy(
         })
     {
         stats.skip(vless::unsupported_option(field));
+        return Ok(None);
+    }
+    if let Some(reason) = unsupported_security_option(&proxy, &kind) {
+        stats.skip(reason.to_string());
         return Ok(None);
     }
     for key in proxy.extra.keys() {
@@ -2371,6 +3139,12 @@ fn convert_proxy_providers(
 ) -> Result<BTreeMap<String, ProxyProvider>, ConfigError> {
     let mut providers = BTreeMap::new();
 
+    // Preflight every declaration before any provider is read or fetched, so a
+    // later blocked declaration can never allow an earlier fetch.
+    for provider in raw.values() {
+        reject_provider_dialer_chain(provider)?;
+    }
+
     for (name, provider) in raw {
         require_proxy_name(&name, "proxy provider")?;
         warn_extra(
@@ -2383,29 +3157,59 @@ fn convert_proxy_providers(
             ProxyProviderKind::Http
         } else if provider.kind.eq_ignore_ascii_case("file") {
             ProxyProviderKind::File
+        } else if provider.kind.eq_ignore_ascii_case("inline") {
+            ProxyProviderKind::Inline
         } else {
             return Err(ConfigError::Unsupported(format!(
-                "proxy provider `{name}` uses unsupported type `{}`; expected http or file",
+                "proxy provider `{name}` uses unsupported type `{}`; expected http, file or inline",
                 provider.kind
             )));
         };
-        crate::provider_routes::validate_selector(
-            "proxy provider",
-            &name,
-            kind,
-            provider.proxy.as_deref(),
-        )?;
-        let path = provider.path.as_deref().ok_or_else(|| {
-            ConfigError::Invalid(format!("proxy provider `{name}` is missing path"))
-        })?;
-        if path.trim().is_empty() {
-            return Err(ConfigError::Invalid(format!(
-                "proxy provider `{name}` path must not be empty"
-            )));
+        if kind == ProxyProviderKind::Inline {
+            if provider.url.is_some() || provider.path.is_some() {
+                warnings.push(format!(
+                    "proxy provider `{name}` is inline; url and path are ignored"
+                ));
+            }
+            if provider.proxy.is_some() {
+                warnings.push(format!(
+                    "proxy provider `{name}` is inline; proxy download selection is ignored"
+                ));
+            }
+        } else {
+            if provider.payload.is_some() {
+                warnings.push(format!(
+                    "proxy provider `{name}` is not inline; payload is ignored"
+                ));
+            }
+            crate::provider_routes::validate_selector(
+                "proxy provider",
+                &name,
+                kind,
+                provider.proxy.as_deref(),
+            )?;
         }
         let resolved = match kind {
-            ProxyProviderKind::Http => resolve_http_cache_path(base, Path::new(path))?,
-            ProxyProviderKind::File => resolve_path(base, Path::new(path)),
+            ProxyProviderKind::Http => http_provider_cache_path(
+                base,
+                HttpCacheKind::Proxy,
+                provider.path.as_deref(),
+                provider.url.as_deref(),
+                &name,
+            )?,
+            ProxyProviderKind::File => {
+                let path = provider.path.as_deref().ok_or_else(|| {
+                    ConfigError::Invalid(format!("proxy provider `{name}` is missing path"))
+                })?;
+                if path.trim().is_empty() {
+                    return Err(ConfigError::Invalid(format!(
+                        "proxy provider `{name}` path must not be empty"
+                    )));
+                }
+                resolve_path(base, Path::new(path))
+            }
+            // Payload providers never resolve or read a filesystem origin.
+            ProxyProviderKind::Inline => PathBuf::new(),
         };
         let headers = normalize_headers(provider.header);
 
@@ -2441,23 +3245,125 @@ fn convert_proxy_providers(
             None => HealthCheckConfig::default(),
         };
 
-        let (additional_prefix, override_udp, override_warnings) = match provider.override_config {
+        let (
+            additional_prefix,
+            additional_suffix,
+            override_udp,
+            override_skip_cert_verify,
+            override_hints,
+            override_warnings,
+            override_error,
+        ) = match provider.override_config {
             Some(override_config) => {
+                // Boolean TLS verification goes through the typed converter.
+                // Only explicitly recognized active security-sensitive fields
+                // fail closed; harmless hints and unknown keys keep the legacy
+                // warning so existing profiles behave as before.
                 let mut nested = Vec::new();
+                let override_skip_cert_verify = match override_config.skip_cert_verify {
+                    None | Some(serde_yaml_ng::Value::Null) => None,
+                    Some(serde_yaml_ng::Value::Bool(flag)) => Some(flag),
+                    Some(_) => {
+                        return Err(ConfigError::Invalid(
+                                "proxy provider override skip-cert-verify must be a boolean [provider-override-invalid]"
+                                    .to_string(),
+                            ));
+                    }
+                };
+                let mut hints = Vec::new();
+                let mut security = Vec::new();
+                let mut unknown = BTreeMap::new();
+                for (field, value) in &override_config.extra {
+                    let normalized = field.replace('_', "-").to_ascii_lowercase();
+                    let active = option_is_active(value);
+                    match normalized.as_str() {
+                        "tfo" | "mptcp" | "udp-over-tcp" | "up" | "down" => {
+                            if active {
+                                hints.push(normalized);
+                            }
+                        }
+                        "ip-version" => match value
+                            .as_str()
+                            .map(str::trim)
+                            .map(str::to_ascii_lowercase)
+                            .as_deref()
+                        {
+                            Some("ipv4-prefer" | "ipv6-prefer" | "dual") => {
+                                warnings.push(
+                                    "proxy provider override ip-version preference is ignored"
+                                        .to_string(),
+                                );
+                            }
+                            _ if active => security.push(normalized),
+                            _ => {
+                                unknown.insert(field.clone(), value.clone());
+                            }
+                        },
+                        "name-cert-verify"
+                        | "interface-name"
+                        | "routing-mark"
+                        | "proxy-name"
+                        | "override-expr"
+                        | "fingerprint"
+                        | "pinned-peer-cert-sha256"
+                        | "certificate-fingerprint"
+                        | "ca"
+                        | "ca-str"
+                        | "certificate"
+                        | "client-cert"
+                        | "client-key"
+                        | "private-key"
+                        | "public-key" => {
+                            if active {
+                                security.push(normalized);
+                            } else {
+                                // Neutral value: treat as an ordinary ignored key.
+                                unknown.insert(field.clone(), value.clone());
+                            }
+                        }
+                        _ => {
+                            unknown.insert(field.clone(), value.clone());
+                        }
+                    }
+                }
                 warn_extra(
                     &mut nested,
                     &format!("proxy provider `{name}` override"),
-                    &override_config.extra,
+                    &unknown,
                 );
+                let error = (!security.is_empty()).then(|| {
+                    ConfigError::Unsupported(format!(
+                        "proxy provider override uses unsupported security fields: {} [provider-override-unsupported]",
+                        security.join(", ")
+                    ))
+                });
                 (
                     override_config.additional_prefix,
+                    override_config.additional_suffix,
                     override_config.udp,
+                    override_skip_cert_verify,
+                    hints,
                     nested,
+                    error,
                 )
             }
-            None => (None, None, Vec::new()),
+            None => (None, None, None, None, Vec::new(), Vec::new(), None),
         };
+        if let Some(error) = override_error {
+            return Err(error);
+        }
+        for hint in override_hints {
+            warnings.push(format!("proxy provider override hint `{hint}` is ignored"));
+        }
         warnings.extend(override_warnings);
+        let override_bytes = additional_prefix.as_deref().map_or(0, str::len)
+            + additional_suffix.as_deref().map_or(0, str::len);
+        if override_bytes > MAX_PROVIDER_OVERRIDE_BYTES {
+            return Err(ConfigError::Invalid(format!(
+                "proxy provider `{name}` override prefix and suffix exceed \
+                 {MAX_PROVIDER_OVERRIDE_BYTES} bytes"
+            )));
+        }
 
         let text = match kind {
             ProxyProviderKind::Http => {
@@ -2482,14 +3388,22 @@ fn convert_proxy_providers(
                 }
                 files.read_text("proxy provider", &name, &resolved)?
             }
+            ProxyProviderKind::Inline => String::new(),
         };
 
-        let document: MihomoProviderDocument = serde_yaml_ng::from_str(&text).map_err(|error| {
-            let location = crate::error::yaml_location(&error);
-            ConfigError::Invalid(format!(
-                "proxy provider `{name}` failed to parse provider document{location}"
-            ))
-        })?;
+        let document: MihomoProviderDocument = if kind == ProxyProviderKind::Inline {
+            MihomoProviderDocument {
+                proxies: provider.payload.ok_or_else(|| {
+                    ConfigError::Invalid(format!("proxy provider `{name}` is missing payload"))
+                })?,
+            }
+        } else {
+            crate::yaml::load(&text).map_err(|error| {
+                ConfigError::Invalid(format!(
+                    "proxy provider `{name}` failed to parse provider document: {error}"
+                ))
+            })?
+        };
         if document.proxies.len() > MAX_PROVIDER_PROXIES {
             return Err(ConfigError::Invalid(format!(
                 "proxy provider `{name}` has {} proxies, limit is {MAX_PROVIDER_PROXIES}",
@@ -2497,13 +3411,33 @@ fn convert_proxy_providers(
             )));
         }
 
-        warn_provider_interval("proxy provider", &name, provider.interval, warnings);
+        if kind == ProxyProviderKind::Inline {
+            if provider.interval.is_some() {
+                warnings.push(format!(
+                    "proxy provider `{name}` is inline; interval is ignored"
+                ));
+            }
+        } else {
+            warn_provider_interval("proxy provider", &name, provider.interval, warnings);
+        }
 
+        let prefix = additional_prefix
+            .as_deref()
+            .filter(|prefix| !prefix.is_empty())
+            .unwrap_or_default();
+        let suffix = additional_suffix
+            .as_deref()
+            .filter(|suffix| !suffix.is_empty())
+            .unwrap_or_default();
         let mut nodes = Vec::new();
+        let mut name_bytes = 0usize;
         for mut proxy in document.proxies {
             // Provider `exclude-type` matches the declared type token, and it
-            // applies before validation so excluded nodes stay inert.
+            // applies before name validation so excluded nodes stay inert.
             if provider_type_excluded(&proxy.kind, &exclude_types) {
+                if decorated_is_global(&proxy.name, prefix, suffix) {
+                    return Err(skipped_global());
+                }
                 continue;
             }
             let source_name = proxy.name.clone();
@@ -2511,18 +3445,31 @@ fn convert_proxy_providers(
             if let Some(filter) = &include
                 && !filter.is_match(&source_name, &context)?
             {
+                if decorated_is_global(&source_name, prefix, suffix) {
+                    return Err(skipped_global());
+                }
                 continue;
             }
             if let Some(filter) = &exclude
                 && filter.is_match(&source_name, &context)?
             {
+                if decorated_is_global(&source_name, prefix, suffix) {
+                    return Err(skipped_global());
+                }
                 continue;
             }
-
-            let final_name = match additional_prefix.as_deref() {
-                Some(prefix) if !prefix.is_empty() => format!("{prefix}{source_name}"),
-                _ => source_name,
+            let final_name = if prefix.is_empty() && suffix.is_empty() {
+                source_name
+            } else {
+                format!("{prefix}{source_name}{suffix}")
             };
+            name_bytes += final_name.len();
+            if name_bytes as u64 > crate::MAX_PROVIDER_BYTES {
+                return Err(ConfigError::Invalid(format!(
+                    "proxy provider `{name}` emitted proxy names exceed {} bytes",
+                    crate::MAX_PROVIDER_BYTES
+                )));
+            }
             if is_reserved(&final_name) {
                 return Err(ConfigError::Invalid(format!(
                     "proxy provider `{name}` produces reserved proxy name `{final_name}`"
@@ -2538,6 +3485,11 @@ fn convert_proxy_providers(
             }
 
             proxy.name = final_name.clone();
+            if let Some(skip) = override_skip_cert_verify {
+                // Explicit true or false replaces the node value; pins and
+                // REALITY are still enforced by the typed converter.
+                proxy.skip_cert_verify = Some(skip);
+            }
             if let Some(udp) = override_udp {
                 proxy.udp = Some(udp);
             }
@@ -2549,22 +3501,29 @@ fn convert_proxy_providers(
                 stats.skip_cert_verify += usize::from(outbound.skips_certificate_verification());
                 outbounds.insert(final_name.clone(), outbound);
                 nodes.push(final_name);
+            } else if final_name.eq_ignore_ascii_case("GLOBAL") {
+                return Err(skipped_global());
             }
         }
 
+        let (url, interval_secs, headers, proxy) = match kind {
+            ProxyProviderKind::Inline => (None, None, BTreeMap::new(), None),
+            _ => (provider.url, provider.interval, headers, provider.proxy),
+        };
         providers.insert(
             name.clone(),
             ProxyProvider {
                 kind,
-                url: provider.url,
+                url,
                 path: resolved,
-                interval_secs: provider.interval,
+                interval_secs,
                 headers,
                 filter: provider.filter,
                 exclude_filter: provider.exclude_filter,
                 additional_prefix,
+                additional_suffix,
                 health_check,
-                proxy: provider.proxy,
+                proxy,
                 nodes,
             },
         );
@@ -2581,7 +3540,7 @@ pub(crate) fn replace_proxy_provider(
     config: &mut Config,
     warnings: &mut Vec<String>,
 ) -> Result<(Vec<MihomoGroup>, BTreeMap<String, AutoMemberUsage>), ConfigError> {
-    let mut raw: MihomoConfig = serde_yaml_ng::from_str(&source.text)?;
+    let mut raw: MihomoConfig = crate::yaml::load(&source.text)?;
     let definition = raw.proxy_providers.remove(name).ok_or_else(|| {
         ConfigError::Invalid(format!(
             "proxy provider `{name}` is absent from the loaded source"
@@ -2609,6 +3568,7 @@ pub(crate) fn replace_proxy_provider(
     if let Some(previous) = config.proxy_providers.get(name) {
         for node in &previous.nodes {
             config.outbounds.remove(node);
+            config.isolated_udp_disabled.remove(node);
         }
     }
     let mut stats = ProxyStats::default();
@@ -2622,6 +3582,18 @@ pub(crate) fn replace_proxy_provider(
         warnings,
     )?;
     config.proxy_providers.extend(updated);
+    // Replace every flag owned by this provider. Old membership is dropped even
+    // when a refreshed node is no longer present; new explicit false values are
+    // merged from this parse only, leaving unrelated entries untouched.
+    if let Some(provider) = config.proxy_providers.get(name) {
+        for node in &provider.nodes {
+            if files.isolated_udp_disabled.contains(node) {
+                config.isolated_udp_disabled.insert(node.clone());
+            } else {
+                config.isolated_udp_disabled.remove(node);
+            }
+        }
+    }
     stats.finish(warnings);
     // Re-expand groups that consume this provider or whose explicit members are
     // typed by its changed nodes. Native TOML overrides keep their own expansion.
@@ -3236,6 +4208,8 @@ fn expand_group(
     parsed.timeout_ms = timeout_ms;
     parsed.lazy = lazy;
     parsed.icon = group.icon.clone();
+    parsed.hidden = group.hidden;
+    parsed.disable_udp = group.disable_udp;
     Ok(parsed)
 }
 
@@ -3247,6 +4221,7 @@ fn convert_dns(
     let hosts = parse_hosts(raw_hosts, "hosts")?;
     let Some(dns) = dns else {
         return Ok(DnsConfig {
+            cache_max_size: MIHOMO_DNS_CACHE_DEFAULT,
             hosts: hosts.addresses,
             host_aliases: hosts.aliases,
             ..DnsConfig::default()
@@ -3304,6 +4279,7 @@ fn convert_dns(
         let servers = parse_servers(&values.into_vec(), &format!("dns.nameserver-policy.{key}"))?;
         nameserver_policy.insert(key, servers);
     }
+    let nameserver_policy = expand_nameserver_policy(nameserver_policy, warnings)?;
 
     let cache_algorithm = match dns.cache_algorithm.as_deref() {
         Some(value) => CacheAlgorithm::parse(value).ok_or_else(|| {
@@ -3313,6 +4289,11 @@ fn convert_dns(
         })?,
         None => CacheAlgorithm::default(),
     };
+    let cache_max_size = resolve_cache_size(
+        dns.cache_max_size,
+        MIHOMO_DNS_CACHE_DEFAULT,
+        "dns.cache-max-size",
+    )?;
     if dns.fallback_filter.is_some() {
         warnings.push("dns.fallback-filter is ignored".to_string());
     }
@@ -3343,6 +4324,7 @@ fn convert_dns(
         direct_nameserver_follow_policy: dns.direct_nameserver_follow_policy.unwrap_or(false),
         prefer_h3: dns.prefer_h3,
         cache_algorithm,
+        cache_max_size,
     })
 }
 
@@ -3471,36 +4453,96 @@ rules: ['MATCH,DIRECT']
     }
 
     #[test]
-    fn unsupported_proxy_access_controls_fail_without_disclosing_values() {
+    fn zero_listener_ports_disable_only_their_listener() {
+        let loaded =
+            crate::parse_mihomo("mixed-port: 0\nsocks-port: 7892\nrules: ['MATCH,DIRECT']\n")
+                .expect("one enabled listener");
+        assert_eq!(loaded.config.inbounds.len(), 1);
+        assert_eq!(loaded.config.inbounds[0].name, "socks");
+
+        let error =
+            crate::parse_mihomo("mixed-port: 0\nport: 0\nsocks-port: 0\nrules: ['MATCH,DIRECT']\n")
+                .expect_err("no enabled listener");
+        assert!(error.to_string().contains("enables no inbound listener"));
+    }
+
+    #[test]
+    fn blank_controller_disables_api_and_localhost_stays_loopback() {
+        let loaded = crate::parse_mihomo(
+            "mixed-port: 7890\nexternal-controller: ''\nrules: ['MATCH,DIRECT']\n",
+        )
+        .expect("blank controller");
+        assert!(loaded.config.api.is_none());
+        assert!(loaded.warnings.is_empty());
+
+        let loaded = crate::parse_mihomo(
+            "mixed-port: 7890\nexternal-controller: 'LOCALHOST:9090'\nrules: ['MATCH,DIRECT']\n",
+        )
+        .expect("loopback controller");
+        let api = loaded.config.api.expect("api");
+        assert_eq!(api.listen, "127.0.0.1:9090".parse().expect("address"));
+        assert!(loaded.warnings.is_empty());
+
+        for controller in [":0", "localhost:0", "127.0.0.1:0"] {
+            let error = crate::parse_mihomo(&format!(
+                "mixed-port: 7890\nexternal-controller: '{controller}'\nrules: ['MATCH,DIRECT']\n"
+            ))
+            .expect_err("ephemeral controller");
+            assert!(error.to_string().contains("must not be zero"));
+        }
+    }
+
+    #[test]
+    fn maps_proxy_access_controls_and_rejects_malformed_shapes() {
         for port in ["mixed-port", "port", "socks-port"] {
-            for (key, value) in [
-                ("authentication", "['fixture-user:fixture-pass']"),
-                ("authentication", "'fixture-user:fixture-pass'"),
-                ("lan-allowed-ips", "[192.0.2.0/24]"),
-                ("lan-disallowed-ips", "['2001:db8::/32']"),
-            ] {
-                for allow in [false, true] {
-                    let yaml = format!(
-                        r#"
+            for allow in [false, true] {
+                let yaml = format!(
+                    r#"
 {port}: 7890
 allow-lan: {allow}
-{key}: {value}
+authentication: ['fixture-user:fixture-pass']
+lan-allowed-ips: ['192.0.2.0/24']
+lan-disallowed-ips: ['192.0.2.66/32']
+skip-auth-prefixes: ['192.0.2.0/28']
 external-controller: ':9090'
 secret: fixture-secret
 rules: ['MATCH,DIRECT']
 "#
-                    );
-                    let error = crate::parse_mihomo(&yaml).expect_err("unprotected proxy");
-                    assert!(matches!(error, ConfigError::Unsupported(_)));
-                    let message = error.to_string();
-                    assert!(message.contains(key));
-                    assert!(message.contains("[mihomo-inbound-access]"));
-                    assert!(!message.contains("fixture-"));
-                    assert!(!message.contains("192.0.2."));
-                    assert!(!message.contains("2001:db8:"));
-                }
+                );
+                let loaded = crate::parse_mihomo(&yaml).expect("protected proxy");
+                let name = port.trim_end_matches("-port");
+                let name = if port == "port" { "http" } else { name };
+                assert!(loaded.config.inbound_access.contains_key(name));
+                assert!(matches!(
+                    loaded
+                        .config
+                        .resolve_inbound_access(name, "192.0.2.20".parse().expect("ip")),
+                    xudao_common::inbound::InboundAccess::Authenticate(_)
+                ));
+                assert!(matches!(
+                    loaded
+                        .config
+                        .resolve_inbound_access(name, "192.0.2.66".parse().expect("ip")),
+                    xudao_common::inbound::InboundAccess::Deny
+                ));
+                let debug = format!("{:?}", loaded.config.inbound_access);
+                assert!(!debug.contains("fixture-user"));
+                assert!(!debug.contains("192.0.2."));
             }
         }
+        for value in ["'fixture-user:fixture-pass'", "{user: pass}"] {
+            let yaml =
+                format!("mixed-port: 7890\nauthentication: {value}\nrules: ['MATCH,DIRECT']\n");
+            let error = crate::parse_mihomo(&yaml).expect_err("malformed authentication");
+            assert!(matches!(error, ConfigError::Unsupported(_)));
+            let message = error.to_string();
+            assert!(message.contains("[mihomo-inbound-access]"));
+            assert!(!message.contains("fixture-"));
+        }
+        let yaml = "mixed-port: 7890\nlisteners:\n  - name: tls\n    type: http\n    port: 1080\n    certificate: /private/cert.pem\nrules: ['MATCH,DIRECT']\n";
+        let error = crate::parse_mihomo(yaml).expect_err("TLS listener stays closed");
+        assert!(error.to_string().contains("[mihomo-inbound-access]"));
+        assert!(!error.to_string().contains("/private/cert.pem"));
     }
 
     #[test]
@@ -3571,6 +4613,132 @@ rules: ['MATCH,DIRECT']
         let loaded = crate::parse_mihomo("mixed-port: 7890\nrules: ['MATCH,DIRECT']\n")
             .expect("config should parse");
         assert_eq!(loaded.config.dns.cache_algorithm, CacheAlgorithm::Lru);
+    }
+
+    #[test]
+    fn parses_dns_cache_size_defaults_and_aliases() {
+        for yaml in [
+            "mixed-port: 7890\nrules: ['MATCH,DIRECT']\n",
+            "mixed-port: 7890\ndns: {}\nrules: ['MATCH,DIRECT']\n",
+        ] {
+            let loaded = crate::parse_mihomo(yaml).expect("config should parse");
+            assert_eq!(loaded.config.dns.cache_max_size, 4096, "{yaml}");
+        }
+
+        for (settings, expected) in [
+            ("", 4096),
+            ("cache-size: 0", 4096),
+            ("cache-size: 8192", 8192),
+            ("cache-max-size: 8192", 8192),
+            ("cache-max-size: 12288", 12288),
+        ] {
+            let loaded = crate::parse_mihomo(&format!(
+                "mixed-port: 7890\ndns: {{enable: true, {settings}}}\nrules: ['MATCH,DIRECT']\n"
+            ))
+            .expect("config should parse");
+            assert_eq!(loaded.config.dns.cache_max_size, expected, "{settings}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_or_conflicting_dns_cache_sizes() {
+        for settings in ["cache-size: -1", "cache-max-size: 65537"] {
+            let error = crate::parse_mihomo(&format!(
+                "mixed-port: 7890\ndns: {{enable: true, {settings}}}\nrules: ['MATCH,DIRECT']\n"
+            ))
+            .expect_err("invalid cache size");
+            assert!(error.to_string().contains("[dns-cache-size]"), "{error}");
+        }
+
+        let error = crate::parse_mihomo(
+            "mixed-port: 7890\ndns: {enable: true, cache-size: 8192, cache-max-size: 4096}\nrules: ['MATCH,DIRECT']\n",
+        )
+        .expect_err("conflicting aliases");
+        assert!(error.to_string().contains("cache"), "{error}");
+    }
+
+    #[test]
+    fn expands_compound_nameserver_policy_keys_for_dns_geosites() {
+        let loaded = crate::parse_mihomo(
+            r#"
+mixed-port: 7890
+dns:
+  enable: true
+  listen: 127.0.0.1:1053
+  nameserver: [1.1.1.1]
+  nameserver-policy:
+    "geosite:cn,private,apple": [223.5.5.5]
+    "www.baidu.com,+.google.cn": [114.114.114.114]
+rules: ['MATCH,DIRECT']
+"#,
+        )
+        .expect("config should parse");
+        assert_eq!(
+            loaded
+                .config
+                .dns
+                .nameserver_policy
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "geosite:cn",
+                "geosite:private",
+                "geosite:apple",
+                "www.baidu.com",
+                "+.google.cn"
+            ]
+        );
+        assert_eq!(
+            loaded.config.dns.geosite_codes(),
+            ["apple", "cn", "private"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        );
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    }
+
+    #[test]
+    fn warns_and_keeps_first_on_conflicting_compound_policy_keys() {
+        let loaded = crate::parse_mihomo(
+            r#"
+mixed-port: 7890
+dns:
+  enable: true
+  listen: 127.0.0.1:1053
+  nameserver: [1.1.1.1]
+  nameserver-policy:
+    "a.test,b.test": [1.1.1.1]
+    "b.test": [8.8.8.8]
+rules: ['MATCH,DIRECT']
+"#,
+        )
+        .expect("config should parse");
+        assert_eq!(
+            loaded.config.dns.nameserver_policy["b.test"][0].value,
+            "1.1.1.1"
+        );
+        assert_eq!(loaded.warnings.len(), 1);
+        assert!(loaded.warnings[0].contains("b.test"));
+        assert!(!loaded.warnings[0].contains("8.8.8.8"));
+    }
+
+    #[test]
+    fn rejects_empty_compound_nameserver_policy_patterns() {
+        let error = crate::parse_mihomo(
+            r#"
+mixed-port: 7890
+dns:
+  enable: true
+  nameserver: [1.1.1.1]
+  nameserver-policy:
+    "a.test,,b.test": [223.5.5.5]
+rules: ['MATCH,DIRECT']
+"#,
+        )
+        .expect_err("empty pattern");
+        assert!(error.to_string().contains("empty pattern"), "{error}");
     }
 
     #[test]
@@ -3866,6 +5034,479 @@ rules:
                 .warnings
                 .iter()
                 .any(|warning| warning.contains("interval is ignored"))
+        );
+    }
+
+    #[test]
+    fn derives_default_http_proxy_provider_cache_path() {
+        use crate::fetch::{HttpCacheKind, default_http_cache_relative};
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let url = "https://example.invalid/feed.yaml?x=1";
+        let relative = default_http_cache_relative(HttpCacheKind::Proxy, url);
+        let cache = directory.path().join(&relative);
+        std::fs::create_dir_all(cache.parent().expect("cache parent")).expect("cache dir");
+        std::fs::write(&cache, "proxies:\n  - {name: n1, type: direct}\n").expect("cache");
+
+        for path in ["", "    \n    path: ''"] {
+            let config = format!(
+                r#"
+mixed-port: 7890
+proxy-providers:
+  feed:
+    type: http
+    url: '{url}'
+    {path}
+proxy-groups:
+  - {{name: exit, type: select, use: [feed]}}
+rules: ['MATCH,exit']
+"#
+            );
+            let result = parse_with_base(&config, directory.path());
+            assert_eq!(result.config.proxy_providers["feed"].path, cache);
+            assert_eq!(result.config.proxy_providers["feed"].nodes, ["n1"]);
+        }
+    }
+
+    #[test]
+    fn derives_default_http_rule_provider_cache_path() {
+        use crate::fetch::{HttpCacheKind, default_http_cache_relative};
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let url = "https://example.invalid/rules.yaml";
+        let relative = default_http_cache_relative(HttpCacheKind::Rule, url);
+        let cache = directory.path().join(&relative);
+        std::fs::create_dir_all(cache.parent().expect("cache parent")).expect("cache dir");
+        std::fs::write(
+            &cache,
+            "payload:\n  - '+.ads.example'\n  - tracker.example\n",
+        )
+        .expect("cache");
+
+        let config = format!(
+            r#"
+mixed-port: 7890
+rule-providers:
+  ads:
+    type: http
+    behavior: domain
+    url: '{url}'
+rules:
+  - RULE-SET,ads,REJECT
+  - MATCH,DIRECT
+"#
+        );
+        let result = parse_with_base(&config, directory.path());
+        assert_eq!(
+            result.config.rule_provider_caches["ads"].path,
+            directory
+                .path()
+                .join("rules/5d606798ff54efae1f162b68771c8268")
+        );
+        assert_eq!(result.config.rule_providers["ads"].rule_count, 2);
+    }
+
+    #[test]
+    fn accepts_no_resolve_on_ip_and_domain_rule_sets() {
+        use xudao_rules::{RuleSetBehavior, RuleSetMatcher};
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("private.yaml"),
+            "payload:\n  - 10.0.0.0/8\n  - 192.168.0.0/16\n",
+        )
+        .expect("private IPs");
+        std::fs::write(
+            directory.path().join("domains.yaml"),
+            "payload:\n  - '+.example.org'\n  - example.net\n",
+        )
+        .expect("domains");
+        let config = r#"
+mixed-port: 7890
+rule-providers:
+  private_ip: {type: file, behavior: ipcidr, path: private.yaml}
+  domains: {type: file, behavior: domain, path: domains.yaml}
+rules:
+  - RULE-SET,private_ip,DIRECT,no-resolve
+  - RULE-SET,domains,DIRECT,no-resolve
+  - MATCH,DIRECT
+"#;
+        let result = parse_with_base(config, directory.path());
+        assert_eq!(result.config.rules.len(), 3);
+        match &result.config.rules[0] {
+            Rule::RuleSet {
+                name,
+                behavior: RuleSetBehavior::IpCidr,
+                matcher: RuleSetMatcher::Ip(matcher),
+                target,
+            } => {
+                assert_eq!(name, "private_ip");
+                assert_eq!(target, "DIRECT");
+                assert!(matcher.contains("10.1.2.3".parse().expect("ip")));
+                assert!(result.config.rules[0].no_resolve());
+            }
+            other => panic!("expected IP rule set, got {other:?}"),
+        }
+        assert!(matches!(
+            &result.config.rules[1],
+            Rule::RuleSet {
+                name,
+                behavior: RuleSetBehavior::Domain,
+                matcher: RuleSetMatcher::Domain(_),
+                target,
+            } if name == "domains" && target == "DIRECT"
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_rule_set_options() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("private.yaml"),
+            "payload:\n  - 10.0.0.0/8\n",
+        )
+        .expect("private IPs");
+        std::fs::write(
+            directory.path().join("classic.yaml"),
+            "payload:\n  - DOMAIN,example.com\n",
+        )
+        .expect("classical");
+        let base = r#"
+mixed-port: 7890
+rule-providers:
+  private_ip: {type: file, behavior: ipcidr, path: private.yaml}
+  classic: {type: file, behavior: classical, path: classic.yaml}
+rules:
+"#;
+        for rule in [
+            "RULE-SET,private_ip,DIRECT,resolve",
+            "RULE-SET,private_ip,DIRECT,",
+            "RULE-SET,private_ip,DIRECT,no_resolve",
+            "RULE-SET,private_ip,DIRECT,no-resolve,extra",
+            "RULE-SET,private_ip",
+        ] {
+            let error = parse_at(
+                &format!("{base}  - {rule}\n  - MATCH,DIRECT\n"),
+                Some(directory.path()),
+            )
+            .expect_err("invalid option");
+            assert!(
+                error.to_string().contains("RULE-SET expects 3 or 4 fields")
+                    || error
+                        .to_string()
+                        .contains("RULE-SET fourth field must be no-resolve"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn classical_no_resolve_forces_ip_entries() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("classic.yaml"),
+            "payload:\n  - IP-CIDR,10.0.0.0/8\n  - DOMAIN-SUFFIX,example.com\n  - SRC-IP-CIDR,192.168.0.0/16\n",
+        )
+        .expect("classical");
+        let config = r#"
+mixed-port: 7890
+rule-providers:
+  classic: {type: file, behavior: classical, path: classic.yaml}
+rules:
+  - RULE-SET,classic,DIRECT,no-resolve
+  - MATCH,DIRECT
+"#;
+        let result = parse_with_base(config, directory.path());
+        assert!(matches!(
+            &result.config.rules[0],
+            Rule::IpCidr { no_resolve: true, target, .. } if target == "DIRECT"
+        ));
+        assert!(matches!(
+            &result.config.rules[1],
+            Rule::DomainSuffix { target, .. } if target == "DIRECT"
+        ));
+        assert!(matches!(
+            &result.config.rules[2],
+            Rule::SrcIpCidr { target, .. } if target == "DIRECT"
+        ));
+    }
+
+    #[test]
+    fn expands_ordered_guarded_rule_set_entries_in_sub_rules() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("ips.yaml"),
+            "payload:\n  - 10.0.0.0/8\n  - 192.0.2.0/24\n",
+        )
+        .expect("ips");
+        let config = r#"
+mixed-port: 7890
+rule-providers:
+  private: {type: file, behavior: ipcidr, path: ips.yaml}
+sub-rules:
+  web:
+    - RULE-SET,private,DIRECT,no-resolve
+    - DOMAIN,example.com,REJECT
+rules:
+  - SUB-RULE,(DST-PORT,443),web
+  - MATCH,DIRECT
+"#;
+        let result = parse_with_base(config, directory.path());
+        assert_eq!(result.config.rules.len(), 3);
+        match &result.config.rules[0] {
+            Rule::And { rules, target } => {
+                assert_eq!(target, "DIRECT");
+                assert!(matches!(&rules[0], Rule::DstPort { value: 443, .. }));
+                assert!(matches!(&rules[1], Rule::RuleSet { .. }));
+                assert!(rules[1].no_resolve());
+            }
+            other => panic!("expected guarded rule set, got {other:?}"),
+        }
+        match &result.config.rules[1] {
+            Rule::And { rules, target } => {
+                assert_eq!(target, "REJECT");
+                assert!(matches!(&rules[1], Rule::Domain { value, .. } if value == "example.com"));
+            }
+            other => panic!("expected guarded domain, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn innocent_rule_set_substrings_are_not_rejected() {
+        let config = r#"
+mixed-port: 7890
+proxy-groups:
+  - {name: rule-set-group, type: select, proxies: [DIRECT]}
+sub-rules:
+  web:
+    - MATCH,DIRECT
+rules:
+  - AND,((DOMAIN,rule-set.example),(DST-PORT,443)),rule-set-group
+  - SUB-RULE,(DOMAIN,web.test),web
+  - MATCH,DIRECT
+"#;
+        let result = parse_with_base(config, Path::new("."));
+        assert_eq!(result.config.rules.len(), 3);
+        assert!(matches!(
+            &result.config.rules[0],
+            Rule::And { rules, target } if target == "rule-set-group"
+                && matches!(&rules[0], Rule::Domain { value, .. } if value == "rule-set.example")
+        ));
+    }
+
+    #[test]
+    fn rejects_rule_set_in_sub_rule_guard_with_a_hint() {
+        let config = r#"
+mixed-port: 7890
+sub-rules:
+  web:
+    - MATCH,DIRECT
+rules:
+  - SUB-RULE,(RULE-SET,peer),web
+  - MATCH,DIRECT
+"#;
+        let error = parse_at(config, None).expect_err("guard rule set");
+        assert!(error.to_string().contains("rule-set-condition"), "{error}");
+    }
+
+    #[test]
+    fn rejects_rule_set_inside_logical_conditions_with_a_hint() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("ips.yaml"),
+            "payload:\n  - 10.0.0.0/8\n",
+        )
+        .expect("ips");
+        let config = r#"
+mixed-port: 7890
+rule-providers:
+  private: {type: file, behavior: ipcidr, path: ips.yaml}
+rules:
+  - AND,((DST-PORT,443),(RULE-SET,private)),DIRECT
+  - MATCH,DIRECT
+"#;
+        let error = parse_at(config, Some(directory.path())).expect_err("nested rule set");
+        assert!(error.to_string().contains("rule-set-condition"), "{error}");
+    }
+
+    #[test]
+    fn deferred_classical_rule_provider_cannot_bypass_no_resolve() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            r#"
+mixed-port: 7890
+rule-providers:
+  classic: {type: http, behavior: classical, path: classic.yaml, url: 'https://example.invalid/classic.yaml', proxy: DIRECT}
+rules:
+  - RULE-SET,classic,DIRECT,no-resolve
+  - MATCH,DIRECT
+"#,
+        )
+        .expect("configuration");
+        let fetch = |_: &crate::Config, _: &str, _: url::Url, _: http::HeaderMap| {
+            Err::<Vec<u8>, _>(crate::ProviderRefreshError::new(
+                "fetch-transport",
+                "synthetic failure",
+            ))
+        };
+        match crate::prepare_from_path_with_routes(
+            &path,
+            directory.path(),
+            &fetch as &crate::ProviderSeedFetcher,
+        ) {
+            Ok(_) => {}
+            Err(error) => panic!("deferred classical no-resolve was rejected: {error}"),
+        }
+    }
+
+    #[test]
+    fn inline_providers_register_typed_payloads_without_origins() {
+        use xudao_rules::RuleSetMatcher;
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let config = r#"
+mixed-port: 7890
+proxy-providers:
+  nodes:
+    type: inline
+    url: 'https://ignored.invalid/list'
+    path: ignored.yaml
+    interval: 60
+    filter: '^keep'
+    override: {additional-prefix: '[p] ', additional-suffix: ' [i]', udp: true}
+    payload:
+      - {name: keep node, type: socks5, server: 127.0.0.1, port: 1}
+      - {name: drop node, type: socks5, server: 127.0.0.1, port: 2}
+proxy-groups:
+  - {name: auto, type: select, use: [nodes], filter: '\[i\]$'}
+rule-providers:
+  domain_rules: {type: inline, behavior: domain, format: mrs, payload: ['exact.example', '+.suffix.example', '*.wild.example']}
+rules:
+  - RULE-SET,domain_rules,REJECT
+  - MATCH,auto
+"#;
+        let result = parse_with_base(config, directory.path());
+        let provider = &result.config.proxy_providers["nodes"];
+        assert_eq!(provider.kind, ProxyProviderKind::Inline);
+        assert_eq!(provider.nodes, ["[p] keep node [i]"]);
+        assert!(provider.url.is_none() && provider.path.as_os_str().is_empty());
+        assert_eq!(provider.interval_secs, None);
+        assert_eq!(provider.additional_suffix.as_deref(), Some(" [i]"));
+        assert_eq!(result.config.groups["auto"].members, ["[p] keep node [i]"]);
+        assert!(result.config.rule_provider_caches.is_empty());
+
+        let rule = &result.config.rule_providers["domain_rules"];
+        assert_eq!(rule.kind, ProxyProviderKind::Inline);
+        assert_eq!(
+            (
+                rule.behavior.as_str(),
+                rule.format.as_str(),
+                rule.rule_count
+            ),
+            ("domain", "mrs", 3)
+        );
+        let Rule::RuleSet {
+            matcher: RuleSetMatcher::Domain(matcher),
+            ..
+        } = &result.config.rules[0]
+        else {
+            panic!("expected an inline domain rule set");
+        };
+        assert!(matcher.matches("exact.example"));
+        assert!(!matcher.matches("sub.exact.example"));
+        assert!(matcher.matches("suffix.example"));
+        assert!(matcher.matches("a.suffix.example"));
+        assert!(matcher.matches("one.wild.example"));
+        assert!(!matcher.matches("wild.example"));
+        assert!(!matcher.matches("two.one.wild.example"));
+
+        for (kind, provider) in [
+            ("proxy", "proxy-providers:\n  missing: {type: inline}"),
+            (
+                "rule",
+                "rule-providers:\n  missing: {type: inline, behavior: domain}",
+            ),
+        ] {
+            let error = parse_at(
+                &format!("mixed-port: 7890\n{provider}\nrules: ['MATCH,DIRECT']\n"),
+                Some(directory.path()),
+            )
+            .expect_err("missing inline payload");
+            assert!(
+                error.to_string().contains("missing payload"),
+                "{kind}: {error}"
+            );
+        }
+
+        let empty = parse_at(
+            "mixed-port: 7890\n\
+             proxy-providers:\n  empty: {type: inline, payload: []}\n\
+             rule-providers:\n  empty: {type: inline, behavior: domain, payload: []}\n\
+             rules: ['MATCH,DIRECT']\n",
+            Some(directory.path()),
+        )
+        .expect("empty inline payloads");
+        assert!(empty.config.proxy_providers["empty"].nodes.is_empty());
+        assert!(empty.config.rule_provider_caches.is_empty());
+    }
+
+    #[test]
+    fn provider_update_reapplies_additional_suffix_to_effective_names() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let nodes = directory.path().join("nodes.yaml");
+        std::fs::write(
+            &nodes,
+            "proxies:\n  - {name: old, type: socks5, server: 127.0.0.1, port: 1}\n",
+        )
+        .expect("nodes");
+        let path = directory.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            r#"
+mixed-port: 7890
+proxy-providers:
+  p: {type: file, path: nodes.yaml, override: {additional-prefix: '[p] ', additional-suffix: ' [s]'}}
+proxy-groups:
+  - {name: g, type: select, use: [p], filter: '^\[p\] '}
+rules: ['MATCH,g']
+"#,
+        )
+        .expect("configuration");
+        let fetch = |_: &crate::Config, _: &str, _: url::Url, _: http::HeaderMap| {
+            Err::<Vec<u8>, _>(crate::ProviderRefreshError::new(
+                "fetch-transport",
+                "synthetic failure",
+            ))
+        };
+        let config = crate::prepare_from_path_with_routes(
+            &path,
+            directory.path(),
+            &fetch as &crate::ProviderSeedFetcher,
+        )
+        .expect("prepare")
+        .publish()
+        .expect("publish")
+        .config;
+        assert_eq!(config.proxy_providers["p"].nodes, ["[p] old [s]"]);
+        assert_eq!(config.groups["g"].members, ["[p] old [s]"]);
+
+        std::fs::write(
+            &nodes,
+            "proxies:\n  - {name: new, type: socks5, server: 127.0.0.1, port: 3}\n",
+        )
+        .expect("updated nodes");
+        let next = config
+            .prepare_provider_update(&config.rules, crate::ProviderSource::Proxy, "p", None)
+            .expect("provider update")
+            .config
+            .expect("changed provider body");
+        assert_eq!(next.proxy_providers["p"].nodes, ["[p] new [s]"]);
+        assert_eq!(next.groups["g"].members, ["[p] new [s]"]);
+        assert_eq!(
+            next.proxy_providers["p"].additional_suffix.as_deref(),
+            Some(" [s]")
         );
     }
 
@@ -4238,6 +5879,388 @@ rules: ['MATCH,tr']
                 .iter()
                 .any(|warning| warning.contains("skip-cert-verify"))
         );
+    }
+
+    #[test]
+    fn provider_override_skip_cert_verify_is_typed_and_reversible() {
+        let directory = tempfile::tempdir().expect("temp");
+        std::fs::write(
+            directory.path().join("nodes.yaml"),
+            "proxies:\n  - {name: west, type: trojan, server: 192.0.2.1, port: 443, password: fixture, sni: example.invalid}\n  - {name: pinned, type: trojan, server: 192.0.2.2, port: 443, password: fixture, sni: example.invalid, skip-cert-verify: true}\n",
+        )
+        .expect("write nodes");
+        for (value, expected) in [("true", true), ("false", false)] {
+            let config = format!(
+                "mixed-port: 7890\nproxy-providers:\n  p: {{type: file, path: nodes.yaml, override: {{skip-cert-verify: {value}}}}}\nproxy-groups:\n  - {{name: all, type: select, use: [p]}}\nrules: ['MATCH,all']\n"
+            );
+            let result = parse_at(&config, Some(directory.path())).expect("parse");
+            match result.config.resolve_outbound("west") {
+                Some(Outbound::Trojan(settings)) => assert_eq!(settings.skip_cert_verify, expected),
+                other => panic!("expected trojan, got {other:?}"),
+            }
+            match result.config.resolve_outbound("pinned") {
+                Some(Outbound::Trojan(settings)) => assert_eq!(settings.skip_cert_verify, expected),
+                other => panic!("expected trojan, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn provider_override_security_fields_fail_closed_and_hints_warn() {
+        let directory = tempfile::tempdir().expect("temp");
+        std::fs::write(
+            directory.path().join("nodes.yaml"),
+            "proxies:\n  - {name: west, type: trojan, server: 192.0.2.1, port: 443, password: fixture, sni: example.invalid}\n",
+        )
+        .expect("write nodes");
+        let rejected = "mixed-port: 7890\nproxy-providers:\n  p: {type: file, path: nodes.yaml, override: {name-cert-verify: true}}\nproxy-groups:\n  - {name: all, type: select, use: [p]}\nrules: ['MATCH,all']\n";
+        let error = parse_at(rejected, Some(directory.path())).expect_err("must fail closed");
+        assert!(
+            format!("{error}").contains("[provider-override-unsupported]"),
+            "{error}"
+        );
+        let hinted = "mixed-port: 7890\nproxy-providers:\n  p: {type: file, path: nodes.yaml, override: {tfo: true}}\nproxy-groups:\n  - {name: all, type: select, use: [p]}\nrules: ['MATCH,all']\n";
+        let result = parse_at(hinted, Some(directory.path())).expect("hint tolerated");
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("override hint `tfo`"))
+        );
+    }
+
+    #[test]
+    fn proxy_security_options_skip_the_node_without_echoing_values() {
+        for (field, value) in [
+            ("dialer-proxy", "upstream"),
+            ("interface-name", "wan0"),
+            ("routing-mark", "1234"),
+            ("name-cert-verify", "true"),
+            ("encryption", "mlkem768x25519plus"),
+            (
+                "fingerprint",
+                "abababababababababababababababababababababababababababababababababab",
+            ),
+        ] {
+            // Unreferenced: the node is dropped with the usual aggregate warning.
+            let unused = format!(
+                "mixed-port: 7890\nproxies:\n  - name: tr\n    type: trojan\n    server: 192.0.2.1\n    port: 443\n    password: fixture\n    sni: example.invalid\n    {field}: {value}\nrules: ['MATCH,DIRECT']\n"
+            );
+            let result = parse(&unused).unwrap_or_else(|error| panic!("{field}: {error}"));
+            let warning = result
+                .warnings
+                .iter()
+                .find(|warning| warning.contains("[proxy-unsupported-option]"))
+                .unwrap_or_else(|| panic!("{field}: missing skip warning: {:?}", result.warnings));
+            assert!(
+                warning.contains("skipped 1 proxy node(s)"),
+                "{field}: {warning}"
+            );
+            assert!(!warning.contains("192.0.2.1"), "{field}: {warning}");
+            assert!(!warning.contains(value), "{field}: {warning}");
+
+            // The dropped node is not an outbound, so it can never route and any
+            // reference to it stays unknown for the engine to reject on use.
+            assert!(
+                result.config.resolve_outbound("tr").is_none(),
+                "{field} must not route"
+            );
+        }
+        let hinted = "mixed-port: 7890\nproxies:\n  - {name: tr, type: trojan, server: 192.0.2.1, port: 443, password: fixture, sni: example.invalid, tfo: true}\nrules: ['MATCH,tr']\n";
+        assert!(parse(hinted).is_ok(), "optional hints stay non-fatal");
+    }
+
+    #[test]
+    fn provider_override_keeps_only_canonical_tls_spelling() {
+        let directory = tempfile::tempdir().expect("temp");
+        std::fs::write(
+            directory.path().join("nodes.yaml"),
+            "proxies:\n  - {name: west, type: trojan, server: 192.0.2.1, port: 443, password: fixture, sni: example.invalid}\n",
+        )
+        .expect("write nodes");
+        let base = "mixed-port: 7890\nproxy-providers:\n  p: {type: file, path: nodes.yaml, override: {%KEY%}}\nproxy-groups:\n  - {name: all, type: select, use: [p]}\nrules: ['MATCH,all']\n";
+        for insecure in [
+            "skip_cert_verify: true",
+            "allow-insecure: true",
+            "allow_insecure: true",
+        ] {
+            let config = base.replace("%KEY%", insecure);
+            let result =
+                parse_at(&config, Some(directory.path())).expect("non-canonical tolerated");
+            match result.config.resolve_outbound("west") {
+                Some(Outbound::Trojan(settings)) => assert!(
+                    !settings.skip_cert_verify,
+                    "`{insecure}` must not weaken verification"
+                ),
+                other => panic!("expected trojan, got {other:?}"),
+            }
+            assert!(
+                result
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("override has unsupported keys"))
+            );
+        }
+        for malformed in ["'sensitive-marker'", "[true]"] {
+            let config = base.replace("%KEY%", &format!("skip-cert-verify: {malformed}"));
+            let error = parse_at(&config, Some(directory.path())).expect_err("malformed");
+            let text = format!("{error}");
+            assert!(text.contains("[provider-override-invalid]"), "{text}");
+            assert!(!text.contains("sensitive-marker"), "{text}");
+        }
+    }
+
+    #[test]
+    fn provider_dialer_chain_is_refused_before_any_read() {
+        let directory = tempfile::tempdir().expect("temp");
+        // Missing file proves the refusal happens before the provider read.
+        let file = "mixed-port: 7890\nproxy-providers:\n  p: {type: file, path: missing.yaml, dialer-proxy: upstream}\nproxy-groups:\n  - {name: all, type: select, use: [p]}\nrules: ['MATCH,all']\n";
+        let error = parse_at(file, Some(directory.path())).expect_err("file chain");
+        assert!(
+            format!("{error}").contains("[provider-dialer-proxy]"),
+            "{error}"
+        );
+        let http = "mixed-port: 7890\nproxy-providers:\n  p: {type: http, url: 'http://192.0.2.1/s.yaml', dialer-proxy: upstream}\nproxy-groups:\n  - {name: all, type: select, use: [p]}\nrules: ['MATCH,all']\n";
+        let error = parse(http).expect_err("http chain");
+        assert!(
+            format!("{error}").contains("[provider-dialer-proxy]"),
+            "{error}"
+        );
+        let inline = "mixed-port: 7890\nproxy-providers:\n  p:\n    type: inline\n    dialer-proxy: upstream\n    payload:\n      - {name: west, type: trojan, server: 192.0.2.1, port: 443, password: fixture, sni: example.invalid}\nproxy-groups:\n  - {name: all, type: select, use: [p]}\nrules: ['MATCH,all']\n";
+        let error = parse(inline).expect_err("inline chain");
+        assert!(
+            format!("{error}").contains("[provider-dialer-proxy]"),
+            "{error}"
+        );
+        // Explicit empty override clears the chain, matching the reference order.
+        let cleared = "mixed-port: 7890\nproxy-providers:\n  p: {type: inline, dialer-proxy: '', payload: [{name: west, type: trojan, server: 192.0.2.1, port: 443, password: fixture, sni: example.invalid}]}\nproxy-groups:\n  - {name: all, type: select, use: [p]}\nrules: ['MATCH,all']\n";
+        assert!(parse(cleared).is_ok(), "neutral provider chain is honored");
+        let cleared_by_override = "mixed-port: 7890\nproxy-providers:\n  p: {type: inline, dialer-proxy: upstream, override: {dialer-proxy: ''}, payload: [{name: west, type: trojan, server: 192.0.2.1, port: 443, password: fixture, sni: example.invalid}]}\nproxy-groups:\n  - {name: all, type: select, use: [p]}\nrules: ['MATCH,all']\n";
+        assert!(
+            parse(cleared_by_override).is_ok(),
+            "empty override clears the chain"
+        );
+    }
+
+    #[test]
+    fn provider_override_tls_material_fails_closed_and_inert_keys_warn() {
+        let directory = tempfile::tempdir().expect("temp");
+        std::fs::write(
+            directory.path().join("nodes.yaml"),
+            "proxies:\n  - {name: west, type: trojan, server: 192.0.2.1, port: 443, password: fixture, sni: example.invalid}\n",
+        )
+        .expect("write nodes");
+        let base = "mixed-port: 7890\nproxy-providers:\n  p: {type: file, path: nodes.yaml, override: {%KEY%}}\nproxy-groups:\n  - {name: all, type: select, use: [p]}\nrules: ['MATCH,all']\n";
+        for field in [
+            "pinned-peer-cert-sha256: abc123",
+            "certificate-fingerprint: abc123",
+            "fingerprint: abc123",
+            "certificate: cert.pem",
+            "ca: ca.pem",
+            "client-cert: cert.pem",
+            "client-key: key.pem",
+            "private-key: key.pem",
+            "public-key: key.pem",
+        ] {
+            let error =
+                parse_at(&base.replace("%KEY%", field), Some(directory.path())).expect_err(field);
+            let text = format!("{error}");
+            assert!(
+                text.contains("[provider-override-unsupported]"),
+                "{field}: {text}"
+            );
+            assert!(!text.contains("abc123"), "{field}: {text}");
+            assert!(!text.contains("pem"), "{field}: {text}");
+        }
+        let inert = parse_at(
+            &base.replace("%KEY%", "unknown-inert: 1"),
+            Some(directory.path()),
+        )
+        .expect("inert key warns");
+        assert!(
+            inert
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("override has unsupported keys: unknown-inert"))
+        );
+    }
+
+    #[test]
+    fn provider_chain_clear_requires_the_canonical_empty_string() {
+        let config = |chain: &str, override_clause: &str| {
+            format!(
+                "mixed-port: 7890\nproxy-providers:\n  p: {{type: inline, dialer-proxy: {chain}, override: {override_clause}, payload: [{{name: west, type: trojan, server: 192.0.2.1, port: 443, password: fixture, sni: example.invalid}}]}}\nproxy-groups:\n  - {{name: all, type: select, use: [p]}}\nrules: ['MATCH,all']\n"
+            )
+        };
+        for (chain, clause) in [("''", "{}"), ("up", "{dialer-proxy: ''}")] {
+            assert!(parse(&config(chain, clause)).is_ok(), "{chain}/{clause}");
+        }
+        // Standalone nonempty underscore spellings are chain requirements too.
+        for underscore in [
+            "{dialer_proxy: hop}",
+            "{dialer_proxy: ' '}",
+            "{dialer_proxy: true}",
+        ] {
+            let error = parse(&config("''", underscore)).expect_err("override underscore");
+            assert!(
+                format!("{error}").contains("[provider-dialer-proxy]"),
+                "{underscore}: {error}"
+            );
+        }
+        let provider_underscore = "mixed-port: 7890\nproxy-providers:\n  p: {type: inline, dialer_proxy: hop, payload: [{name: west, type: trojan, server: 192.0.2.1, port: 443, password: fixture, sni: example.invalid}]}\nproxy-groups:\n  - {name: all, type: select, use: [p]}\nrules: ['MATCH,all']\n";
+        let error = parse(provider_underscore).expect_err("provider underscore");
+        assert!(
+            format!("{error}").contains("[provider-dialer-proxy]"),
+            "{error}"
+        );
+        // An empty underscore value stays harmless and never clears a chain.
+        let empty_underscore = "mixed-port: 7890\nproxy-providers:\n  p: {type: inline, dialer_proxy: '', override: {dialer_proxy: ''}, payload: [{name: west, type: trojan, server: 192.0.2.1, port: 443, password: fixture, sni: example.invalid}]}\nproxy-groups:\n  - {name: all, type: select, use: [p]}\nrules: ['MATCH,all']\n";
+        assert!(parse(empty_underscore).is_ok(), "empty underscore is inert");
+        for (chain, clause) in [
+            ("up", "{}"),
+            ("' '", "{}"),
+            ("true", "{}"),
+            ("up", "{dialer-proxy: false}"),
+            ("up", "{dialer-proxy: 0}"),
+            ("up", "{dialer-proxy: []}"),
+            ("up", "{dialer-proxy: {}}"),
+            ("up", "{dialer-proxy: ' '}"),
+            ("up", "{dialer_proxy: ''}"),
+            // A canonical clear must never mask a malformed base value.
+            ("false", "{dialer-proxy: ''}"),
+            ("0", "{dialer-proxy: ''}"),
+            ("[marker]", "{dialer-proxy: ''}"),
+            ("{nested: true}", "{dialer-proxy: ''}"),
+            ("' '", "{dialer-proxy: ''}"),
+            // Nor a nonempty underscore spelling at either level.
+            ("up", "{dialer_proxy: hop, dialer-proxy: ''}"),
+            ("{dialer_proxy: hop}", "{dialer-proxy: ''}"),
+        ] {
+            let error = parse(&config(chain, clause)).expect_err("chain must be refused");
+            assert!(
+                format!("{error}").contains("[provider-dialer-proxy]"),
+                "{chain}/{clause}: {error}"
+            );
+        }
+        // Preflight across declarations: a later blocked provider must not allow
+        // an earlier fetch.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("addr").port();
+        let ordered = format!(
+            "mixed-port: 7890\nproxy-providers:\n  first: {{type: http, url: 'http://127.0.0.1:{port}/a.yaml'}}\n  second: {{type: inline, dialer-proxy: upstream, payload: []}}\nproxy-groups:\n  - {{name: all, type: select, use: [first, second]}}\nrules: ['MATCH,all']\n"
+        );
+        let error = parse(&ordered).expect_err("preflight");
+        assert!(
+            format!("{error}").contains("[provider-dialer-proxy]"),
+            "{error}"
+        );
+        assert!(
+            listener.accept().is_err(),
+            "no provider fetch may happen before the preflight decision"
+        );
+    }
+
+    #[test]
+    fn provider_override_ip_version_preferences_warn_and_hard_values_fail() {
+        let directory = tempfile::tempdir().expect("temp");
+        std::fs::write(
+            directory.path().join("nodes.yaml"),
+            "proxies:\n  - {name: west, type: trojan, server: 192.0.2.1, port: 443, password: fixture, sni: example.invalid}\n",
+        )
+        .expect("write nodes");
+        for preference in ["ipv4-prefer", "ipv6-prefer", "dual"] {
+            let config = format!(
+                "mixed-port: 7890\nproxy-providers:\n  p: {{type: file, path: nodes.yaml, override: {{ip-version: {preference}}}}}\nproxy-groups:\n  - {{name: all, type: select, use: [p]}}\nrules: ['MATCH,all']\n"
+            );
+            let result = parse_at(&config, Some(directory.path())).expect("preference tolerated");
+            assert!(
+                result
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("ip-version preference is ignored"))
+            );
+        }
+        for hard in ["ipv4", "ipv6"] {
+            let config = format!(
+                "mixed-port: 7890\nproxy-providers:\n  p: {{type: file, path: nodes.yaml, override: {{ip-version: {hard}}}}}\nproxy-groups:\n  - {{name: all, type: select, use: [p]}}\nrules: ['MATCH,all']\n"
+            );
+            let error = parse_at(&config, Some(directory.path())).expect_err("hard family");
+            assert!(format!("{error}").contains("[provider-override-unsupported]"));
+        }
+    }
+
+    #[test]
+    fn provider_override_neutral_values_warn_and_active_security_fails() {
+        let directory = tempfile::tempdir().expect("temp");
+        std::fs::write(
+            directory.path().join("nodes.yaml"),
+            "proxies:\n  - {name: west, type: trojan, server: 192.0.2.1, port: 443, password: fixture, sni: example.invalid}\n",
+        )
+        .expect("write nodes");
+        let neutral = "mixed-port: 7890\nproxy-providers:\n  p: {type: file, path: nodes.yaml, override: {interface-name: '', routing-mark: 0, unsupported-flag: 1}}\nproxy-groups:\n  - {name: all, type: select, use: [p]}\nrules: ['MATCH,all']\n";
+        let result = parse_at(neutral, Some(directory.path())).expect("neutral values tolerated");
+        assert!(result.warnings.iter().any(|warning| {
+            warning.contains("proxy provider `p` override has unsupported keys:")
+                && warning.contains("unsupported-flag")
+        }));
+        let active = "mixed-port: 7890\nproxy-providers:\n  p: {type: file, path: nodes.yaml, override: {routing-mark: 1}}\nproxy-groups:\n  - {name: all, type: select, use: [p]}\nrules: ['MATCH,all']\n";
+        let error = parse_at(active, Some(directory.path())).expect_err("active binding");
+        assert!(format!("{error}").contains("[provider-override-unsupported]"));
+    }
+
+    #[test]
+    fn node_tls_material_and_zero_mark_are_handled_explicitly() {
+        let neutral = "mixed-port: 7890\nproxies:\n  - {name: tr, type: trojan, server: 192.0.2.1, port: 443, password: fixture, sni: example.invalid, routing-mark: 0, routing_mark: 0}\nrules: ['MATCH,tr']\n";
+        assert!(parse(neutral).is_ok(), "numeric zero mark is neutral");
+        let insecure = "mixed-port: 7890\nproxies:\n  - {name: tr, type: trojan, server: 192.0.2.1, port: 443, password: fixture, sni: example.invalid, insecure: true}\nrules: ['MATCH,tr']\n";
+        let result = parse(insecure).expect("insecure stays a warning, verification on");
+        assert!(result.config.resolve_outbound("tr").is_some());
+        for (field, value) in [
+            ("pinned-peer-cert-sha256", "abc123"),
+            ("certificate-fingerprint", "abc123"),
+            ("ca", "cafile.pem"),
+            ("client-key", "key.pem"),
+            ("private-key", "key.pem"),
+            ("encryption", "true"),
+            ("encryption", "[active]"),
+        ] {
+            let config = format!(
+                "mixed-port: 7890\nproxies:\n  - name: tr\n    type: trojan\n    server: 192.0.2.1\n    port: 443\n    password: fixture\n    sni: example.invalid\n    {field}: {value}\nrules: ['MATCH,DIRECT']\n"
+            );
+            let result = parse(&config).unwrap_or_else(|error| panic!("{field}: {error}"));
+            assert!(
+                result.config.resolve_outbound("tr").is_none(),
+                "{field} must not route"
+            );
+            assert!(
+                result
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("[proxy-unsupported-option]")),
+                "{field}: {:?}",
+                result.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn provider_override_never_weakens_a_pin() {
+        let directory = tempfile::tempdir().expect("temp");
+        let digest = "ab".repeat(32);
+        std::fs::write(
+            directory.path().join("nodes.yaml"),
+            format!("proxies:\n  - {{name: hy, type: hysteria2, server: 192.0.2.3, port: 8443, password: fixture, sni: example.invalid, fingerprint: '{digest}'}}\n"),
+        )
+        .expect("write nodes");
+        let config = "mixed-port: 7890\nproxy-providers:\n  p: {type: file, path: nodes.yaml, override: {skip-cert-verify: true}}\nproxy-groups:\n  - {name: all, type: select, use: [p]}\nrules: ['MATCH,all']\n";
+        let result = parse_at(config, Some(directory.path())).expect("parse");
+        match result.config.resolve_outbound("hy") {
+            Some(Outbound::Hysteria2(settings)) => {
+                assert!(settings.fingerprint.is_some());
+            }
+            other => panic!("expected hysteria2, got {other:?}"),
+        }
     }
 
     #[test]
@@ -4672,7 +6695,7 @@ rules: ['MATCH,vm']
     }
 
     #[test]
-    fn ordinary_socks5_conversion_preserves_udp_defaults() {
+    fn ordinary_socks5_records_explicit_udp_off_and_clears_true() {
         let yaml = r#"
 mixed-port: 7890
 proxies: [{name: Edge, type: socks5, server: 127.0.0.1, port: 1080, udp: false}]
@@ -4680,8 +6703,27 @@ rules: ['MATCH,Edge']
 "#;
         let disabled = parse(yaml).unwrap();
         let omitted = parse(&yaml.replace(", udp: false", "")).unwrap();
-        assert_eq!(disabled.config, omitted.config);
+        assert_eq!(
+            disabled.config.isolated_udp_disabled,
+            ["Edge".to_string()].into_iter().collect()
+        );
+        assert!(omitted.config.isolated_udp_disabled.is_empty());
+        let mut disabled_config = disabled.config.clone();
+        let mut omitted_config = omitted.config.clone();
+        disabled_config.isolated_udp_disabled.clear();
+        omitted_config.isolated_udp_disabled.clear();
+        assert_eq!(disabled_config, omitted_config);
         assert_eq!(disabled.warnings, omitted.warnings);
+
+        // Replacing the same name with true or an omitted flag removes the
+        // prior explicit false instead of accumulating stale state.
+        for replacement in [", udp: true", ""] {
+            let reloaded = parse(&format!(
+                "mixed-port: 7890\nproxies: [{{name: Edge, type: socks5, server: 127.0.0.1, port: 1080{replacement}}}]\nrules: ['MATCH,Edge']\n"
+            ))
+            .unwrap();
+            assert!(reloaded.config.isolated_udp_disabled.is_empty());
+        }
     }
 
     #[test]
@@ -5239,6 +7281,25 @@ rules: ['MATCH,DIRECT']
     }
 
     #[test]
+    fn groups_parse_disable_udp_kebab_and_underscore_alias() {
+        let base = r#"
+mixed-port: 7890
+proxies: [{name: a, type: socks5, server: 127.0.0.1, port: 1080, udp: true}]
+proxy-groups:
+  - {name: Off, type: select, proxies: [a], disable-udp: true}
+  - {name: On, type: select, proxies: [a], disable-udp: false}
+rules: ['MATCH,Off']
+"#;
+        let parsed = parse(base).expect("kebab group");
+        assert!(parsed.config.groups["Off"].disable_udp);
+        assert!(!parsed.config.groups["On"].disable_udp);
+
+        let alias = parse(&base.replace("disable-udp", "disable_udp")).expect("alias group");
+        assert!(alias.config.groups["Off"].disable_udp);
+        assert!(!alias.config.groups["On"].disable_udp);
+    }
+
+    #[test]
     fn provider_update_does_not_replace_native_toml_groups() {
         let directory = tempfile::tempdir().expect("temp dir");
         std::fs::write(
@@ -5304,5 +7365,146 @@ rules: ['MATCH,web']
             "{:?}",
             result.warnings
         );
+    }
+
+    #[test]
+    fn binds_dns_rule_sets_for_policy_and_fake_filter() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("names.yaml"),
+            "payload:\n  - '+.blocked.test'\n  - exact.test\n",
+        )
+        .expect("provider");
+        let config = r#"
+mixed-port: 7890
+rule-providers:
+  names: {type: file, behavior: domain, path: names.yaml}
+dns:
+  enable: true
+  listen: 127.0.0.1:1053
+  enhanced-mode: fake-ip
+  nameserver: [1.1.1.1]
+  nameserver-policy:
+    "rule-set:names": [223.5.5.5]
+  fake-ip-filter: ["rule-set:names,names"]
+rules: ['MATCH,DIRECT']
+"#;
+        let loaded = parse_at(config, Some(directory.path())).expect("DNS rule-set binding");
+        let matcher = &loaded.config.dns_rule_sets["names"];
+        assert!(matcher.matches("a.blocked.test"));
+        assert!(matcher.matches("exact.test"));
+        assert!(!matcher.matches("other.test"));
+        assert_eq!(loaded.config.rule_providers["names"].rule_count, 2);
+        assert!(loaded.config.rule_provider_caches.contains_key("names"));
+        assert_eq!(loaded.config.dns.fake_ip_filter, ["rule-set:names"]);
+    }
+
+    #[test]
+    fn binds_inline_classical_domains_and_warns_on_non_domain_entries() {
+        let config = r#"
+mixed-port: 7890
+rule-providers:
+  mixed:
+    type: inline
+    behavior: classical
+    payload: ['DOMAIN,exact.test', 'IP-CIDR,192.0.2.0/24']
+dns:
+  enable: true
+  listen: 127.0.0.1:1053
+  nameserver: [1.1.1.1]
+  fake-ip-filter: ["rule-set:mixed"]
+rules: ['MATCH,DIRECT']
+"#;
+        let loaded = parse_at(config, None).expect("classical DNS rule-set");
+        assert!(loaded.config.dns_rule_sets["mixed"].matches("exact.test"));
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("1 non-domain")),
+            "{:?}",
+            loaded.warnings
+        );
+    }
+
+    #[test]
+    fn rejects_missing_or_incompatible_dns_rule_sets() {
+        for (provider, name) in [
+            ("", "missing"),
+            (
+                "rule-providers:\n  bad: {type: inline, behavior: ipcidr, payload: ['192.0.2.0/24']}\n",
+                "bad",
+            ),
+        ] {
+            let config = format!(
+                "mixed-port: 7890\n{provider}dns: {{enable: true, listen: 127.0.0.1:1053, nameserver: [1.1.1.1], fake-ip-filter: ['rule-set:{name}']}}\nrules: ['MATCH,DIRECT']\n"
+            );
+            let error = parse_at(&config, None).expect_err("unusable DNS provider");
+            assert!(
+                error.to_string().contains("[dns-rule-set-"),
+                "{provider}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unrepresentable_classical_dns_domains() {
+        let payload = "DOMAIN-REGEX,^foo";
+        let config = format!(
+            r#"
+mixed-port: 7890
+rule-providers:
+  bad: {{type: inline, behavior: classical, payload: ['{payload}']}}
+dns: {{enable: true, listen: 127.0.0.1:1053, nameserver: [1.1.1.1], fake-ip-filter: ['rule-set:bad']}}
+rules: ['MATCH,DIRECT']
+"#
+        );
+        let error = parse_at(&config, None).expect_err("unsupported domain shape");
+        assert!(
+            error.to_string().contains("[dns-rule-set-unsupported]"),
+            "{payload}: {error}"
+        );
+    }
+
+    #[test]
+    fn binds_classical_dns_wildcards_with_upstream_semantics() {
+        for (payload, matched, missed) in [
+            (
+                "DOMAIN-WILDCARD,*.example.test",
+                "two.one.example.test",
+                "example.test",
+            ),
+            ("DOMAIN-WILDCARD,time.*.test", "time.a.b.test", "time.test"),
+            ("DOMAIN-WILDCARD,foo*.test", "foo.a.b.test", "bar.test"),
+            ("DOMAIN-WILDCARD,*", "test.invalid", "test.invalid.other"),
+        ] {
+            let config = format!(
+                r#"
+mixed-port: 7890
+rule-providers:
+  wild: {{type: inline, behavior: classical, payload: ['{payload}']}}
+dns: {{enable: true, listen: 127.0.0.1:1053, nameserver: [1.1.1.1], fake-ip-filter: ['rule-set:wild']}}
+rules: ['MATCH,DIRECT']
+"#
+            );
+            let loaded = parse_at(&config, None).expect("classical wildcard binding");
+            let matcher = &loaded.config.dns_rule_sets["wild"];
+            assert!(matcher.matches(matched), "{payload}");
+            if payload != "DOMAIN-WILDCARD,*" {
+                assert!(!matcher.matches(missed), "{payload}: {missed}");
+            }
+        }
+
+        let config = r#"
+mixed-port: 7890
+rule-providers:
+  names: {type: inline, behavior: domain, payload: ['*.example.test']}
+dns: {enable: true, listen: 127.0.0.1:1053, nameserver: [1.1.1.1], fake-ip-filter: ['rule-set:names']}
+rules: ['MATCH,DIRECT']
+"#;
+        let loaded = parse_at(config, None).expect("provider domain wildcard");
+        let matcher = &loaded.config.dns_rule_sets["names"];
+        assert!(matcher.matches("one.example.test"));
+        assert!(!matcher.matches("two.one.example.test"));
     }
 }

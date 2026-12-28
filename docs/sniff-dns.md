@@ -41,18 +41,21 @@ concerns sniffing traffic with DNS mappings.
 
 ## Eligibility and privacy
 
-- The default DNS port list is empty. Inspection requires `enable`, `parse-pure-ip`
-  and a matching DNS port. The DNS service's own listener and hijacked requests
+- The default DNS port list is empty. Inspection requires `enable`, an explicit
+  `parse-pure-ip` set to `true` and a matching DNS port. Adding DNS to an enabled
+  mihomo sniffer also affects the [defaults for other protocols](config.md#53-domain-sniffing-and-plain-http-forwarding).
+  The DNS service's own listener and hijacked requests
   follow their usual resolver path. This option applies to flows delivered to the
   proxy engine.
 - Explicit domain targets and fake-IP mappings already identify the peer and bypass
   inspection. For a bare IP, xudao's `force-dns-mapping` gives a known real-IP
   mapping precedence. Otherwise a usable question takes precedence, with the mapping
   as fallback. A mapping miss still allows an eligible sniff.
+- `skip-src-address` and `skip-dst-address` accept IPv4 and IPv6 addresses or
+  CIDRs. If the source or original resolver address matches, the sniffer skips
+  inspection before reading the question. Unsupported exclusions fail validation.
 - `skip-domain` checks the normalized question using xudao's existing exact,
-  `+.suffix`, `*` and `?` patterns. A match discards the sniff result. Active DNS
-  sniffing rejects unsupported sniffer exclusion keys such as `skip-src-address` and
-  `skip-dst-address` during configuration loading.
+  `+.suffix`, `*` and `?` patterns. A match discards the sniff result.
 - A dashboard reading live connections can see an accepted question in `host`. The
   connection destination, destination IP and port still identify the resolver. The
   sniffer keeps the name local to this flow. It issues no lookup, adds no IP-to-name

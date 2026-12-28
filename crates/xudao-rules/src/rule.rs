@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -33,6 +34,15 @@ const MAX_DOMAIN_REGEX_SET_BYTES: usize = 64 * 1024;
 const MAX_COMPILED_REGEX_BYTES: usize = 1024 * 1024;
 const REGEX_DFA_CACHE_BYTES: usize = 512 * 1024;
 const MAX_HOSTNAME_BYTES: usize = 253;
+const MAX_DOMAIN_WILDCARD_BYTES: usize = MAX_HOSTNAME_BYTES;
+const MAX_DOMAIN_WILDCARDS: usize = 256;
+const MAX_DOMAIN_WILDCARD_SET_BYTES: usize = 64 * 1024;
+const MAX_LOGICAL_DEPTH: usize = 32;
+const MAX_PROVIDER_WILDCARD_LABELS: u8 = 8;
+const MAX_PROVIDER_HOST_LABELS: usize = 128;
+const MAX_PROVIDER_TRIE_NODES: usize = 262_144;
+const MAX_PROVIDER_TRIE_PATTERNS: usize = 131_072;
+const MAX_PROVIDER_MATCH_VISITS: u32 = 16_384;
 
 #[derive(Debug, Error)]
 pub enum DomainRegexError {
@@ -46,6 +56,33 @@ pub enum DomainRegexError {
     CompiledTooLarge,
     #[error("regex set contains invalid or unsupported syntax")]
     InvalidSyntax,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum DomainWildcardError {
+    #[error("more than {MAX_DOMAIN_WILDCARDS} domain wildcard entries")]
+    TooMany,
+    #[error("combined domain wildcard pattern text exceeds {MAX_DOMAIN_WILDCARD_SET_BYTES} bytes")]
+    PatternsTooLarge,
+}
+
+/// Invalid mihomo rule-provider domain pattern.
+#[derive(Debug, Error)]
+pub enum ProviderPatternError {
+    #[error("domain provider pattern is empty")]
+    Empty,
+    #[error("domain provider pattern exceeds {MAX_HOSTNAME_BYTES} bytes")]
+    TooLong,
+    #[error("domain provider pattern has an empty label")]
+    EmptyLabel,
+    #[error("domain provider pattern contains an unsupported character")]
+    InvalidCharacter,
+    #[error("domain provider pattern has more than {MAX_PROVIDER_WILDCARD_LABELS} wildcard labels")]
+    TooManyWildcards,
+    #[error("domain provider wildcard must occupy a whole label")]
+    UnsupportedWildcardPosition,
+    #[error("domain provider wildcard trie exceeds its resource limit")]
+    CapacityExceeded,
 }
 
 #[derive(Debug, Clone)]
@@ -78,18 +115,368 @@ impl DomainRegexSet {
     }
 }
 
+/// Compiled mihomo `DOMAIN-WILDCARD` pattern.
+///
+/// Upstream lowercases the pattern and the rule host, then matches the whole
+/// hostname with `*` (zero or more bytes, including label separators) and `?`
+/// (exactly one byte). The pattern is bounded at configuration load; matching
+/// walks bytes without allocating and packs only the last `*` for backtracking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WildcardMatcher {
+    pattern: Box<str>,
+}
+
+impl WildcardMatcher {
+    pub fn new(pattern: &str) -> Result<Self, RuleParseError> {
+        if pattern.is_empty() {
+            return Err(RuleParseError::Invalid(
+                "DOMAIN-WILDCARD pattern is empty".to_string(),
+            ));
+        }
+        if pattern.len() > MAX_DOMAIN_WILDCARD_BYTES {
+            return Err(RuleParseError::Invalid(format!(
+                "DOMAIN-WILDCARD pattern exceeds {MAX_DOMAIN_WILDCARD_BYTES} bytes"
+            )));
+        }
+        Ok(Self {
+            pattern: pattern.to_ascii_lowercase().into_boxed_str(),
+        })
+    }
+
+    pub fn pattern(&self) -> &str {
+        &self.pattern
+    }
+
+    pub fn matches(&self, domain: &str) -> bool {
+        if domain.len() > MAX_HOSTNAME_BYTES {
+            return false;
+        }
+        let bytes = domain.as_bytes();
+        if !bytes.iter().any(|byte| byte.is_ascii_uppercase()) {
+            return wildcard_match(self.pattern.as_bytes(), bytes);
+        }
+
+        let mut buffer = [0; MAX_HOSTNAME_BYTES];
+        let normalized = &mut buffer[..bytes.len()];
+        normalized.copy_from_slice(bytes);
+        normalized.make_ascii_lowercase();
+        wildcard_match(self.pattern.as_bytes(), normalized)
+    }
+}
+
+/// Match one lowercase pattern against one lowercase hostname.
+///
+/// This follows mihomo's `component/wildcard` matcher: `*` matches zero or
+/// more bytes and `?` matches exactly one byte. The pattern and hostname are
+/// already bounded by the caller, so the linear scan stays bounded.
+fn wildcard_match(pattern: &[u8], text: &[u8]) -> bool {
+    let mut pattern_index = 0usize;
+    let mut text_index = 0usize;
+    let mut star: Option<usize> = None;
+    let mut star_text = 0usize;
+    while text_index < text.len() {
+        let matched = match pattern.get(pattern_index) {
+            Some(b'*') => {
+                star = Some(pattern_index);
+                star_text = text_index;
+                pattern_index += 1;
+                continue;
+            }
+            Some(b'?') => true,
+            Some(byte) => *byte == text[text_index],
+            None => false,
+        };
+        if matched {
+            pattern_index += 1;
+            text_index += 1;
+        } else if let Some(star_index) = star {
+            pattern_index = star_index + 1;
+            star_text += 1;
+            text_index = star_text;
+        } else {
+            return false;
+        }
+    }
+    while pattern.get(pattern_index) == Some(&b'*') {
+        pattern_index += 1;
+    }
+    pattern_index == pattern.len()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ProviderPrefix {
+    Exact,
+    Plus,
+    Sub,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProviderNode {
+    literal: BTreeMap<Box<str>, u32>,
+    wildcard: Option<u32>,
+    terminal: bool,
+    apex: bool,
+    sub: bool,
+    visits: u32,
+    literal_max: u32,
+}
+
+impl Default for ProviderNode {
+    fn default() -> Self {
+        Self {
+            literal: BTreeMap::new(),
+            wildcard: None,
+            terminal: false,
+            apex: false,
+            sub: false,
+            visits: 1,
+            literal_max: 0,
+        }
+    }
+}
+
+/// Indexed mihomo rule-provider patterns with whole-label `*` wildcards.
+///
+/// Labels are inserted right to left, so matching walks the hostname suffix
+/// once. `*` consumes exactly one label, a `+` prefix permits zero or more
+/// extra leading labels, and a `.` prefix requires at least one. Literal
+/// children use a `BTreeMap` so distinct siblings insert and look up in
+/// logarithmic time, and node growth, pattern count and match work are each
+/// bounded by an explicit limit. Insert also maintains the tight visit bound
+/// `V(node) = 1 + V(wildcard) + max(V(literal))`; a pattern whose admission
+/// would push `V(root)` past the visit limit is rejected, so accepted tries
+/// are traversed completely without a runtime step check. Matching normalizes
+/// ASCII case once and performs no allocation.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct ProviderTrie {
+    nodes: Vec<ProviderNode>,
+    patterns: usize,
+}
+
+impl ProviderTrie {
+    fn insert(
+        &mut self,
+        pattern: &str,
+        prefix: ProviderPrefix,
+    ) -> Result<(), ProviderPatternError> {
+        if self.terminal_already_set(pattern, prefix) {
+            return Ok(());
+        }
+        if self.patterns >= MAX_PROVIDER_TRIE_PATTERNS {
+            return Err(ProviderPatternError::CapacityExceeded);
+        }
+        if self.nodes.is_empty() {
+            self.nodes.push(ProviderNode::default());
+        }
+        let added = u32::try_from(self.new_node_count(pattern)).unwrap_or(u32::MAX);
+        if self.nodes[0].visits.saturating_add(added) > MAX_PROVIDER_MATCH_VISITS {
+            return Err(ProviderPatternError::CapacityExceeded);
+        }
+        let mut path = [0u32; MAX_PROVIDER_HOST_LABELS];
+        let mut path_len = 1usize;
+        let mut node = 0u32;
+        for label in pattern.rsplit('.') {
+            node = if label == "*" {
+                match self.nodes[node as usize].wildcard {
+                    Some(child) => child,
+                    None => {
+                        let child = self.new_node()?;
+                        self.nodes[node as usize].wildcard = Some(child);
+                        child
+                    }
+                }
+            } else {
+                self.literal_child(node, label)?
+            };
+            path[path_len] = node;
+            path_len += 1;
+        }
+        match prefix {
+            ProviderPrefix::Exact => self.nodes[node as usize].terminal = true,
+            ProviderPrefix::Plus => self.nodes[node as usize].apex = true,
+            ProviderPrefix::Sub => self.nodes[node as usize].sub = true,
+        }
+        for position in (1..path_len).rev() {
+            let parent = path[position - 1];
+            let child = path[position];
+            let child_visits = self.nodes[child as usize].visits;
+            let wildcard = self.nodes[parent as usize].wildcard;
+            let wildcard_visits = wildcard.map_or(0, |child| self.nodes[child as usize].visits);
+            let parent = &mut self.nodes[parent as usize];
+            if wildcard != Some(child) && child_visits > parent.literal_max {
+                parent.literal_max = child_visits;
+            }
+            parent.visits = 1u32
+                .saturating_add(wildcard_visits)
+                .saturating_add(parent.literal_max);
+        }
+        self.patterns = self.patterns.saturating_add(1);
+        Ok(())
+    }
+
+    fn terminal_already_set(&self, pattern: &str, prefix: ProviderPrefix) -> bool {
+        if self.nodes.is_empty() {
+            return false;
+        }
+        let mut node = 0u32;
+        for label in pattern.rsplit('.') {
+            let next = if label == "*" {
+                self.nodes[node as usize].wildcard
+            } else {
+                self.nodes[node as usize]
+                    .literal
+                    .get(label.to_ascii_lowercase().as_str())
+                    .copied()
+            };
+            let Some(next) = next else {
+                return false;
+            };
+            node = next;
+        }
+        let node = &self.nodes[node as usize];
+        match prefix {
+            ProviderPrefix::Exact => node.terminal,
+            ProviderPrefix::Plus => node.apex,
+            ProviderPrefix::Sub => node.sub,
+        }
+    }
+
+    fn new_node_count(&self, pattern: &str) -> usize {
+        if self.nodes.is_empty() {
+            return pattern.split('.').count();
+        }
+        let mut node = Some(0u32);
+        let mut count = 0usize;
+        for label in pattern.rsplit('.') {
+            let Some(current) = node else {
+                count += 1;
+                continue;
+            };
+            let next = if label == "*" {
+                self.nodes[current as usize].wildcard
+            } else {
+                self.nodes[current as usize]
+                    .literal
+                    .get(label.to_ascii_lowercase().as_str())
+                    .copied()
+            };
+            if next.is_some() {
+                node = next;
+            } else {
+                count += 1;
+                node = None;
+            }
+        }
+        count
+    }
+
+    fn new_node(&mut self) -> Result<u32, ProviderPatternError> {
+        if self.nodes.len() >= MAX_PROVIDER_TRIE_NODES {
+            return Err(ProviderPatternError::CapacityExceeded);
+        }
+        let node =
+            u32::try_from(self.nodes.len()).map_err(|_| ProviderPatternError::CapacityExceeded)?;
+        self.nodes.push(ProviderNode::default());
+        Ok(node)
+    }
+
+    fn literal_child(&mut self, node: u32, label: &str) -> Result<u32, ProviderPatternError> {
+        let key = label.to_ascii_lowercase();
+        if let Some(child) = self.nodes[node as usize].literal.get(key.as_str()) {
+            return Ok(*child);
+        }
+        let child = self.new_node()?;
+        self.nodes[node as usize]
+            .literal
+            .insert(key.into_boxed_str(), child);
+        Ok(child)
+    }
+
+    fn matches(&self, host: &str) -> bool {
+        if self.nodes.is_empty() || !valid_provider_host(host) {
+            return false;
+        }
+        let mut buffer = [0u8; MAX_HOSTNAME_BYTES];
+        let normalized = if host.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            buffer[..host.len()].copy_from_slice(host.as_bytes());
+            buffer[..host.len()].make_ascii_lowercase();
+            match std::str::from_utf8(&buffer[..host.len()]) {
+                Ok(host) => host,
+                Err(_) => return false,
+            }
+        } else {
+            host
+        };
+        let mut starts = [0usize; MAX_PROVIDER_HOST_LABELS];
+        let mut count = 1usize;
+        starts[0] = 0;
+        for (index, byte) in normalized.bytes().enumerate() {
+            if byte == b'.' {
+                if count == MAX_PROVIDER_HOST_LABELS {
+                    return false;
+                }
+                starts[count] = index + 1;
+                count += 1;
+            }
+        }
+        self.match_at(0, normalized, &starts, count, count as isize - 1)
+    }
+
+    fn match_at(
+        &self,
+        node: u32,
+        host: &str,
+        starts: &[usize],
+        count: usize,
+        index: isize,
+    ) -> bool {
+        let current = &self.nodes[node as usize];
+        if index < 0 {
+            return current.terminal || current.apex;
+        }
+        if current.apex || current.sub {
+            return true;
+        }
+        let start = starts[index as usize];
+        let end = if index as usize + 1 < count {
+            starts[index as usize + 1] - 1
+        } else {
+            host.len()
+        };
+        let label = &host[start..end];
+        if label.is_empty() {
+            return false;
+        }
+        if let Some(child) = current.wildcard
+            && self.match_at(child, host, starts, count, index - 1)
+        {
+            return true;
+        }
+        let Some(child) = current.literal.get(label) else {
+            return false;
+        };
+        self.match_at(*child, host, starts, count, index - 1)
+    }
+}
+
 /// A compact domain matcher.
 ///
 /// Exact and suffix values are sorted with an ASCII case-insensitive comparator
 /// and searched with binary search. Suffix matching checks only label
 /// boundaries, so `example.com` matches `www.example.com` but not
-/// `notexample.com`. Keyword values use a linear scan. An optional regex set
-/// searches the ASCII-lowercase hostname after the indexed matches miss.
+/// `notexample.com`. Keyword values use a linear scan. Mihomo rule-provider
+/// patterns add a strict-subdomain index and a bounded label trie for
+/// whole-label wildcards; an optional regex set handles rule regexes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DomainMatcher {
     exact: Vec<Box<str>>,
     suffix: Vec<Box<str>>,
     keyword: Vec<Box<str>>,
+    provider_suffix: Vec<Box<str>>,
+    provider_subdomain: Vec<Box<str>>,
+    provider_trie: ProviderTrie,
+    wildcards: Vec<WildcardMatcher>,
+    wildcard_bytes: usize,
     regex: Option<DomainRegexSet>,
 }
 
@@ -110,11 +497,90 @@ impl DomainMatcher {
         self.keyword.push(value.into());
     }
 
+    /// Add a classical `DOMAIN-WILDCARD` matcher. These match whole hostnames
+    /// with `*` spanning label separators, unlike provider-domain wildcards.
+    pub fn push_wildcard(&mut self, matcher: WildcardMatcher) -> Result<(), DomainWildcardError> {
+        if self.wildcards.len() >= MAX_DOMAIN_WILDCARDS {
+            return Err(DomainWildcardError::TooMany);
+        }
+        let bytes = self
+            .wildcard_bytes
+            .checked_add(matcher.pattern().len())
+            .ok_or(DomainWildcardError::PatternsTooLarge)?;
+        if bytes > MAX_DOMAIN_WILDCARD_SET_BYTES {
+            return Err(DomainWildcardError::PatternsTooLarge);
+        }
+        self.wildcards.push(matcher);
+        self.wildcard_bytes = bytes;
+        Ok(())
+    }
+
+    /// Add one mihomo rule-provider domain pattern.
+    ///
+    /// Accepts exact names, `.suffix` (strict subdomains), `+.suffix` (apex and
+    /// subdomains), and whole-label `*` wildcards at any position, each with an
+    /// optional leading `+`/`.` prefix. A partial-label wildcard or unsupported
+    /// character is rejected instead of being broadened. Literal-only shapes
+    /// reuse the exact and suffix indexes; wildcard shapes use the bounded
+    /// label trie. Call [`Self::build`] before matching.
+    pub fn push_provider_pattern(&mut self, pattern: &str) -> Result<(), ProviderPatternError> {
+        if pattern.is_empty() {
+            return Err(ProviderPatternError::Empty);
+        }
+        if pattern.len() > MAX_HOSTNAME_BYTES {
+            return Err(ProviderPatternError::TooLong);
+        }
+        let (prefix, rest) = if let Some(rest) = pattern.strip_prefix("+.") {
+            (ProviderPrefix::Plus, rest)
+        } else if let Some(rest) = pattern.strip_prefix('.') {
+            (ProviderPrefix::Sub, rest)
+        } else {
+            (ProviderPrefix::Exact, pattern)
+        };
+        if rest.is_empty() {
+            return Err(ProviderPatternError::EmptyLabel);
+        }
+        let mut wildcards = 0u8;
+        for label in rest.split('.') {
+            if label.is_empty() {
+                return Err(ProviderPatternError::EmptyLabel);
+            }
+            if label == "*" {
+                wildcards = wildcards.saturating_add(1);
+                if wildcards > MAX_PROVIDER_WILDCARD_LABELS {
+                    return Err(ProviderPatternError::TooManyWildcards);
+                }
+                continue;
+            }
+            if label.contains('*') {
+                return Err(ProviderPatternError::UnsupportedWildcardPosition);
+            }
+            if !label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+            {
+                return Err(ProviderPatternError::InvalidCharacter);
+            }
+        }
+        if wildcards == 0 {
+            match prefix {
+                ProviderPrefix::Exact => self.push_exact(rest),
+                ProviderPrefix::Plus => self.provider_suffix.push(rest.into()),
+                ProviderPrefix::Sub => self.provider_subdomain.push(rest.into()),
+            }
+        } else {
+            self.provider_trie.insert(rest, prefix)?;
+        }
+        Ok(())
+    }
+
     /// Sort and deduplicate the accumulated values.
     pub fn build(mut self) -> Self {
         sort_domain_values(&mut self.exact);
         sort_domain_values(&mut self.suffix);
         sort_domain_values(&mut self.keyword);
+        sort_domain_values(&mut self.provider_suffix);
+        sort_domain_values(&mut self.provider_subdomain);
         self
     }
 
@@ -165,6 +631,10 @@ impl DomainMatcher {
         self.exact.len()
             + self.suffix.len()
             + self.keyword.len()
+            + self.provider_suffix.len()
+            + self.provider_subdomain.len()
+            + self.provider_trie.patterns
+            + self.wildcards.len()
             + self.regex.as_ref().map_or(0, |set| set.0.len())
     }
 
@@ -172,6 +642,10 @@ impl DomainMatcher {
         self.matches_exact(domain)
             || self.matches_suffix(domain)
             || self.matches_keyword(domain)
+            || self.matches_provider_suffix(domain)
+            || self.matches_provider_subdomain(domain)
+            || self.provider_trie.matches(domain)
+            || self.wildcards.iter().any(|matcher| matcher.matches(domain))
             || self.regex.as_ref().is_some_and(|set| set.matches(domain))
     }
 
@@ -193,6 +667,53 @@ impl DomainMatcher {
             let candidate = &domain[start..];
             if self
                 .suffix
+                .binary_search_by(|probe| compare_ignore_ascii_case(probe, candidate))
+                .is_ok()
+            {
+                return true;
+            }
+            let Some(offset) = candidate.find('.') else {
+                return false;
+            };
+            start += offset + 1;
+        }
+    }
+
+    /// Match a `+.suffix` provider pattern: apex and descendants.
+    fn matches_provider_suffix(&self, domain: &str) -> bool {
+        if self.provider_suffix.is_empty() || !valid_provider_host(domain) {
+            return false;
+        }
+        let mut start = 0;
+        loop {
+            let candidate = &domain[start..];
+            if self
+                .provider_suffix
+                .binary_search_by(|probe| compare_ignore_ascii_case(probe, candidate))
+                .is_ok()
+            {
+                return true;
+            }
+            let Some(offset) = candidate.find('.') else {
+                return false;
+            };
+            start += offset + 1;
+        }
+    }
+
+    /// Match a `.suffix` provider pattern: descendants only, never the apex.
+    fn matches_provider_subdomain(&self, domain: &str) -> bool {
+        if self.provider_subdomain.is_empty() || !valid_provider_host(domain) {
+            return false;
+        }
+        let Some(first_dot) = domain.find('.') else {
+            return false;
+        };
+        let mut start = first_dot + 1;
+        loop {
+            let candidate = &domain[start..];
+            if self
+                .provider_subdomain
                 .binary_search_by(|probe| compare_ignore_ascii_case(probe, candidate))
                 .is_ok()
             {
@@ -308,6 +829,11 @@ pub enum Rule {
         matcher: Arc<DomainMatcher>,
         target: String,
     },
+    DomainWildcard {
+        value: String,
+        matcher: WildcardMatcher,
+        target: String,
+    },
     IpCidr {
         value: IpNet,
         target: String,
@@ -352,6 +878,26 @@ pub enum Rule {
         code: String,
         matcher: Arc<IpMatcher>,
         no_resolve: bool,
+        target: String,
+    },
+    IpAsn {
+        asn: u32,
+        no_resolve: bool,
+        target: String,
+    },
+    IpAsnSet {
+        asn: u32,
+        matcher: Arc<IpMatcher>,
+        no_resolve: bool,
+        target: String,
+    },
+    SrcIpAsn {
+        asn: u32,
+        target: String,
+    },
+    SrcIpAsnSet {
+        asn: u32,
+        matcher: Arc<IpMatcher>,
         target: String,
     },
     GeoSite {
@@ -399,6 +945,7 @@ impl Rule {
             | Self::DomainSuffix { target, .. }
             | Self::DomainKeyword { target, .. }
             | Self::DomainRegex { target, .. }
+            | Self::DomainWildcard { target, .. }
             | Self::IpCidr { target, .. }
             | Self::RuleSet { target, .. }
             | Self::SrcIpCidr { target, .. }
@@ -409,6 +956,10 @@ impl Rule {
             | Self::Network { target, .. }
             | Self::GeoIp { target, .. }
             | Self::GeoIpSet { target, .. }
+            | Self::IpAsn { target, .. }
+            | Self::IpAsnSet { target, .. }
+            | Self::SrcIpAsn { target, .. }
+            | Self::SrcIpAsnSet { target, .. }
             | Self::GeoSite { target, .. }
             | Self::GeoSiteSet { target, .. }
             | Self::ProcessName { target, .. }
@@ -427,6 +978,7 @@ impl Rule {
             Self::DomainSuffix { .. } => "DomainSuffix",
             Self::DomainKeyword { .. } => "DomainKeyword",
             Self::DomainRegex { .. } => "DomainRegex",
+            Self::DomainWildcard { .. } => "DomainWildcard",
             Self::IpCidr { .. } => "IPCIDR",
             Self::RuleSet { .. } => "RuleSet",
             Self::SrcIpCidr { .. } => "SrcIPCIDR",
@@ -436,6 +988,8 @@ impl Rule {
             Self::InName { .. } => "InName",
             Self::Network { .. } => "Network",
             Self::GeoIp { .. } | Self::GeoIpSet { .. } => "GeoIP",
+            Self::IpAsn { .. } | Self::IpAsnSet { .. } => "IPASN",
+            Self::SrcIpAsn { .. } | Self::SrcIpAsnSet { .. } => "SrcIPASN",
             Self::GeoSite { .. } | Self::GeoSiteSet { .. } => "GeoSite",
             Self::ProcessName { .. } => "ProcessName",
             Self::ProcessPath { .. } => "ProcessPath",
@@ -453,6 +1007,7 @@ impl Rule {
             | Self::DomainSuffix { value, .. }
             | Self::DomainKeyword { value, .. }
             | Self::DomainRegex { value, .. }
+            | Self::DomainWildcard { value, .. }
             | Self::InName { value, .. } => value.clone(),
             Self::IpCidr { value, .. } | Self::SrcIpCidr { value, .. } => value.to_string(),
             Self::RuleSet { name, .. } => name.clone(),
@@ -467,6 +1022,10 @@ impl Rule {
             | Self::GeoIpSet { code, .. }
             | Self::GeoSite { code, .. }
             | Self::GeoSiteSet { code, .. } => code.clone(),
+            Self::IpAsn { asn, .. }
+            | Self::IpAsnSet { asn, .. }
+            | Self::SrcIpAsn { asn, .. }
+            | Self::SrcIpAsnSet { asn, .. } => asn.to_string(),
             Self::ProcessName { value, .. } | Self::ProcessPath { value, .. } => value.clone(),
             Self::Uid { value, .. } => value.to_string(),
             Self::And { rules, .. } | Self::Or { rules, .. } | Self::Not { rules, .. } => {
@@ -486,6 +1045,12 @@ impl Rule {
                 no_resolve: true,
                 ..
             } | Self::GeoIpSet {
+                no_resolve: true,
+                ..
+            } | Self::IpAsn {
+                no_resolve: true,
+                ..
+            } | Self::IpAsnSet {
                 no_resolve: true,
                 ..
             } | Self::RuleSet {
@@ -532,7 +1097,7 @@ impl Rule {
         match kind.as_str() {
             "AND" | "OR" | "NOT" => {
                 require_len(&fields, 3)?;
-                let rules = parse_condition_list(fields[1])?;
+                let rules = parse_condition_list(fields[1], 0)?;
                 if rules.is_empty() {
                     return Err(RuleParseError::Invalid(
                         "logical rule has no conditions".to_string(),
@@ -574,6 +1139,15 @@ impl Rule {
                 require_len(&fields, 3)?;
                 Ok(Self::DomainKeyword {
                     value: require_value(fields[1])?,
+                    target: require_target(fields[2])?,
+                })
+            }
+            "DOMAIN-WILDCARD" => {
+                require_len(&fields, 3)?;
+                let value = require_value(fields[1])?;
+                Ok(Self::DomainWildcard {
+                    matcher: WildcardMatcher::new(&value)?,
+                    value,
                     target: require_target(fields[2])?,
                 })
             }
@@ -619,6 +1193,44 @@ impl Rule {
                     value,
                     target: require_target(fields[2])?,
                 })
+            }
+            "IP-ASN" | "SRC-IP-ASN" => {
+                if !(3..=5).contains(&fields.len()) {
+                    return Err(RuleParseError::Invalid(format!(
+                        "{kind} expects 3 to 5 fields"
+                    )));
+                }
+                let asn = fields[1].parse::<u32>().map_err(|_| {
+                    RuleParseError::Invalid(format!("{kind} requires a numeric AS number"))
+                })?;
+                let mut no_resolve = false;
+                let mut source = kind == "SRC-IP-ASN";
+                for option in &fields[3..] {
+                    if option.eq_ignore_ascii_case("no-resolve") {
+                        no_resolve = true;
+                    } else if option.eq_ignore_ascii_case("src") {
+                        source = true;
+                    } else {
+                        return Err(RuleParseError::Invalid(format!(
+                            "unexpected {kind} option: {option}"
+                        )));
+                    }
+                }
+                if kind == "SRC-IP-ASN" && no_resolve {
+                    return Err(RuleParseError::Invalid(
+                        "SRC-IP-ASN does not accept no-resolve".to_string(),
+                    ));
+                }
+                let target = require_target(fields[2])?;
+                if source {
+                    Ok(Self::SrcIpAsn { asn, target })
+                } else {
+                    Ok(Self::IpAsn {
+                        asn,
+                        no_resolve,
+                        target,
+                    })
+                }
             }
             "DST-PORT" => {
                 require_len(&fields, 3)?;
@@ -731,6 +1343,102 @@ impl Rule {
         self.matches_with_process(flow, &mut || {})
     }
 
+    /// Ordered evaluation used by lazy destination resolution and process
+    /// demand. The caller passes a mutable effective flow: the immutable
+    /// resolved memo is copied into it only when the first plain destination
+    /// ASN predicate that needs it is reached, so following predicates and
+    /// siblings see it while earlier conditions never do.
+    fn eval(&self, flow: &mut Flow<'_>, context: EvalContext) -> Eval {
+        match self {
+            Self::IpCidr { value, .. } => {
+                Eval::Decided(flow.dst_ip.is_some_and(|address| value.contains(&address)))
+            }
+            Self::IpAsn { .. } | Self::SrcIpAsn { .. } => Eval::Decided(false),
+            Self::IpAsnSet {
+                matcher,
+                no_resolve,
+                ..
+            } => match flow.dst_ip {
+                Some(address) => Eval::Decided(matcher.contains(unmap_ip(address))),
+                None if *no_resolve => Eval::Decided(false),
+                None => match context.memo {
+                    Some(address) => {
+                        flow.dst_ip = Some(address);
+                        Eval::Decided(matcher.contains(unmap_ip(address)))
+                    }
+                    None if !context.allow_ip => Eval::Unknown,
+                    None => Eval::NeedsIp,
+                },
+            },
+            Self::SrcIpAsnSet { matcher, .. } => Eval::Decided(
+                flow.src_ip
+                    .is_some_and(|address| matcher.contains(unmap_ip(address))),
+            ),
+            Self::GeoIpSet { matcher, .. } => {
+                Eval::Decided(flow.dst_ip.is_some_and(|address| matcher.contains(address)))
+            }
+            Self::ProcessName { value, .. } => {
+                if !context.process_ready && flow.process_name.is_none() {
+                    return Eval::NeedsProcess;
+                }
+                Eval::Decided(flow.process_name.is_some_and(|process| process == value))
+            }
+            Self::ProcessPath { value, .. } => {
+                if !context.process_ready && flow.process_path.is_none() {
+                    return Eval::NeedsProcess;
+                }
+                Eval::Decided(flow.process_path.is_some_and(|path| path == value))
+            }
+            Self::Uid { value, .. } => {
+                if !context.process_ready && flow.uid.is_none() {
+                    return Eval::NeedsProcess;
+                }
+                Eval::Decided(flow.uid.is_some_and(|uid| uid == *value))
+            }
+            Self::And { rules, .. } => {
+                let mut unknown = false;
+                for rule in rules {
+                    match rule.eval(flow, context) {
+                        Eval::Decided(false) => return Eval::Decided(false),
+                        Eval::Decided(true) => {}
+                        Eval::Unknown => unknown = true,
+                        demand => return demand,
+                    }
+                }
+                if unknown {
+                    Eval::Unknown
+                } else {
+                    Eval::Decided(true)
+                }
+            }
+            Self::Or { rules, .. } => {
+                let mut unknown = false;
+                for rule in rules {
+                    match rule.eval(flow, context) {
+                        Eval::Decided(true) => return Eval::Decided(true),
+                        Eval::Decided(false) => {}
+                        Eval::Unknown => unknown = true,
+                        demand => return demand,
+                    }
+                }
+                if unknown {
+                    Eval::Unknown
+                } else {
+                    Eval::Decided(false)
+                }
+            }
+            Self::Not { rules, .. } => match rules.as_slice() {
+                [rule] => match rule.eval(flow, context) {
+                    Eval::Decided(value) => Eval::Decided(!value),
+                    Eval::Unknown => Eval::Unknown,
+                    demand => demand,
+                },
+                _ => Eval::Decided(false),
+            },
+            other => Eval::Decided(other.matches(flow)),
+        }
+    }
+
     fn matches_with_process(&self, flow: &Flow<'_>, find_process: &mut impl FnMut()) -> bool {
         match self {
             Self::Domain { value, .. } => flow
@@ -745,6 +1453,9 @@ impl Rule {
             Self::DomainRegex { matcher, .. } => {
                 flow.domain.is_some_and(|domain| matcher.matches(domain))
             }
+            Self::DomainWildcard { matcher, .. } => {
+                flow.domain.is_some_and(|domain| matcher.matches(domain))
+            }
             Self::IpCidr { value, .. } => {
                 flow.dst_ip.is_some_and(|address| value.contains(&address))
             }
@@ -752,9 +1463,9 @@ impl Rule {
                 RuleSetMatcher::Domain(matcher) => {
                     flow.domain.is_some_and(|domain| matcher.matches(domain))
                 }
-                RuleSetMatcher::Ip(matcher) => {
-                    flow.dst_ip.is_some_and(|address| matcher.contains(address))
-                }
+                RuleSetMatcher::Ip(matcher) => flow
+                    .dst_ip
+                    .is_some_and(|address| provider_ip_contains(matcher, address)),
             },
             Self::SrcIpCidr { value, .. } => {
                 flow.src_ip.is_some_and(|address| value.contains(&address))
@@ -766,10 +1477,19 @@ impl Rule {
                 .inbound
                 .is_some_and(|name| name.eq_ignore_ascii_case(value)),
             Self::Network { value, .. } => flow.network == *value,
-            Self::GeoIp { .. } | Self::GeoSite { .. } => false,
+            Self::GeoIp { .. }
+            | Self::GeoSite { .. }
+            | Self::IpAsn { .. }
+            | Self::SrcIpAsn { .. } => false,
             Self::GeoIpSet { matcher, .. } => {
                 flow.dst_ip.is_some_and(|address| matcher.contains(address))
             }
+            Self::IpAsnSet { matcher, .. } => flow
+                .dst_ip
+                .is_some_and(|address| matcher.contains(unmap_ip(address))),
+            Self::SrcIpAsnSet { matcher, .. } => flow
+                .src_ip
+                .is_some_and(|address| matcher.contains(unmap_ip(address))),
             Self::GeoSiteSet { matcher, .. } => {
                 flow.domain.is_some_and(|domain| matcher.matches(domain))
             }
@@ -803,6 +1523,40 @@ impl Rule {
     }
 }
 
+#[derive(Clone, Copy)]
+struct EvalContext {
+    allow_ip: bool,
+    memo: Option<IpAddr>,
+    process_ready: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Eval {
+    Decided(bool),
+    NeedsIp,
+    NeedsProcess,
+    Unknown,
+}
+
+/// Mutable match state kept by the engine for one flow. The resolved address
+/// memo is immutable during a pass and copied into a fresh effective flow only
+/// when a requiring ASN predicate is reached.
+#[derive(Clone, Copy, Default)]
+pub struct OrderedMatch {
+    pub start: usize,
+    pub memo: Option<IpAddr>,
+    pub allow_ip: bool,
+    pub process_ready: bool,
+}
+
+/// Progress of the ordered lazy matcher.
+pub enum RouteStep<'a> {
+    Matched(&'a Rule),
+    NeedsIp { index: usize },
+    NeedsProcess { index: usize },
+    NoMatch,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MetadataRequirements {
     /// At least one rule matches on the client UID.
@@ -832,7 +1586,32 @@ pub struct Flow<'a> {
     pub uid: Option<u32>,
 }
 
-fn parse_condition_list(input: &str) -> Result<Vec<Rule>, RuleParseError> {
+fn unmap_ip(address: IpAddr) -> IpAddr {
+    match address {
+        IpAddr::V6(address) => address
+            .to_ipv4_mapped()
+            .map_or(IpAddr::V6(address), IpAddr::V4),
+        IpAddr::V4(_) => address,
+    }
+}
+
+/// Rule-provider IP sets accept both an IPv4-mapped IPv6 destination and an
+/// explicitly mapped IPv6 network. Native IP-CIDR rules keep their raw
+/// comparison, and genuine IPv6 destinations are never unmapped.
+fn provider_ip_contains(matcher: &IpMatcher, address: IpAddr) -> bool {
+    if matcher.contains(address) {
+        return true;
+    }
+    let unmapped = unmap_ip(address);
+    unmapped != address && matcher.contains(unmapped)
+}
+
+fn parse_condition_list(input: &str, depth: usize) -> Result<Vec<Rule>, RuleParseError> {
+    if depth >= MAX_LOGICAL_DEPTH {
+        return Err(RuleParseError::Invalid(format!(
+            "logical rule nesting exceeds {MAX_LOGICAL_DEPTH} levels"
+        )));
+    }
     let text = input.trim();
     if !text.starts_with('(') || !text.ends_with(')') {
         return Err(RuleParseError::Invalid(
@@ -844,43 +1623,74 @@ fn parse_condition_list(input: &str) -> Result<Vec<Rule>, RuleParseError> {
             "logical rule conditions are empty".to_string(),
         ));
     }
+    parse_condition_groups(strip_condition_wrapper(text), depth)
+}
 
-    let inner = &text[1..text.len() - 1];
-    let mut rules = Vec::new();
+/// Strip one enclosing pair only when it wraps the whole condition list.
+///
+/// A flat nested list such as `(DOMAIN,a),(DOMAIN,b)` has no single wrapper,
+/// so it is returned unchanged for the group scanner.
+fn strip_condition_wrapper(text: &str) -> &str {
+    let bytes = text.as_bytes();
     let mut depth = 0usize;
+    for (index, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => {
+                let Some(next) = depth.checked_sub(1) else {
+                    return text;
+                };
+                depth = next;
+                if depth == 0 {
+                    return if index + 1 == bytes.len() {
+                        &text[1..bytes.len() - 1]
+                    } else {
+                        text
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+    text
+}
+
+fn parse_condition_groups(inner: &str, depth: usize) -> Result<Vec<Rule>, RuleParseError> {
+    let mut rules = Vec::new();
+    let mut level = 0usize;
     let mut start = None;
     for (index, ch) in inner.char_indices() {
         match ch {
             '(' => {
-                if depth == 0 {
+                if level == 0 {
                     start = Some(index);
                 }
-                depth += 1;
+                level += 1;
             }
             ')' => {
-                if depth == 0 {
+                if level == 0 {
                     return Err(RuleParseError::Invalid(
                         "unbalanced ')' in logical rule".to_string(),
                     ));
                 }
-                depth -= 1;
-                if depth == 0 {
+                level -= 1;
+                if level == 0 {
                     let Some(start_index) = start.take() else {
                         return Err(RuleParseError::Invalid(
                             "malformed logical rule condition".to_string(),
                         ));
                     };
-                    rules.push(parse_condition(&inner[start_index..=index])?);
+                    rules.push(parse_condition(&inner[start_index..=index], depth)?);
                 }
             }
-            ',' if depth == 0 => {
+            ',' if level == 0 => {
                 if start.is_some() {
                     return Err(RuleParseError::Invalid(
                         "unterminated logical rule condition".to_string(),
                     ));
                 }
             }
-            other if depth == 0 && !other.is_whitespace() => {
+            other if level == 0 && !other.is_whitespace() => {
                 return Err(RuleParseError::Invalid(
                     "logical rules require parenthesized conditions".to_string(),
                 ));
@@ -889,7 +1699,7 @@ fn parse_condition_list(input: &str) -> Result<Vec<Rule>, RuleParseError> {
         }
     }
 
-    if depth != 0 || start.is_some() {
+    if level != 0 || start.is_some() {
         return Err(RuleParseError::Invalid(
             "unbalanced parentheses in logical rule".to_string(),
         ));
@@ -902,7 +1712,12 @@ fn parse_condition_list(input: &str) -> Result<Vec<Rule>, RuleParseError> {
     Ok(rules)
 }
 
-fn parse_condition(input: &str) -> Result<Rule, RuleParseError> {
+fn parse_condition(input: &str, depth: usize) -> Result<Rule, RuleParseError> {
+    if depth >= MAX_LOGICAL_DEPTH {
+        return Err(RuleParseError::Invalid(format!(
+            "logical rule nesting exceeds {MAX_LOGICAL_DEPTH} levels"
+        )));
+    }
     let text = input.trim();
     if !text.starts_with('(') || !text.ends_with(')') {
         return Err(RuleParseError::Invalid(
@@ -921,8 +1736,12 @@ fn parse_condition(input: &str) -> Result<Rule, RuleParseError> {
 
     match kind.as_str() {
         "AND" | "OR" | "NOT" => {
-            require_len(&fields, 2)?;
-            let rules = parse_condition_list(fields[1])?;
+            let Some((_, payload)) = text[1..text.len() - 1].split_once(',') else {
+                return Err(RuleParseError::Invalid(
+                    "logical rule condition expects `TYPE,conditions`".to_string(),
+                ));
+            };
+            let rules = parse_condition_list(payload.trim(), depth + 1)?;
             if kind == "NOT" && rules.len() != 1 {
                 return Err(RuleParseError::Invalid(
                     "NOT rule requires exactly one condition".to_string(),
@@ -952,6 +1771,15 @@ fn parse_condition(input: &str) -> Result<Rule, RuleParseError> {
             require_len(&fields, 2)?;
             Ok(Rule::DomainKeyword {
                 value: require_value(fields[1])?,
+                target,
+            })
+        }
+        "DOMAIN-WILDCARD" => {
+            require_len(&fields, 2)?;
+            let value = require_value(fields[1])?;
+            Ok(Rule::DomainWildcard {
+                matcher: WildcardMatcher::new(&value)?,
+                value,
                 target,
             })
         }
@@ -994,6 +1822,43 @@ fn parse_condition(input: &str) -> Result<Rule, RuleParseError> {
                 .parse::<IpNet>()
                 .map_err(|error| RuleParseError::InvalidCidr(format!("{}: {error}", fields[1])))?;
             Ok(Rule::SrcIpCidr { value, target })
+        }
+        "IP-ASN" | "SRC-IP-ASN" => {
+            if !(2..=4).contains(&fields.len()) {
+                return Err(RuleParseError::Invalid(format!(
+                    "{kind} condition expects 2 to 4 fields"
+                )));
+            }
+            let asn = fields[1].parse::<u32>().map_err(|_| {
+                RuleParseError::Invalid(format!("{kind} requires a numeric AS number"))
+            })?;
+            let mut no_resolve = false;
+            let mut source = kind == "SRC-IP-ASN";
+            for option in &fields[2..] {
+                if option.eq_ignore_ascii_case("no-resolve") {
+                    no_resolve = true;
+                } else if option.eq_ignore_ascii_case("src") {
+                    source = true;
+                } else {
+                    return Err(RuleParseError::Invalid(format!(
+                        "unexpected {kind} option: {option}"
+                    )));
+                }
+            }
+            if kind == "SRC-IP-ASN" && no_resolve {
+                return Err(RuleParseError::Invalid(
+                    "SRC-IP-ASN does not accept no-resolve".to_string(),
+                ));
+            }
+            if source {
+                Ok(Rule::SrcIpAsn { asn, target })
+            } else {
+                Ok(Rule::IpAsn {
+                    asn,
+                    no_resolve,
+                    target,
+                })
+            }
         }
         "DST-PORT" => {
             require_len(&fields, 2)?;
@@ -1181,11 +2046,32 @@ fn condition_repr(rule: &Rule) -> String {
 #[derive(Debug, Clone, Default)]
 pub struct Engine {
     rules: Vec<Rule>,
+    needs_lazy_ip: bool,
+}
+
+fn rule_needs_lazy_ip(rule: &Rule) -> bool {
+    match rule {
+        Rule::IpAsn { no_resolve, .. } | Rule::IpAsnSet { no_resolve, .. } => !*no_resolve,
+        Rule::And { rules, .. } | Rule::Or { rules, .. } | Rule::Not { rules, .. } => {
+            rules.iter().any(rule_needs_lazy_ip)
+        }
+        _ => false,
+    }
 }
 
 impl Engine {
     pub fn new(rules: Vec<Rule>) -> Self {
-        Self { rules }
+        let needs_lazy_ip = rules.iter().any(rule_needs_lazy_ip);
+        Self {
+            rules,
+            needs_lazy_ip,
+        }
+    }
+
+    /// True when the profile contains a plain destination IP-ASN predicate.
+    /// Profiles without one keep the unchanged forwarding matcher.
+    pub fn needs_lazy_ip(&self) -> bool {
+        self.needs_lazy_ip
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1198,10 +2084,75 @@ impl Engine {
 
     /// Return the target of the first matching rule together with the rule.
     pub fn route_with_rule(&self, flow: &Flow<'_>) -> Option<(&str, &Rule)> {
-        self.rules
-            .iter()
-            .find(|rule| rule.matches(flow))
-            .map(|rule| (rule.target(), rule))
+        self.route_with_rule_filtered(flow, |_| true).0
+    }
+
+    /// First matching rule whose target is accepted by `accept`.
+    ///
+    /// A matched target rejected by the predicate is skipped and evaluation
+    /// continues in source order. The bool reports whether any matched target
+    /// was skipped, so a caller can distinguish exhaustion with skips from a
+    /// clean no-match. The default [`Self::route_with_rule`] accepts everything.
+    pub fn route_with_rule_filtered(
+        &self,
+        flow: &Flow<'_>,
+        mut accept: impl FnMut(&str) -> bool,
+    ) -> (Option<(&str, &Rule)>, bool) {
+        let mut skipped = false;
+        for rule in &self.rules {
+            if !rule.matches(flow) {
+                continue;
+            }
+            if accept(rule.target()) {
+                return (Some((rule.target(), rule)), skipped);
+            }
+            skipped = true;
+        }
+        (None, skipped)
+    }
+
+    /// Single ordered evaluator shared by strict-deferred and ordinary flows.
+    ///
+    /// A fresh effective flow is copied at the start of each pass. The memo is
+    /// applied only when the first plain ASN predicate that requires it is
+    /// actually reached, so earlier conditions and siblings never see it
+    /// retroactively and process demand happens only at a reached predicate.
+    pub fn route_ordered(&self, flow: &Flow<'_>, state: &OrderedMatch) -> RouteStep<'_> {
+        self.route_ordered_filtered(flow, state, |_| true).0
+    }
+
+    /// Ordered evaluation that skips matched targets rejected by `accept`.
+    ///
+    /// Demand and short-circuit order are identical to [`Self::route_ordered`];
+    /// the predicate is consulted only after a rule has actually matched. The
+    /// bool reports whether any matched target was skipped during this pass.
+    pub fn route_ordered_filtered(
+        &self,
+        flow: &Flow<'_>,
+        state: &OrderedMatch,
+        mut accept: impl FnMut(&str) -> bool,
+    ) -> (RouteStep<'_>, bool) {
+        let context = EvalContext {
+            allow_ip: state.allow_ip,
+            memo: state.memo,
+            process_ready: state.process_ready,
+        };
+        let mut effective = *flow;
+        let mut skipped = false;
+        for (index, rule) in self.rules.iter().enumerate().skip(state.start) {
+            match rule.eval(&mut effective, context) {
+                Eval::Decided(true) => {
+                    if accept(rule.target()) {
+                        return (RouteStep::Matched(rule), skipped);
+                    }
+                    skipped = true;
+                }
+                Eval::Decided(false) | Eval::Unknown => {}
+                Eval::NeedsIp => return (RouteStep::NeedsIp { index }, skipped),
+                Eval::NeedsProcess => return (RouteStep::NeedsProcess { index }, skipped),
+            }
+        }
+        (RouteStep::NoMatch, skipped)
     }
 
     /// First match, or the suffix to resume once the first evaluated process condition has data.
@@ -1209,17 +2160,32 @@ impl Engine {
         &self,
         flow: &Flow<'_>,
     ) -> std::ops::ControlFlow<&[Rule], Option<&Rule>> {
+        self.match_until_process_filtered(flow, |_| true).0
+    }
+
+    /// Like [`Self::match_until_process`], skipping matched targets rejected by
+    /// `accept`. A process demand still stops before the predicate is consulted,
+    /// preserving demand order; the bool reports skipped matches.
+    pub fn match_until_process_filtered(
+        &self,
+        flow: &Flow<'_>,
+        mut accept: impl FnMut(&str) -> bool,
+    ) -> (std::ops::ControlFlow<&[Rule], Option<&Rule>>, bool) {
+        let mut skipped = false;
         for (index, rule) in self.rules.iter().enumerate() {
             let mut requested = false;
             let matched = rule.matches_with_process(flow, &mut || requested = true);
             if requested {
-                return std::ops::ControlFlow::Break(&self.rules[index..]);
+                return (std::ops::ControlFlow::Break(&self.rules[index..]), skipped);
             }
             if matched {
-                return std::ops::ControlFlow::Continue(Some(rule));
+                if accept(rule.target()) {
+                    return (std::ops::ControlFlow::Continue(Some(rule)), skipped);
+                }
+                skipped = true;
             }
         }
-        std::ops::ControlFlow::Continue(None)
+        (std::ops::ControlFlow::Continue(None), skipped)
     }
 
     pub fn rules(&self) -> &[Rule] {
@@ -1317,6 +2283,19 @@ fn contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
             .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
+/// Reject malformed hostnames before provider matching.
+///
+/// Empty labels (`.example`, `a..example`, `example.`) must not match a `.`/
+/// `+`/wildcard provider pattern. Ordinary exact, suffix, keyword, GeoSite and
+/// regex matching keep their existing behavior.
+fn valid_provider_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= MAX_HOSTNAME_BYTES
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.contains("..")
+}
+
 fn compare_ignore_ascii_case(left: &str, right: &str) -> Ordering {
     let left = left.as_bytes();
     let right = right.as_bytes();
@@ -1407,6 +2386,246 @@ mod tests {
     }
 
     #[test]
+    fn parses_asn_rules_and_leaves_them_unresolved() {
+        let asn = Rule::parse_mihomo("IP-ASN,15169,PROXY,no-resolve").expect("rule");
+        assert_eq!(asn.kind(), "IPASN");
+        assert_eq!(asn.payload(), "15169");
+        assert!(asn.no_resolve());
+        let src = Rule::parse_mihomo("SRC-IP-ASN,1221,PROXY").expect("rule");
+        assert_eq!(src.kind(), "SrcIPASN");
+        assert!(!src.no_resolve());
+        assert!(Rule::parse_mihomo("IP-ASN,AS15169,PROXY").is_err());
+        let engine = Engine::new(vec![asn]);
+        assert_eq!(
+            engine.route(&flow(None, Some("1.0.0.1".parse().expect("ip")), 443)),
+            None
+        );
+    }
+
+    fn asn_matcher(prefix: &str) -> Arc<IpMatcher> {
+        let mut matcher = IpMatcher::new();
+        matcher.push(prefix.parse().expect("prefix"));
+        Arc::new(matcher)
+    }
+
+    fn asn_rule(target: &str, prefix: &str) -> Rule {
+        Rule::IpAsnSet {
+            asn: 15169,
+            matcher: asn_matcher(prefix),
+            no_resolve: false,
+            target: target.into(),
+        }
+    }
+
+    fn no_resolve_cidr(target: &str, prefix: &str) -> Rule {
+        Rule::IpCidr {
+            value: prefix.parse().expect("prefix"),
+            target: target.into(),
+            no_resolve: true,
+        }
+    }
+
+    #[test]
+    fn lazy_ip_demand_respects_order_and_short_circuits() {
+        let absent = flow(None, None, 443);
+        let fresh = OrderedMatch {
+            allow_ip: true,
+            ..OrderedMatch::default()
+        };
+        let memo_state = OrderedMatch {
+            allow_ip: true,
+            memo: Some("1.0.0.9".parse().expect("ip")),
+            ..OrderedMatch::default()
+        };
+
+        // A negated no-resolve predicate short-circuits true before the ASN.
+        let engine = Engine::new(vec![Rule::Or {
+            rules: vec![
+                Rule::Not {
+                    rules: vec![no_resolve_cidr("", "1.0.0.9/32")],
+                    target: String::new(),
+                },
+                asn_rule("PROXY", "1.0.0.9/32"),
+            ],
+            target: "PROXY".into(),
+        }]);
+        assert!(matches!(
+            engine.route_ordered(&absent, &fresh),
+            RouteStep::Matched(_)
+        ));
+
+        // A missed no-resolve predicate in AND never resolves.
+        let engine = Engine::new(vec![Rule::And {
+            rules: vec![
+                no_resolve_cidr("", "192.0.2.0/24"),
+                asn_rule("PROXY", "1.0.0.9/32"),
+            ],
+            target: "PROXY".into(),
+        }]);
+        assert!(matches!(
+            engine.route_ordered(&absent, &fresh),
+            RouteStep::NoMatch
+        ));
+
+        // In OR the ASN is reached and demands once; the memo then decides it.
+        let engine = Engine::new(vec![Rule::Or {
+            rules: vec![
+                no_resolve_cidr("", "192.0.2.0/24"),
+                asn_rule("PROXY", "1.0.0.9/32"),
+            ],
+            target: "PROXY".into(),
+        }]);
+        assert!(matches!(
+            engine.route_ordered(&absent, &fresh),
+            RouteStep::NeedsIp { index: 0 }
+        ));
+        assert!(matches!(
+            engine.route_ordered(&absent, &memo_state),
+            RouteStep::Matched(_)
+        ));
+
+        // Siblings after the demanding ASN see the memo; earlier ones do not.
+        let engine = Engine::new(vec![Rule::And {
+            rules: vec![
+                asn_rule("PROXY", "1.0.0.9/32"),
+                Rule::IpCidr {
+                    value: "1.0.0.9/32".parse().expect("prefix"),
+                    target: String::new(),
+                    no_resolve: false,
+                },
+            ],
+            target: "PROXY".into(),
+        }]);
+        assert!(matches!(
+            engine.route_ordered(&absent, &memo_state),
+            RouteStep::Matched(_)
+        ));
+
+        // Regression: an earlier no-resolve predicate matching the memo must
+        // not become true after resuming the later ASN predicate.
+        let engine = Engine::new(vec![Rule::Or {
+            rules: vec![
+                no_resolve_cidr("", "1.0.0.9/32"),
+                asn_rule("PROXY", "192.0.2.0/24"),
+            ],
+            target: "PROXY".into(),
+        }]);
+        assert!(matches!(
+            engine.route_ordered(&absent, &fresh),
+            RouteStep::NeedsIp { index: 0 }
+        ));
+        assert!(matches!(
+            engine.route_ordered(&absent, &memo_state),
+            RouteStep::NoMatch
+        ));
+
+        // NOT(earlier no-resolve hit) is decided before the memo is applied,
+        // so an ASN hit that follows must still decide the AND.
+        let engine = Engine::new(vec![Rule::And {
+            rules: vec![
+                Rule::Not {
+                    rules: vec![no_resolve_cidr("", "1.0.0.9/32")],
+                    target: String::new(),
+                },
+                asn_rule("PROXY", "1.0.0.9/32"),
+            ],
+            target: "PROXY".into(),
+        }]);
+        assert!(matches!(
+            engine.route_ordered(&absent, &fresh),
+            RouteStep::NeedsIp { index: 0 }
+        ));
+        assert!(matches!(
+            engine.route_ordered(&absent, &memo_state),
+            RouteStep::Matched(_)
+        ));
+    }
+
+    #[test]
+    fn process_demand_happens_only_at_a_reached_predicate() {
+        let absent = flow(None, None, 443);
+        let fresh = OrderedMatch {
+            allow_ip: true,
+            ..OrderedMatch::default()
+        };
+        let reached = Engine::new(vec![Rule::And {
+            rules: vec![
+                Rule::Domain {
+                    value: "a.test".into(),
+                    target: String::new(),
+                },
+                Rule::ProcessName {
+                    value: "app".into(),
+                    target: String::new(),
+                },
+            ],
+            target: "PROXY".into(),
+        }]);
+        let mut named = absent;
+        named.domain = Some("a.test");
+        assert!(matches!(
+            reached.route_ordered(&named, &fresh),
+            RouteStep::NeedsProcess { index: 0 }
+        ));
+        let mut other = absent;
+        other.domain = Some("other.test");
+        assert!(matches!(
+            reached.route_ordered(&other, &fresh),
+            RouteStep::NoMatch
+        ));
+        let ready = OrderedMatch {
+            allow_ip: true,
+            process_ready: true,
+            ..OrderedMatch::default()
+        };
+        assert!(matches!(
+            reached.route_ordered(&named, &ready),
+            RouteStep::NoMatch
+        ));
+        // A satisfied OR branch must not request process metadata at all.
+        let short = Engine::new(vec![Rule::Or {
+            rules: vec![
+                Rule::Domain {
+                    value: "a.test".into(),
+                    target: String::new(),
+                },
+                Rule::Uid {
+                    value: 1000,
+                    target: String::new(),
+                },
+            ],
+            target: "PROXY".into(),
+        }]);
+        assert!(matches!(
+            short.route_ordered(&named, &fresh),
+            RouteStep::Matched(_)
+        ));
+    }
+
+    #[test]
+    fn no_resolve_asn_never_demands_and_never_matches_not() {
+        let engine = Engine::new(vec![Rule::Not {
+            rules: vec![Rule::IpAsnSet {
+                asn: 15169,
+                matcher: asn_matcher("1.0.0.9/32"),
+                no_resolve: true,
+                target: String::new(),
+            }],
+            target: "PROXY".into(),
+        }]);
+        assert!(!engine.needs_lazy_ip());
+        let absent = flow(None, None, 443);
+        let fresh = OrderedMatch {
+            allow_ip: true,
+            ..OrderedMatch::default()
+        };
+        assert!(matches!(
+            engine.route_ordered(&absent, &fresh),
+            RouteStep::Matched(_)
+        ));
+    }
+
+    #[test]
     fn rejects_unsupported_rule_types() {
         assert!(matches!(
             Rule::parse_mihomo("SCRIPT,foo,DIRECT"),
@@ -1421,6 +2640,131 @@ mod tests {
         assert_eq!(
             engine.route(&flow(Some("cdn.EXAMPLE.net"), None, 443)),
             Some("proxy")
+        );
+    }
+
+    #[test]
+    fn domain_wildcard_follows_upstream_star_and_question_semantics() {
+        let rule = Rule::parse_mihomo("DOMAIN-WILDCARD,*.google.com,proxy").expect("rule");
+        let engine = Engine::new(vec![rule]);
+        for host in ["www.google.com", "a.b.google.com", ".google.com"] {
+            assert_eq!(
+                engine.route(&flow(Some(host), None, 443)),
+                Some("proxy"),
+                "{host}"
+            );
+        }
+        for host in [
+            "google.com",
+            "notgoogle.com",
+            "www.google.com.evil",
+            "www.google.com.",
+        ] {
+            assert_eq!(engine.route(&flow(Some(host), None, 443)), None, "{host}");
+        }
+
+        let question = Rule::parse_mihomo("DOMAIN-WILDCARD,a?c.example,proxy").expect("rule");
+        let engine = Engine::new(vec![question]);
+        for host in ["abc.example", "a.c.example"] {
+            assert_eq!(
+                engine.route(&flow(Some(host), None, 443)),
+                Some("proxy"),
+                "{host}"
+            );
+        }
+        for host in ["ac.example", "abbc.example", "ab.example"] {
+            assert_eq!(engine.route(&flow(Some(host), None, 443)), None, "{host}");
+        }
+
+        let prefix = Rule::parse_mihomo("DOMAIN-WILDCARD,*google.com,proxy").expect("rule");
+        let engine = Engine::new(vec![prefix]);
+        assert_eq!(
+            engine.route(&flow(Some("google.com"), None, 443)),
+            Some("proxy")
+        );
+        assert_eq!(
+            engine.route(&flow(Some("mail.google.com"), None, 443)),
+            Some("proxy")
+        );
+
+        let any = Rule::parse_mihomo("DOMAIN-WILDCARD,*,proxy").expect("rule");
+        let engine = Engine::new(vec![any]);
+        assert_eq!(
+            engine.route(&flow(Some("anything.test"), None, 443)),
+            Some("proxy")
+        );
+    }
+
+    #[test]
+    fn domain_wildcard_is_case_insensitive_and_condition_scoped() {
+        let rule = Rule::parse_mihomo("DOMAIN-WILDCARD,*.Mihomo.COM,proxy").expect("rule");
+        let engine = Engine::new(vec![rule.clone()]);
+        assert_eq!(
+            engine.route(&flow(Some("WWW.mihomo.com"), None, 80)),
+            Some("proxy")
+        );
+
+        let conditional =
+            Rule::parse_mihomo("AND,((DOMAIN-WILDCARD,*.Example.COM),(DST-PORT,443)),secure")
+                .expect("rule");
+        let engine = Engine::new(vec![conditional]);
+        assert_eq!(
+            engine.route(&flow(Some("api.example.com"), None, 443)),
+            Some("secure")
+        );
+        assert_eq!(engine.route(&flow(Some("api.example.com"), None, 80)), None);
+        assert_eq!(engine.route(&flow(Some("api.other.com"), None, 443)), None);
+        assert_eq!(rule.kind(), "DomainWildcard");
+        assert_eq!(rule.payload(), "*.Mihomo.COM");
+    }
+
+    #[test]
+    fn domain_wildcard_rejects_empty_and_oversized_patterns() {
+        assert!(matches!(
+            Rule::parse_mihomo("DOMAIN-WILDCARD,,proxy"),
+            Err(RuleParseError::Invalid(_))
+        ));
+        let oversized = format!(
+            "DOMAIN-WILDCARD,{},proxy",
+            "a".repeat(MAX_DOMAIN_WILDCARD_BYTES + 1)
+        );
+        assert!(matches!(
+            Rule::parse_mihomo(&oversized),
+            Err(RuleParseError::Invalid(_))
+        ));
+        assert!(WildcardMatcher::new(&"a".repeat(MAX_DOMAIN_WILDCARD_BYTES)).is_ok());
+    }
+
+    #[test]
+    fn domain_matcher_classical_wildcards_span_dots_and_are_bounded() {
+        let mut matcher = DomainMatcher::new();
+        for pattern in ["*.example.test", "time.*.test", "a?c.example"] {
+            matcher
+                .push_wildcard(WildcardMatcher::new(pattern).expect("wildcard"))
+                .expect("bounded wildcard");
+        }
+        assert!(!matcher.is_empty());
+        assert_eq!(matcher.len(), 3);
+        assert!(matcher.matches("two.one.example.test"));
+        assert!(matcher.matches("time.a.b.test"));
+        assert!(matcher.matches("abc.example"));
+        assert!(matcher.matches("a.c.example"));
+        assert!(!matcher.matches("ac.example"));
+
+        let mut any = DomainMatcher::new();
+        any.push_wildcard(WildcardMatcher::new("*").expect("wildcard"))
+            .expect("bounded wildcard");
+        assert!(any.matches("test.invalid"));
+
+        let mut bounded = DomainMatcher::new();
+        for index in 0..MAX_DOMAIN_WILDCARDS {
+            bounded
+                .push_wildcard(WildcardMatcher::new(&format!("w{index}.test")).expect("wildcard"))
+                .expect("within count");
+        }
+        assert_eq!(
+            bounded.push_wildcard(WildcardMatcher::new("overflow.test").expect("wildcard"),),
+            Err(DomainWildcardError::TooMany)
         );
     }
 
@@ -1444,6 +2788,257 @@ mod tests {
         assert!(matcher.matches("cdn.keyword.net"));
         assert!(matcher.matches("CDN.KEYWORD.NET"));
         assert!(!matcher.matches("unrelated.test"));
+    }
+
+    #[test]
+    fn provider_patterns_follow_mihomo_domain_set_semantics() {
+        let mut matcher = DomainMatcher::new();
+        for pattern in [
+            "exact.example",
+            ".dot.example",
+            "+.plus.example",
+            "*.star.example",
+            "test.*.interior.example",
+            "+.test.*.plus-interior.example",
+            ".test.*.dot-interior.example",
+            "*.*.multistar.example",
+            "*",
+        ] {
+            matcher
+                .push_provider_pattern(pattern)
+                .expect("provider pattern");
+        }
+        let matcher = matcher.build();
+        assert!(!matcher.is_empty());
+
+        assert!(matcher.matches("exact.example"));
+        assert!(!matcher.matches("www.exact.example"));
+
+        assert!(matcher.matches("www.dot.example"));
+        assert!(matcher.matches("a.b.dot.example"));
+        assert!(!matcher.matches("dot.example"));
+        assert!(!matcher.matches("notdot.example"));
+
+        assert!(matcher.matches("plus.example"));
+        assert!(matcher.matches("www.plus.example"));
+
+        assert!(matcher.matches("www.star.example"));
+        assert!(matcher.matches("WWW.STAR.EXAMPLE"));
+        assert!(!matcher.matches("star.example"));
+        assert!(!matcher.matches("a.b.star.example"));
+
+        assert!(matcher.matches("test.www.interior.example"));
+        assert!(matcher.matches("test.a.interior.example"));
+        assert!(!matcher.matches("www.test.google.example"));
+
+        assert!(matcher.matches("test.www.plus-interior.example"));
+        assert!(matcher.matches("www.test.www.plus-interior.example"));
+
+        assert!(!matcher.matches("test.www.dot-interior.example"));
+        assert!(matcher.matches("www.test.www.dot-interior.example"));
+
+        assert!(matcher.matches("a.b.multistar.example"));
+        assert!(!matcher.matches("b.multistar.example"));
+        assert!(!matcher.matches("a.b.c.multistar.example"));
+
+        assert!(matcher.matches("localhost"));
+        assert!(!matcher.matches("a.localhost"));
+        assert!(!matcher.matches("example.com"));
+    }
+
+    #[test]
+    fn provider_patterns_reject_ambiguous_or_invalid_forms() {
+        let mut matcher = DomainMatcher::new();
+        assert!(matches!(
+            matcher.push_provider_pattern(""),
+            Err(ProviderPatternError::Empty)
+        ));
+        assert!(matches!(
+            matcher.push_provider_pattern("a..example"),
+            Err(ProviderPatternError::EmptyLabel)
+        ));
+        assert!(matches!(
+            matcher.push_provider_pattern("a.example."),
+            Err(ProviderPatternError::EmptyLabel)
+        ));
+        assert!(matches!(
+            matcher.push_provider_pattern("x*box.example"),
+            Err(ProviderPatternError::UnsupportedWildcardPosition)
+        ));
+        assert!(matches!(
+            matcher.push_provider_pattern("a/b.example"),
+            Err(ProviderPatternError::InvalidCharacter)
+        ));
+        assert!(matches!(
+            matcher.push_provider_pattern("*.*.*.*.*.*.*.*.*.example"),
+            Err(ProviderPatternError::TooManyWildcards)
+        ));
+        let oversized = format!("{}.example", "a".repeat(MAX_HOSTNAME_BYTES));
+        assert!(matches!(
+            matcher.push_provider_pattern(&oversized),
+            Err(ProviderPatternError::TooLong)
+        ));
+        let matcher = matcher.build();
+        assert!(matcher.is_empty());
+    }
+
+    #[test]
+    fn provider_trie_handles_many_distinct_siblings() {
+        let mut matcher = DomainMatcher::new();
+        for index in 0..100_000 {
+            matcher
+                .push_provider_pattern(&format!("*.name{index}.example"))
+                .expect("provider pattern");
+        }
+        let matcher = matcher.build();
+        assert!(matcher.matches("x.name0.example"));
+        assert!(matcher.matches("x.name99999.example"));
+        assert!(!matcher.matches("name99999.example"));
+        assert!(!matcher.matches("x.name99999.example.extra"));
+        assert!(!matcher.matches("x.name100000.example"));
+    }
+
+    #[test]
+    fn literal_provider_patterns_do_not_grow_the_trie() {
+        let mut matcher = DomainMatcher::new();
+        for pattern in ["exact.example", "+.plus.example", ".dot.example"] {
+            matcher
+                .push_provider_pattern(pattern)
+                .expect("provider pattern");
+        }
+        let matcher = matcher.build();
+        assert!(matcher.provider_trie.nodes.is_empty());
+        assert_eq!(matcher.provider_trie.patterns, 0);
+        assert!(matcher.matches("exact.example"));
+        assert!(matcher.matches("www.plus.example"));
+        assert!(matcher.matches("www.dot.example"));
+    }
+
+    #[test]
+    fn provider_patterns_reject_malformed_host_candidates() {
+        let mut matcher = DomainMatcher::new();
+        for pattern in [".example", "+.example", "*.example", "exact.example"] {
+            matcher
+                .push_provider_pattern(pattern)
+                .expect("provider pattern");
+        }
+        let matcher = matcher.build();
+        for host in [".example", "a..example", "example.", ".", "a.example.."] {
+            assert!(!matcher.matches(host), "{host}");
+        }
+        assert!(matcher.matches("a.example"));
+        assert!(matcher.matches("example"));
+        assert!(matcher.matches("x.example"));
+        assert!(matcher.matches("exact.example"));
+    }
+
+    #[test]
+    fn duplicate_provider_patterns_count_once() {
+        let mut matcher = DomainMatcher::new();
+        for pattern in [
+            "Exact.Example",
+            "exact.example",
+            ".dot.Example",
+            ".DOT.example",
+            "*.Wild.Example",
+            "*.wild.example",
+            "+.Plus.Example",
+            "+.plus.example",
+        ] {
+            matcher
+                .push_provider_pattern(pattern)
+                .expect("provider pattern");
+        }
+        let matcher = matcher.build();
+        assert_eq!(matcher.len(), 4);
+        assert_eq!(matcher.provider_trie.patterns, 1);
+        assert!(matcher.matches("exact.example"));
+        assert!(matcher.matches("a.dot.example"));
+        assert!(matcher.matches("x.wild.example"));
+        assert!(matcher.matches("plus.example"));
+    }
+
+    #[test]
+    fn provider_trie_regresses_overlap_witness() {
+        let mut matcher = DomainMatcher::new();
+        let host = format!("good.{}example", "a.".repeat(80));
+        assert_eq!(host.len(), 172);
+
+        let valid = format!("*.{}.example", "a.".repeat(79) + "a");
+        matcher
+            .push_provider_pattern(&valid)
+            .expect("valid pattern");
+        let prefix = "a.".repeat(72) + "a";
+        for mask in 0..56u8 {
+            let mut masked = String::new();
+            for index in 74..=79usize {
+                if mask & (1 << (79 - index)) != 0 {
+                    masked.push('*');
+                } else {
+                    masked.push('a');
+                }
+                if index < 79 {
+                    masked.push('.');
+                }
+            }
+            let pattern = format!("z.{prefix}.{masked}.*.example");
+            matcher
+                .push_provider_pattern(&pattern)
+                .expect("miss pattern");
+        }
+
+        assert_eq!(matcher.len(), 57);
+        assert!(matcher.matches(&host));
+    }
+
+    #[test]
+    fn duplicate_terminal_at_pattern_cap_is_accepted() {
+        let mut matcher = DomainMatcher::new();
+        for index in 0..MAX_PROVIDER_TRIE_PATTERNS {
+            matcher
+                .push_provider_pattern(&format!("p{index}.*.example"))
+                .expect("provider pattern");
+        }
+        matcher
+            .push_provider_pattern("P0.*.EXAMPLE")
+            .expect("case-insensitive duplicate at the cap");
+        assert!(matches!(
+            matcher.push_provider_pattern("p131072.*.example"),
+            Err(ProviderPatternError::CapacityExceeded)
+        ));
+        assert_eq!(matcher.len(), MAX_PROVIDER_TRIE_PATTERNS);
+        let matcher = matcher.build();
+        assert!(matcher.matches("p0.value.example"));
+    }
+
+    #[test]
+    fn provider_trie_rejects_excessive_overlapping_work() {
+        let mut matcher = DomainMatcher::new();
+        let prefix = "a.".repeat(72) + "a";
+        let mut rejected = false;
+        for mask in 0..1024u16 {
+            let mut masked = String::new();
+            for bit in 0..10 {
+                if mask & (1 << bit) != 0 {
+                    masked.push('*');
+                } else {
+                    masked.push('a');
+                }
+                if bit < 9 {
+                    masked.push('.');
+                }
+            }
+            let pattern = format!("z.{prefix}.{masked}.*.example");
+            match matcher.push_provider_pattern(&pattern) {
+                Ok(()) => {}
+                Err(ProviderPatternError::CapacityExceeded) => {
+                    rejected = true;
+                    break;
+                }
+                Err(error) => panic!("unexpected admission error: {error:?}"),
+            }
+        }
+        assert!(rejected, "overlapping work should be rejected at load time");
     }
 
     #[test]
@@ -1531,6 +3126,195 @@ mod tests {
     }
 
     #[test]
+    fn filtered_rule_selection_skips_targets_in_source_order() {
+        let engine = Engine::new(vec![
+            Rule::DomainSuffix {
+                value: "example".to_string(),
+                target: "disabled".to_string(),
+            },
+            Rule::DomainSuffix {
+                value: "example".to_string(),
+                target: "allowed".to_string(),
+            },
+            Rule::Match {
+                target: "fallback".to_string(),
+            },
+        ]);
+        let probe = flow(Some("www.example"), None, 443);
+
+        let (matched, skipped) =
+            engine.route_with_rule_filtered(&probe, |target| target != "disabled");
+        assert_eq!(matched.map(|(target, _)| target), Some("allowed"));
+        assert!(skipped);
+
+        let (matched, skipped) = engine.route_with_rule_filtered(&probe, |_| false);
+        assert!(matched.is_none());
+        assert!(skipped);
+
+        assert_eq!(engine.route(&probe), Some("disabled"));
+        let (plain, skipped) = engine.route_with_rule_filtered(&probe, |_| true);
+        assert_eq!(plain.map(|(target, _)| target), engine.route(&probe));
+        assert!(!skipped);
+    }
+
+    #[test]
+    fn filtered_rule_selection_preserves_short_circuit_and_predicate_order() {
+        let engine = Engine::new(vec![
+            Rule::And {
+                rules: vec![
+                    Rule::IpCidr {
+                        value: "192.0.2.0/24".parse().expect("cidr"),
+                        target: String::new(),
+                        no_resolve: true,
+                    },
+                    Rule::DomainSuffix {
+                        value: "example".to_string(),
+                        target: String::new(),
+                    },
+                ],
+                target: "disabled".to_string(),
+            },
+            Rule::Match {
+                target: "allowed".to_string(),
+            },
+        ]);
+        let mut seen = Vec::new();
+        let (matched, skipped) = engine.route_with_rule_filtered(
+            &flow(
+                Some("www.example"),
+                Some("10.0.0.1".parse().expect("ip")),
+                443,
+            ),
+            |target| {
+                seen.push(target.to_string());
+                target != "disabled"
+            },
+        );
+        assert_eq!(seen, ["allowed"]);
+        assert!(!skipped);
+        assert_eq!(matched.map(|(target, _)| target), Some("allowed"));
+
+        let mut seen = Vec::new();
+        let (matched, skipped) = engine.route_with_rule_filtered(
+            &flow(
+                Some("www.example"),
+                Some("192.0.2.1".parse().expect("ip")),
+                443,
+            ),
+            |target| {
+                seen.push(target.to_string());
+                target != "disabled"
+            },
+        );
+        assert_eq!(seen, ["disabled", "allowed"]);
+        assert!(skipped);
+        assert_eq!(matched.map(|(target, _)| target), Some("allowed"));
+    }
+
+    #[test]
+    fn filtered_ordered_demand_keeps_skip_order() {
+        let engine = Engine::new(vec![
+            asn_rule("disabled", "203.0.113.0/24"),
+            Rule::IpCidr {
+                value: "203.0.113.9/32".parse().expect("cidr"),
+                target: "allowed".to_string(),
+                no_resolve: false,
+            },
+        ]);
+        let absent = flow(None, None, 443);
+        let fresh = OrderedMatch {
+            allow_ip: true,
+            ..OrderedMatch::default()
+        };
+        let (step, skipped) = engine.route_ordered_filtered(&absent, &fresh, |_| false);
+        assert!(matches!(step, RouteStep::NeedsIp { index: 0 }));
+        assert!(!skipped);
+
+        let memo_state = OrderedMatch {
+            allow_ip: true,
+            memo: Some("203.0.113.9".parse().expect("ip")),
+            ..OrderedMatch::default()
+        };
+        let (step, skipped) =
+            engine.route_ordered_filtered(&absent, &memo_state, |target| target != "disabled");
+        assert!(matches!(step, RouteStep::Matched(rule) if rule.target() == "allowed"));
+        assert!(skipped);
+    }
+
+    #[test]
+    fn filtered_process_demand_breaks_before_skip() {
+        let engine = Engine::new(vec![
+            Rule::ProcessName {
+                value: "git".to_string(),
+                target: "disabled".to_string(),
+            },
+            Rule::Match {
+                target: "allowed".to_string(),
+            },
+        ]);
+        let mut seen = Vec::new();
+        let (first, skipped) = engine.match_until_process_filtered(&flow(None, None, 443), |_| {
+            seen.push("called");
+            false
+        });
+        assert!(matches!(first, std::ops::ControlFlow::Break(_)));
+        assert!(!skipped);
+        assert!(seen.is_empty());
+
+        // The enriched retry uses the ordinary first-match path, which no
+        // longer requests process metadata.
+        let mut candidate = flow(None, None, 443);
+        candidate.process_name = Some("git");
+        let (second, skipped) =
+            engine.route_with_rule_filtered(&candidate, |target| target != "disabled");
+        assert_eq!(second.map(|(target, _)| target), Some("allowed"));
+        assert!(skipped);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn filtered_unknown_domain_consensus_skips_targets() {
+        use crate::DomainDecision;
+
+        let engine = Engine::new(vec![
+            Rule::Match {
+                target: "disabled".to_string(),
+            },
+            Rule::Match {
+                target: "allowed".to_string(),
+            },
+        ]);
+        let probe = flow(Some("unknown.test"), None, 443);
+        let (decision, skipped) =
+            engine.match_unknown_domain_filtered(&probe, false, |target| target != "disabled");
+        assert!(matches!(
+            decision,
+            std::ops::ControlFlow::Continue(DomainDecision::Certain(rule))
+                if rule.target() == "allowed"
+        ));
+        assert!(skipped);
+
+        let (decision, skipped) = engine.match_unknown_domain_filtered(&probe, false, |_| false);
+        assert!(matches!(
+            decision,
+            std::ops::ControlFlow::Continue(DomainDecision::NoMatch)
+        ));
+        assert!(skipped);
+
+        let names = ["a.test".to_string(), "b.test".to_string()];
+        let (decision, skipped) =
+            engine.match_domain_candidates_filtered(&probe, &names, false, |target| {
+                target != "disabled"
+            });
+        assert!(matches!(
+            decision,
+            std::ops::ControlFlow::Continue(DomainDecision::Certain(rule))
+                if rule.target() == "allowed"
+        ));
+        assert!(skipped);
+    }
+
+    #[test]
     fn compiled_rule_sets_preserve_rule_order_and_targets() {
         let mut domains = DomainMatcher::new();
         domains.push_suffix("ads.example");
@@ -1566,6 +3350,117 @@ mod tests {
         assert_eq!(
             engine.route(&flow(Some("other.test"), None, 443)),
             Some("proxy")
+        );
+    }
+
+    #[test]
+    fn rule_provider_ip_sets_canonicalize_mapped_ipv4() {
+        let mut ips = IpMatcher::new();
+        ips.push("127.0.0.1/32".parse().expect("v4 cidr"));
+        ips.push("2001:db8::/32".parse().expect("v6 cidr"));
+        let rules = vec![
+            Rule::RuleSet {
+                name: "remote".to_string(),
+                behavior: RuleSetBehavior::IpCidr,
+                matcher: RuleSetMatcher::Ip(Arc::new(ips)),
+                target: "REJECT".to_string(),
+            },
+            Rule::Match {
+                target: "proxy".to_string(),
+            },
+        ];
+        let engine = Engine::new(rules);
+
+        let mapped: IpAddr = "::ffff:127.0.0.1".parse().expect("mapped ip");
+        assert_eq!(engine.route(&flow(None, Some(mapped), 443)), Some("REJECT"));
+        assert_eq!(
+            engine.route(&flow(None, Some("2001:db8::1".parse().expect("ip")), 443)),
+            Some("REJECT")
+        );
+        assert_eq!(
+            engine.route(&flow(
+                None,
+                Some("::ffff:127.0.0.2".parse().expect("mapped ip")),
+                443
+            )),
+            Some("proxy")
+        );
+        assert_eq!(
+            engine.route(&flow(None, Some("2001:db9::1".parse().expect("ip")), 443)),
+            Some("proxy")
+        );
+
+        let ordered = Engine::new(vec![Rule::RuleSet {
+            name: "remote".to_string(),
+            behavior: RuleSetBehavior::IpCidr,
+            matcher: RuleSetMatcher::Ip(Arc::new({
+                let mut ips = IpMatcher::new();
+                ips.push("127.0.0.1/32".parse().expect("v4 cidr"));
+                ips
+            })),
+            target: "REJECT".to_string(),
+        }]);
+        assert!(matches!(
+            ordered.route_ordered(&flow(None, Some(mapped), 443), &OrderedMatch::default()),
+            RouteStep::Matched(_)
+        ));
+        assert!(matches!(
+            ordered.route_ordered(
+                &flow(
+                    None,
+                    Some("::ffff:127.0.0.2".parse().expect("mapped ip")),
+                    443
+                ),
+                &OrderedMatch::default()
+            ),
+            RouteStep::NoMatch
+        ));
+
+        let logical = Engine::new(vec![Rule::And {
+            rules: vec![Rule::RuleSet {
+                name: "remote".to_string(),
+                behavior: RuleSetBehavior::IpCidr,
+                matcher: RuleSetMatcher::Ip(Arc::new({
+                    let mut ips = IpMatcher::new();
+                    ips.push("127.0.0.1/32".parse().expect("v4 cidr"));
+                    ips
+                })),
+                target: String::new(),
+            }],
+            target: "REJECT".to_string(),
+        }]);
+        assert_eq!(
+            logical.route(&flow(None, Some(mapped), 443)),
+            Some("REJECT")
+        );
+
+        // Native IP-CIDR keeps its intentional raw comparison.
+        let native = Engine::new(vec![Rule::IpCidr {
+            value: "127.0.0.1/32".parse().expect("v4 cidr"),
+            target: "REJECT".to_string(),
+            no_resolve: true,
+        }]);
+        assert_eq!(native.route(&flow(None, Some(mapped), 443)), None);
+
+        // An explicitly mapped IPv6 provider entry still matches raw, and does
+        // not widen plain IPv4 reaches.
+        let explicit = Engine::new(vec![Rule::RuleSet {
+            name: "explicit".to_string(),
+            behavior: RuleSetBehavior::IpCidr,
+            matcher: RuleSetMatcher::Ip(Arc::new({
+                let mut ips = IpMatcher::new();
+                ips.push("::ffff:127.0.0.1/128".parse().expect("mapped cidr"));
+                ips
+            })),
+            target: "REJECT".to_string(),
+        }]);
+        assert_eq!(
+            explicit.route(&flow(None, Some(mapped), 443)),
+            Some("REJECT")
+        );
+        assert_eq!(
+            explicit.route(&flow(None, Some("127.0.0.1".parse().expect("v4 ip")), 443)),
+            None
         );
     }
 
@@ -1783,6 +3678,72 @@ mod tests {
         assert!(Rule::parse_mihomo("NOT,((DOMAIN,a.test),(DOMAIN,b.test)),proxy").is_err());
         assert!(Rule::parse_mihomo("AND,((MATCH)),proxy").is_err());
         assert!(Rule::parse_mihomo("DOMAIN-SUFFIX,example.com)").is_err());
+    }
+
+    #[test]
+    fn flat_nested_logical_conditions_match_the_canonical_form() {
+        let canonical = Rule::parse_mihomo(
+            "AND,((OR,((DOMAIN,a.example),(DOMAIN,b.example))),(DST-PORT,443)),secure",
+        )
+        .expect("canonical rule");
+        let flat = Rule::parse_mihomo(
+            "AND,((OR,(DOMAIN,a.example),(DOMAIN,b.example)),(DST-PORT,443)),secure",
+        )
+        .expect("flat rule");
+        for rule in [canonical, flat] {
+            let engine = Engine::new(vec![rule]);
+            assert_eq!(
+                engine.route(&flow(Some("a.example"), None, 443)),
+                Some("secure")
+            );
+            assert_eq!(
+                engine.route(&flow(Some("b.example"), None, 443)),
+                Some("secure")
+            );
+            assert_eq!(engine.route(&flow(Some("a.example"), None, 80)), None);
+            assert_eq!(engine.route(&flow(Some("c.example"), None, 443)), None);
+        }
+    }
+
+    #[test]
+    fn flat_nested_logical_keeps_condition_order_and_negatives() {
+        let rule = Rule::parse_mihomo(
+            "OR,((AND,(DOMAIN,a.example),(DST-PORT,443)),(DOMAIN-SUFFIX,b.example)),secure",
+        )
+        .expect("flat rule");
+        let engine = Engine::new(vec![rule]);
+        assert_eq!(
+            engine.route(&flow(Some("a.example"), None, 443)),
+            Some("secure")
+        );
+        assert_eq!(engine.route(&flow(Some("a.example"), None, 80)), None);
+        assert_eq!(
+            engine.route(&flow(Some("x.b.example"), None, 80)),
+            Some("secure")
+        );
+        assert_eq!(engine.route(&flow(Some("other.example"), None, 443)), None);
+    }
+
+    #[test]
+    fn rejects_flat_single_logical_condition_and_excessive_nesting() {
+        // Upstream parses this shape into a vacuous AND that matches every
+        // flow; xudao rejects it instead of silently changing routing.
+        assert!(matches!(
+            Rule::parse_mihomo("AND,(DOMAIN,a.example),secure"),
+            Err(RuleParseError::Invalid(_))
+        ));
+
+        let mut condition = String::from("DOMAIN,a.example");
+        for _ in 0..=MAX_LOGICAL_DEPTH {
+            condition = format!("AND,(({condition}))");
+        }
+        let config = format!("AND,(({condition})),secure");
+        match Rule::parse_mihomo(&config) {
+            Err(RuleParseError::Invalid(message)) => {
+                assert!(message.contains("nesting exceeds"), "{message}");
+            }
+            other => panic!("expected bounded nesting error, got {other:?}"),
+        }
     }
 
     #[test]

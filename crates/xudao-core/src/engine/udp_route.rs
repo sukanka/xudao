@@ -175,7 +175,8 @@ impl udp::UdpObserver for Feedback<'_> {
     }
 
     fn on_relay_error(&self, error: &ProxyError) {
-        if transient_transport_error(error) {
+        // A known XUDP peer error counts as an application UDP/443 relay failure.
+        if matches!(error, ProxyError::XudpPeerError) || transient_transport_error(error) {
             self.fail(Failure::Relay);
         }
     }
@@ -193,7 +194,14 @@ impl udp::UdpObserver for Feedback<'_> {
         };
         // Eligibility only: keep the unmodified application order so the next
         // client datagram, not this check, may use the stale-reply correction.
-        let mut plan = Planner::new(self.state, &selected, 443, RoutePurpose::Application, false);
+        let mut plan = Planner::new(
+            self.state,
+            &selected,
+            443,
+            RoutePurpose::Application,
+            false,
+            true,
+        );
         let Some(choice) = plan.choose(self.group, group, self.member_depth, false) else {
             return false;
         };
@@ -296,6 +304,7 @@ struct Planner<'a, 's> {
     selected: &'s Selections,
     now: Option<i64>,
     application_443: bool,
+    enforce_udp_disabled: bool,
     proxies_only: bool,
     /// Whether a superseded application reply may lose its ordering bonus in
     /// the scoped first application UDP/443 baseline.
@@ -432,7 +441,7 @@ impl EngineState {
         {
             return None;
         }
-        let mut plan = Planner::new(self, selected, 443, RoutePurpose::Application, true);
+        let mut plan = Planner::new(self, selected, 443, RoutePurpose::Application, true, false);
         let next = plan.choose(name, group, member_depth, false)?.candidate;
         let health = self.group_health_view(name, group);
         if next.via.is_some()
@@ -483,12 +492,16 @@ impl EngineState {
         mut on_group: impl FnMut(&str),
     ) -> Option<(&str, &ProxyOutbound, Option<Feedback<'_>>)> {
         let selected = self.group_selection.load();
+        let enforce_udp_disabled = self.has_udp_disabled && purpose == RoutePurpose::Application;
         let global = self.implicit_global_member(name, &selected);
         if global.is_some() {
             on_group(GLOBAL);
         }
         // Explicit routes need neither a candidate cache nor passive health.
         let mut target = global.as_deref().unwrap_or(name);
+        if enforce_udp_disabled && !self.udp_subtree_eligible(target, &selected) {
+            return None;
+        }
         let mut depth = 0;
         let (name, group) = loop {
             if depth > 16 {
@@ -508,7 +521,7 @@ impl EngineState {
         };
         self.activate_group(name);
         let member_depth = depth;
-        let mut plan = Planner::new(self, &selected, port, purpose, true);
+        let mut plan = Planner::new(self, &selected, port, purpose, true, enforce_udp_disabled);
         let next = plan.choose(name, group, depth, true)?.candidate;
         plan.follow(next, depth, |group| {
             self.activate_group(group);
@@ -540,12 +553,14 @@ impl<'a, 's> Planner<'a, 's> {
         port: u16,
         purpose: RoutePurpose,
         stale_reply_assist: bool,
+        enforce_udp_disabled: bool,
     ) -> Self {
         Self {
             state,
             selected,
             now: (port == 443).then(|| state.udp_now()),
             application_443: port == 443 && purpose == RoutePurpose::Application,
+            enforce_udp_disabled,
             proxies_only: false,
             stale_reply_assist,
             choices: HashMap::new(),
@@ -557,6 +572,9 @@ impl<'a, 's> Planner<'a, 's> {
             return None;
         }
         if let Some((name, leaf)) = self.state.find_runtime(name) {
+            if self.enforce_udp_disabled && self.state.config.isolated_udp_disabled.contains(name) {
+                return None;
+            }
             if self.proxies_only
                 && matches!(leaf.proxy, ProxyOutbound::Direct | ProxyOutbound::Reject)
             {
@@ -577,6 +595,9 @@ impl<'a, 's> Planner<'a, 's> {
             });
         }
         let (name, group) = self.state.find_group(name)?;
+        if self.enforce_udp_disabled && group.disable_udp {
+            return None;
+        }
         let key = (name, depth);
         if !self.choices.contains_key(&key) {
             let choice = match group.kind {
@@ -743,8 +764,17 @@ impl<'a, 's> Planner<'a, 's> {
         let mut fastest_http: Option<Ranked<'a>> = None;
         let mut best: Option<Ranked<'a>> = None;
         let mut pool = Vec::new();
+        let mut saved_blocked = false;
         for member in &group.members {
             let Some(candidate) = self.candidate(member, depth) else {
+                if self.enforce_udp_disabled
+                    && selected
+                        .as_ref()
+                        .is_some_and(|saved| saved.eq_ignore_ascii_case(member))
+                    && !self.state.udp_subtree_eligible(member, self.selected)
+                {
+                    saved_blocked = true;
+                }
                 continue;
             };
             // Even a cooling or TCP-only leaf can win the implicit HTTP choice.
@@ -818,7 +848,7 @@ impl<'a, 's> Planner<'a, 's> {
         }
         let best = best?;
         // TCP recomputes its choice when the saved member is missing or HTTP-dead.
-        if tcp_affinity && current.is_none_or(|saved| !saved.alive) {
+        if tcp_affinity && !saved_blocked && current.is_none_or(|saved| !saved.alive) {
             let ready =
                 fastest_http.filter(|rank| rank.candidate.availability == Availability::Ready);
             return Some(Choice::fixed(ready.unwrap_or(best).candidate));

@@ -34,7 +34,7 @@ use crate::error::DnsError;
 use crate::fake_ip::{DEFAULT_FAKE_IP_RANGE, FakeIpAllocator, FakeIpFilterMode, FakeIpSnapshot};
 use crate::hosts::{HostMatch, HostsTable, ResolverHosts};
 use crate::policy::{DomainSet, PolicySet};
-use crate::upstream::{Nameserver, NameserverKind, NameserverSet};
+use crate::upstream::{Nameserver, NameserverKind, NameserverSet, scan_fragment};
 
 #[cfg(target_os = "linux")]
 mod evidence;
@@ -152,6 +152,8 @@ pub struct ResolverOptions {
     /// Compiled geosite matchers keyed by the lowercase `code` (without the
     /// `geosite:` prefix).
     pub geosites: HashMap<String, Arc<DomainMatcher>>,
+    /// Compiled provider matchers keyed by exact `rule-set:` name.
+    pub rule_sets: HashMap<String, Arc<DomainMatcher>>,
     pub fake_ip_range: Option<IpNet>,
     pub fake_ip_filter_mode: FakeIpFilterMode,
     pub fake_ip_filter: Vec<String>,
@@ -215,6 +217,7 @@ impl Default for ResolverOptions {
             ipv6: true,
             nameserver_policy: Vec::new(),
             geosites: HashMap::new(),
+            rule_sets: HashMap::new(),
             fake_ip_range: None,
             fake_ip_filter_mode: FakeIpFilterMode::Blacklist,
             fake_ip_filter: Vec::new(),
@@ -341,11 +344,35 @@ impl Resolver {
     ) -> Result<Self, DnsError> {
         let mut warnings = Vec::new();
 
-        let nameservers = build_nameserver_set(&options.nameservers, options.respect_rules)?;
-        let default_set = build_nameserver_set(&options.default_nameservers, false)?;
-        let proxy_servers = build_nameserver_set(&options.proxy_server_nameservers, false)?;
-        let fallback = build_nameserver_set(&options.fallback, options.respect_rules)?;
-        let direct = build_nameserver_set(&options.direct_nameservers, options.respect_rules)?;
+        let nameservers =
+            build_nameserver_set(&options.nameservers, options.respect_rules, &mut warnings)?;
+        let default_set = build_nameserver_set(&options.default_nameservers, false, &mut warnings)?;
+        let proxy_servers =
+            build_nameserver_set(&options.proxy_server_nameservers, false, &mut warnings)?;
+        // These lists must yield a real address, so a local response code would
+        // silently fall through to regular or public DNS. Reject it at load.
+        for (label, set) in [
+            ("default-nameserver", &default_set),
+            ("proxy-server-nameserver", &proxy_servers),
+        ] {
+            if let Some(set) = set
+                && set
+                    .servers()
+                    .iter()
+                    .any(|server| matches!(server.kind, NameserverKind::Rcode(_)))
+            {
+                return Err(DnsError::Config(format!(
+                    "DNS server rcode:// is not valid for {label}; a real address is required"
+                )));
+            }
+        }
+        let fallback =
+            build_nameserver_set(&options.fallback, options.respect_rules, &mut warnings)?;
+        let direct = build_nameserver_set(
+            &options.direct_nameservers,
+            options.respect_rules,
+            &mut warnings,
+        )?;
 
         // Infrastructure sets must not become regular candidates (or vice versa)
         // just because a strict configuration left one side empty.
@@ -398,6 +425,9 @@ impl Resolver {
                     _ => Arc::new(Mutex::new(allocator)),
                 };
                 let mut filter = DomainSet::builder();
+                for (name, matcher) in &options.rule_sets {
+                    filter.define_rule_set(name, Arc::clone(matcher));
+                }
                 for pattern in &options.fake_ip_filter {
                     filter.add_pattern(pattern.clone());
                     if let Some(code) = pattern.trim().strip_prefix("geosite:") {
@@ -407,7 +437,7 @@ impl Resolver {
                         }
                     }
                 }
-                let filter = filter.build();
+                let filter = filter.build()?;
                 warnings.extend(filter.warnings().iter().cloned());
                 Some(FakeIpState {
                     allocator,
@@ -1125,7 +1155,10 @@ impl Resolver {
         endpoint: &NameserverKind,
         direct_only: bool,
     ) -> Result<UpstreamRoute, DnsError> {
-        let by_rules = self.respect_rules && server.proxy.is_none();
+        // An explicit `#RULES` asks for rule selection in every mode; a plain
+        // untagged upstream only follows rules when globally enabled.
+        let by_rules = !direct_only
+            && (server.explicit_rules() || (self.respect_rules && server.proxy.is_none()));
         let pinned =
             !direct_only && (by_rules || (self.strict && server.effective_proxy().is_some()));
         if self.strict && !direct_only && !pinned {
@@ -1146,7 +1179,12 @@ impl Resolver {
             let dialer = self.dialer.as_deref().ok_or_else(|| {
                 DnsError::Unsupported("DNS route selection requires a dialer".into())
             })?;
-            let leaf = dialer.select_upstream(server.proxy.as_deref(), &host, port, udp)?;
+            let selector = if server.explicit_rules() {
+                None
+            } else {
+                server.proxy.as_deref()
+            };
+            let leaf = dialer.select_upstream(selector, &host, port, udp)?;
             if leaf.is_empty() || leaf.trim() != leaf || leaf.eq_ignore_ascii_case("REJECT") {
                 return Err(DnsError::Policy("invalid DNS upstream route"));
             }
@@ -1165,7 +1203,11 @@ impl Resolver {
             server.proxy.clone()
         };
         Ok(UpstreamRoute {
-            server: Nameserver { kind, proxy },
+            server: Nameserver {
+                kind,
+                proxy,
+                rules: false,
+            },
             pinned,
         })
     }
@@ -1182,8 +1224,22 @@ impl Resolver {
         let mut attempted = false;
 
         'servers: for server in set.servers() {
-            if direct_only && server.effective_proxy().is_some() {
+            if direct_only && (server.effective_proxy().is_some() || server.explicit_rules()) {
                 continue;
+            }
+            if let NameserverKind::Rcode(code) = &server.kind {
+                // A fixed response code needs no outbound endpoint, so it can
+                // never select a proxy or send a bootstrap query.
+                if direct_only {
+                    continue;
+                }
+                let parsed = Message::from_vec(request)
+                    .map_err(|error| DnsError::Invalid(error.to_string()))?;
+                let mut response = synth_response(&parsed, None);
+                response.metadata.response_code = *code;
+                let encoded = encode_message(response.clone())?;
+                self.trace_path(Some(set.id()), "rcode", "local");
+                return Ok((encoded, response));
             }
             let path = if direct_only {
                 "proxy-bootstrap"
@@ -1295,6 +1351,11 @@ impl Resolver {
         nameserver: &Nameserver,
         request: &[u8],
     ) -> Result<Vec<u8>, DnsError> {
+        if nameserver.explicit_rules() {
+            return Err(DnsError::Unsupported(
+                "bootstrap DNS cannot follow routing rules".to_string(),
+            ));
+        }
         match &nameserver.kind {
             NameserverKind::Udp(address) => {
                 let response = self.query_udp(*address, request).await?;
@@ -1305,8 +1366,28 @@ impl Resolver {
                 }
             }
             NameserverKind::Tcp(address) => self.query_tcp_direct(*address, request).await,
+            NameserverKind::Tls { host, port } => {
+                // Only a literal IP is eligible, so the bootstrap cannot recurse
+                // into itself. The direct connection still passes through the
+                // normal socket protections and `tls_connect` keeps the usual
+                // hostname (or IP SAN) verification.
+                let address = host.parse::<IpAddr>().map_err(|_| {
+                    DnsError::Unsupported(
+                        "bootstrap DoT DNS requires a literal IP host".to_string(),
+                    )
+                })?;
+                let stream = Box::new(
+                    self.connect_tcp_direct(SocketAddr::new(address, *port))
+                        .await?,
+                );
+                let mut tls = self
+                    .tls_connect(host, stream, Arc::clone(&self.tls_dot), nameserver)
+                    .await?;
+                self.exchange_stream(&mut tls, request).await
+            }
             _ => Err(DnsError::Unsupported(
-                "bootstrap DNS must use a plain UDP or TCP upstream".to_string(),
+                "bootstrap DNS must use a plain UDP or TCP upstream, or DoT to a literal IP"
+                    .to_string(),
             )),
         }
     }
@@ -1320,6 +1401,9 @@ impl Resolver {
         match &nameserver.kind {
             NameserverKind::System => Err(DnsError::Resolve(
                 "system resolver was not expanded".to_string(),
+            )),
+            NameserverKind::Rcode(_) => Err(DnsError::Resolve(
+                "a fixed response code must be answered locally".to_string(),
             )),
             NameserverKind::Udp(address) => {
                 if let Some(proxy) = nameserver.effective_proxy() {
@@ -1978,11 +2062,33 @@ fn bind_udp_socket(
 fn build_nameserver_set(
     values: &[String],
     respect_rules: bool,
+    warnings: &mut Vec<String>,
 ) -> Result<Option<Arc<NameserverSet>>, DnsError> {
-    let servers = values
-        .iter()
-        .map(|value| Nameserver::parse_with_rules(value, respect_rules))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut servers = Vec::with_capacity(values.len());
+    for value in values {
+        // A fragment parameter is a hint, never a proxy selector. Report only
+        // the bounded parameter name, and never the configured value.
+        if let Some((_, fragment)) = value.rsplit_once('#') {
+            // `hints` is a bounded count, so the warning never carries a key,
+            // a host, or any other configured text.
+            let scan = scan_fragment(Some(fragment))?;
+            // One bounded, name-free warning per category. The categories are
+            // independent, so the order of entries cannot suppress one.
+            let mut kinds = Vec::with_capacity(2);
+            if scan.h3 {
+                kinds.push("DNS server HTTP/3 (h3) hint is not supported; the hint is ignored");
+            }
+            if scan.other {
+                kinds.push("DNS server fragment has unsupported parameters; they are ignored");
+            }
+            for kind in kinds {
+                if !warnings.iter().any(|existing| existing == kind) {
+                    warnings.push(kind.to_string());
+                }
+            }
+        }
+        servers.push(Nameserver::parse_with_rules(value, respect_rules)?);
+    }
     Ok((!servers.is_empty()).then(|| NameserverSet::new(servers)))
 }
 
@@ -1991,10 +2097,12 @@ fn public_nameserver_set() -> Arc<NameserverSet> {
         Nameserver {
             kind: NameserverKind::Udp(SocketAddr::from(([1u8, 1, 1, 1], 53))),
             proxy: None,
+            rules: false,
         },
         Nameserver {
             kind: NameserverKind::Udp(SocketAddr::from(([8u8, 8, 8, 8], 53))),
             proxy: None,
+            rules: false,
         },
     ])
 }
@@ -2031,29 +2139,47 @@ fn build_bootstrap(
 ) -> Arc<NameserverSet> {
     let mut servers = Vec::new();
     let mut system_servers = system.servers.as_slice();
+    // An explicit set is a policy decision. Widening it to public plain DNS
+    // would expose bootstrap names outside the configured upstreams.
+    let mut explicit = false;
     // Only use endpoints that cannot require recursive hostname bootstrap.
     for set in default_set
         .into_iter()
         .chain(proxy_servers.filter(|_| strict))
     {
+        explicit |= !set.is_empty();
         for server in set.servers() {
-            if server.effective_proxy().is_some() || (!strict && server.is_proxied()) {
+            // An explicit `#DIRECT` names no hop, so it stays eligible; only a
+            // real selector needs a proxied dial and is skipped here.
+            if server.effective_proxy().is_some() || server.explicit_rules() {
                 continue;
             }
-            match server.kind {
+            match &server.kind {
                 NameserverKind::Udp(_) | NameserverKind::Tcp(_) => servers.push(Nameserver {
                     kind: server.kind.clone(),
                     proxy: None,
+                    rules: false,
                 }),
-                NameserverKind::System if strict => {
-                    // Repeated system entries must not multiply the entire resolver file.
+                // DoT to a literal IP needs no hostname bootstrap, so it stays
+                // nonrecursive while keeping the query on verified TLS.
+                NameserverKind::Tls { host, .. } if host.parse::<IpAddr>().is_ok() => {
+                    servers.push(Nameserver {
+                        kind: server.kind.clone(),
+                        proxy: None,
+                        rules: false,
+                    });
+                }
+                NameserverKind::System => {
+                    // An explicit `system` entry is honoured in every mode, and
+                    // the single take keeps repeated entries from multiplying
+                    // the resolver file.
                     servers.extend_from_slice(std::mem::take(&mut system_servers));
                 }
                 _ => {}
             }
         }
     }
-    if servers.is_empty() && !strict {
+    if servers.is_empty() && !strict && !explicit {
         public_nameserver_set()
     } else {
         NameserverSet::new(servers)
@@ -2068,8 +2194,11 @@ fn build_policy(
     for (code, matcher) in &options.geosites {
         builder.define_geosite(code, Arc::clone(matcher));
     }
+    for (name, matcher) in &options.rule_sets {
+        builder.define_rule_set(name, Arc::clone(matcher));
+    }
     for (pattern, values) in &options.nameserver_policy {
-        match build_nameserver_set(values, options.respect_rules)? {
+        match build_nameserver_set(values, options.respect_rules, warnings)? {
             Some(set) => {
                 builder.add_rule(pattern.clone(), set);
             }
@@ -2082,7 +2211,7 @@ fn build_policy(
             )),
         }
     }
-    let policy = builder.build();
+    let policy = builder.build()?;
     warnings.extend(policy.warnings().iter().cloned());
     Ok(policy)
 }
@@ -2127,6 +2256,7 @@ fn load_system_resolvers(options: &ResolverOptions, warnings: &mut Vec<String>) 
                     let server = Nameserver {
                         kind: NameserverKind::Udp(SocketAddr::new(address, 53)),
                         proxy: None,
+                        rules: false,
                     };
                     if !servers
                         .iter()
@@ -2801,6 +2931,43 @@ mod tests {
         assert!(resolver.fake_ip_for("PRINTER12.LAN.").is_none());
         assert!(resolver.fake_ip_for("printer.lan").is_some());
         assert!(resolver.fake_ip_for("example.com").is_some());
+    }
+
+    #[test]
+    fn fake_ip_filter_uses_rule_set_matcher() {
+        let mut matcher = DomainMatcher::new();
+        matcher.push_suffix("blocked.test");
+        let mut options = fake_options();
+        options.fake_ip_filter = vec!["rule-set:Names".to_string()];
+        options
+            .rule_sets
+            .insert("Names".to_string(), Arc::new(matcher.build()));
+        let resolver = Resolver::new(options).expect("resolver");
+        assert!(resolver.fake_ip_for("blocked.test").is_none());
+        assert!(resolver.fake_ip_for("allowed.test").is_some());
+
+        let mut mismatch = fake_options();
+        mismatch.fake_ip_filter = vec!["rule-set:names".to_string()];
+        mismatch
+            .rule_sets
+            .insert("Names".to_string(), Arc::new(DomainMatcher::new().build()));
+        assert!(Resolver::new(mismatch).is_err());
+    }
+
+    #[test]
+    fn nameserver_policy_uses_rule_set_matcher() {
+        let mut matcher = DomainMatcher::new();
+        matcher.push_suffix("blocked.test");
+        let mut options = ResolverOptions::new(["1.1.1.1"]);
+        options
+            .rule_sets
+            .insert("Names".to_string(), Arc::new(matcher.build()));
+        options.nameserver_policy =
+            vec![("rule-set:Names".to_string(), vec!["192.0.2.1".to_string()])];
+
+        let policy = build_policy(&options, &mut Vec::new()).expect("policy");
+        assert!(policy.match_domain("www.blocked.test").is_some());
+        assert!(policy.match_domain("allowed.test").is_none());
     }
 
     #[tokio::test]

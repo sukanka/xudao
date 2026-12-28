@@ -17,10 +17,14 @@ http.workspace = true
 indexmap.workspace = true
 ipnet.workspace = true
 libc = { workspace = true, optional = true }
+maxminddb.workspace = true
+md-5.workspace = true
 prost = "0.13"
 regex.workspace = true
 rustls-pki-types = "1"
+saphyr-parser.workspace = true
 sha2.workspace = true
+subtle = "2"
 russh = { workspace = true, optional = true }
 serde.workspace = true
 serde_yaml_ng.workspace = true
@@ -31,6 +35,7 @@ url.workspace = true
 uuid.workspace = true
 xudao-common = { path = "../xudao-common" }
 xudao-rules = { path = "../xudao-rules" }
+zstd.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }

@@ -28,6 +28,7 @@ mod stream_transport;
 mod subscription_cache;
 mod tuic;
 mod vless;
+mod yaml;
 
 pub use embedded::PrivateFileOpener;
 pub use error::ConfigError;

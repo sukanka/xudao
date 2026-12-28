@@ -69,6 +69,7 @@ use crate::provider_refresh::{ProviderRefreshTask, ProviderUpdates, ReloadNotifi
 use crate::sniffer::SnifferSettings;
 use crate::tracker::{ConnectionInfo, ConnectionNetwork, MAX_TRACKED_CONNECTIONS, Tracker};
 
+mod access;
 mod backup;
 mod domain;
 #[cfg(all(test, target_os = "linux"))]
@@ -184,6 +185,9 @@ pub(crate) struct EngineState {
     fast_path_plan: Option<FastPathPlan>,
     outbounds: BTreeMap<String, RuntimeOutbound>,
     groups: BTreeMap<String, ProxyGroup>,
+    /// True when any configured group rejects application UDP; ordinary
+    /// configurations keep the unfiltered rule-evaluation path.
+    has_udp_disabled: bool,
     member_aliases: HashMap<String, String>,
     /// Selectors whose configured members are all direct proxy leaves. Cached
     /// at build time so a routing decision never rescans a large selector.
@@ -1508,6 +1512,9 @@ fn validate_reload_topology(
     if sorted_inbounds(current, true) != sorted_inbounds(next, true) {
         return Err(CoreError::RestartRequired("transparent inbound listener"));
     }
+    if !current.inbound_access_unchanged(next) {
+        return Err(CoreError::RestartRequired("inbound access policy"));
+    }
     if current.tun != next.tun {
         return Err(CoreError::RestartRequired("TUN"));
     }
@@ -1625,19 +1632,30 @@ fn validate_embedded_config(config: &Config) -> Result<(), CoreError> {
     if embedded_dns_listen_addr(&config.dns) != EMBEDDED_DNS_LISTEN {
         return Err(unsupported("DNS listen address other than 127.0.0.1:0"));
     }
-    if config
+    let remote_proxy = config
         .proxy_providers
         .values()
+        .any(|provider| match provider.kind {
+            ProxyProviderKind::File => provider.url.is_some(),
+            // A pure inline payload carries no URL, download selector or file origin.
+            ProxyProviderKind::Inline => {
+                provider.url.is_some()
+                    || provider.proxy.is_some()
+                    || !provider.path.as_os_str().is_empty()
+            }
+            ProxyProviderKind::Http => true,
+        });
+    let remote_rule = config
+        .rule_provider_caches
+        .values()
         .any(|provider| provider.kind != ProxyProviderKind::File || provider.url.is_some())
-        || config
-            .rule_provider_caches
-            .values()
-            .any(|provider| provider.kind != ProxyProviderKind::File || provider.url.is_some())
-        || config
-            .rule_providers
-            .values()
-            .any(|provider| provider.kind != ProxyProviderKind::File)
-    {
+        || config.rule_providers.values().any(|provider| {
+            !matches!(
+                provider.kind,
+                ProxyProviderKind::File | ProxyProviderKind::Inline
+            )
+        });
+    if remote_proxy || remote_rule {
         return Err(unsupported("remote providers"));
     }
     Ok(())
@@ -1889,6 +1907,7 @@ const EPHEMERAL_BIND_RETRIES: usize = 8;
 #[cfg(target_os = "linux")]
 async fn bind_inbound(
     inbound: &Inbound,
+    udp_enabled: bool,
     mut bind_udp: impl AsyncFnMut(SocketAddr) -> io::Result<UdpSocket>,
 ) -> Result<(SocketAddr, TcpListener, Option<UdpSocket>), CoreError> {
     let bind_error = |addr, source| CoreError::Bind {
@@ -1908,7 +1927,7 @@ async fn bind_inbound(
         let address = listener
             .local_addr()
             .map_err(|source| bind_error(inbound.listen, source))?;
-        if !inbound.protocols.socks {
+        if !inbound.protocols.socks || !udp_enabled {
             return Ok((address, listener, None));
         }
         // SOCKS UDP ASSOCIATE advertises the TCP port, but TCP and UDP
@@ -2075,7 +2094,12 @@ impl Engine {
             if inbound.transparent {
                 continue;
             }
-            let (address, listener, udp) = bind_inbound(inbound, UdpSocket::bind).await?;
+            let (address, listener, udp) = bind_inbound(
+                inbound,
+                state.config.inbound_udp_enabled(&inbound.name),
+                UdpSocket::bind,
+            )
+            .await?;
             bound.push((
                 inbound.name.clone(),
                 address,
@@ -2369,6 +2393,8 @@ impl EngineState {
             process_resolution = FindProcessMode::Off;
         }
         let groups = runtime_groups(&config);
+        let has_udp_disabled = groups.values().any(|group| group.disable_udp)
+            || !config.isolated_udp_disabled.is_empty();
         let member_aliases = member_aliases(&config);
         let outbound_mark = outbound_mark_for(&config);
         #[cfg(not(target_os = "linux"))]
@@ -2419,6 +2445,7 @@ impl EngineState {
             fast_path_plan,
             outbounds,
             groups,
+            has_udp_disabled,
             member_aliases,
             direct_selectors: BTreeSet::new(),
             group_selection: ArcSwap::default(),
@@ -2849,6 +2876,98 @@ struct SelectorScan {
 }
 
 impl EngineState {
+    fn outbound_udp(&self, name: &str) -> bool {
+        let Some((name, leaf)) = self.find_runtime(name) else {
+            return false;
+        };
+        leaf.udp.is_some() && !self.config.isolated_udp_disabled.contains(name)
+    }
+
+    fn group_udp(&self, name: &str) -> bool {
+        let selected = self.group_selection.load();
+        self.group_udp_at(name, &selected, 0)
+    }
+
+    fn group_udp_at(&self, name: &str, selected: &Selections, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        if self.find_runtime(name).is_some() {
+            return self.outbound_udp(name);
+        }
+        let Some((canonical, group)) = self.find_group(name) else {
+            return false;
+        };
+        if group.disable_udp {
+            return false;
+        }
+        // Reference LoadBalance reports its own disable flag only; it has no
+        // fixed selected member. Other group kinds follow the current leaf.
+        if group.kind == GroupKind::LoadBalance {
+            return true;
+        }
+        let Some(choice) = self.preview_choice(canonical, group, selected) else {
+            return false;
+        };
+        let member = choice.into_member();
+        let implicit_global =
+            canonical.eq_ignore_ascii_case(GLOBAL) && !self.config.groups.contains_key(canonical);
+        let next_depth = depth + usize::from(!implicit_global);
+        self.group_udp_at(&member, selected, next_depth)
+    }
+
+    /// Bounded, non-mutating UDP eligibility for a target subtree.
+    ///
+    /// A group is ineligible when it sets the programmatic `disable_udp`.
+    /// Select groups follow the pinned member; automatic groups qualify when
+    /// any member subtree qualifies. No activation, ranking, probe, pin change
+    /// or rotation happens here, and the selected revision is caller-supplied.
+    fn udp_subtree_eligible(&self, target: &str, selected: &Selections) -> bool {
+        let mut memo = HashMap::new();
+        self.udp_subtree_eligible_at(target, selected, 0, &mut memo)
+    }
+
+    fn udp_subtree_eligible_at<'s>(
+        &'s self,
+        target: &str,
+        selected: &Selections,
+        depth: usize,
+        memo: &mut HashMap<(&'s str, usize), bool>,
+    ) -> bool {
+        if depth > 16 {
+            // Not proven disabled: existing walk/planner depth checks reject
+            // impossible routes instead of letting filtering fall to DIRECT.
+            return true;
+        }
+        if let Some((name, _)) = self.find_outbound(target) {
+            return !self.config.isolated_udp_disabled.contains(name);
+        }
+        let Some((name, group)) = self.find_group(target) else {
+            return true;
+        };
+        // Diamonds can revisit the same group at one remaining depth many
+        // times; cache that exact decision so the walk is bounded by groups x
+        // depth rather than by the number of paths.
+        if let Some(verdict) = memo.get(&(name, depth)) {
+            return *verdict;
+        }
+        if group.disable_udp {
+            memo.insert((name, depth), false);
+            return false;
+        }
+        let verdict = match group.kind {
+            GroupKind::Select => selected.member(name, group).is_some_and(|member| {
+                self.udp_subtree_eligible_at(member, selected, depth + 1, memo)
+            }),
+            _ => group
+                .members
+                .iter()
+                .any(|member| self.udp_subtree_eligible_at(member, selected, depth + 1, memo)),
+        };
+        memo.insert((name, depth), verdict);
+        verdict
+    }
+
     fn resolve_policy(
         &self,
         mode: Mode,
@@ -2875,6 +2994,29 @@ impl EngineState {
                 tcp: None,
                 udp: None,
             });
+        }
+        if network == Network::Udp && self.has_udp_disabled {
+            // Revalidate the admitted target against the effective selection;
+            // a pinned revision that no longer qualifies is rejected rather
+            // than dispatched through a disabled branch or replaced by DIRECT.
+            let selected = self.group_selection.load();
+            let rejected = match mode {
+                Mode::Global => {
+                    let target = self
+                        .implicit_global_member(GLOBAL, &selected)
+                        .unwrap_or_else(|| GLOBAL.to_string());
+                    !self.udp_subtree_eligible(&target, &selected)
+                }
+                Mode::Rule => policy
+                    .as_ref()
+                    .is_some_and(|(name, _)| !self.udp_subtree_eligible(name, &selected)),
+                Mode::Direct => false,
+            };
+            if rejected {
+                return Err(ProxyError::Protocol(
+                    "UDP rule target is disabled or its admission is stale".to_string(),
+                ));
+            }
         }
         let resolve = |name: &str| match network {
             Network::Tcp if target.port == 53 => {
@@ -4100,35 +4242,58 @@ impl EngineState {
     /// the existing health-entry and group-delay fallback.
     fn group_preview(&self, name: &str) -> Option<(String, u32, Option<MemberHealth>)> {
         let selected = self.group_selection.load();
+        self.group_preview_with_udp(name, &selected)
+            .map(|(now, delay, health, _)| (now, delay, health))
+    }
+
+    /// One preview choice yields the API now, delay, health and UDP verdict for
+    /// the same selection revision.
+    fn group_preview_with_udp(
+        &self,
+        name: &str,
+        selected: &Selections,
+    ) -> Option<(String, u32, Option<MemberHealth>, bool)> {
         // An unknown name is not an empty group. Confirm the group first so a
         // same-named outbound is never activated by the fallback.
         let (canonical, group) = self.find_group(name)?;
-        let Some(choice) = self.preview_choice(canonical, group, &selected) else {
+        let Some(choice) = self.preview_choice(canonical, group, selected) else {
+            // An empty enabled LoadBalance follows only its own flag.
+            let udp = !group.disable_udp && group.kind == GroupKind::LoadBalance;
             return Some((
                 String::new(),
-                self.preview_fallback_delay(name, &selected),
+                self.preview_fallback_delay(name, selected),
                 None,
+                udp,
             ));
         };
-        match choice {
+        let (now, delay, health, member) = match &choice {
             MemberChoice::Member(now) => {
                 let health = if now.is_empty() {
                     None
                 } else {
-                    self.health_entry(&now)
+                    self.health_entry(now)
                 };
                 let delay = health
                     .as_ref()
                     .and_then(|entry| entry.delay)
-                    .unwrap_or_else(|| self.preview_fallback_delay(name, &selected));
-                Some((now, delay, health))
+                    .unwrap_or_else(|| self.preview_fallback_delay(name, selected));
+                (now.clone(), delay, health, now.as_str())
             }
             MemberChoice::Secondary { member, leaf, .. } => {
                 let health = self.shared.health.get(leaf);
                 let delay = health.as_ref().and_then(|entry| entry.delay).unwrap_or(0);
-                Some((member.to_owned(), delay, health))
+                ((*member).to_owned(), delay, health, *member)
             }
-        }
+        };
+        // The root group owns its disable flag; LoadBalance reports only that
+        // flag. Configured groups start at depth 1, synthetic GLOBAL at 0.
+        let implicit_global =
+            canonical.eq_ignore_ascii_case(GLOBAL) && !self.config.groups.contains_key(canonical);
+        let root_depth = usize::from(!implicit_global);
+        let udp = !group.disable_udp
+            && (group.kind == GroupKind::LoadBalance
+                || self.group_udp_at(member, selected, root_depth));
+        Some((now, delay, health, udp))
     }
 
     fn preview_fallback_delay(&self, name: &str, selected: &Selections) -> u32 {
@@ -4598,20 +4763,70 @@ impl EngineState {
 }
 
 /// Outbounds and runtime groups from one published routing snapshot.
-pub struct ProxyView(Arc<EngineState>);
+pub struct ProxyView {
+    state: Arc<EngineState>,
+    selections: Arc<Selections>,
+}
 
 impl ProxyView {
     pub fn config(&self) -> &Config {
-        &self.0.config
+        &self.state.config
     }
 
     pub fn groups(&self) -> &BTreeMap<String, ProxyGroup> {
-        &self.0.groups
+        &self.state.groups
     }
 
     pub fn find_group(&self, name: &str) -> Option<(&str, &ProxyGroup)> {
-        self.0.find_group(name)
+        self.state.find_group(name)
     }
+
+    /// Effective UDP capability of one runtime outbound. Transport capability
+    /// and the explicit `udp: false` metadata are both consulted; no probe runs.
+    pub fn outbound_udp(&self, name: &str) -> bool {
+        self.state.outbound_udp(name)
+    }
+
+    /// Effective UDP capability of the group's current selected leaf. It follows
+    /// implicit GLOBAL and selector nesting without activation or rotation.
+    pub fn group_udp(&self, name: &str) -> bool {
+        self.state.group_udp_at(name, &self.selections, 0)
+    }
+
+    /// Current group preview from this published snapshot.
+    pub fn group_preview(&self, name: &str) -> Option<(String, u32, Option<MemberHealth>)> {
+        self.state
+            .group_preview_with_udp(name, &self.selections)
+            .map(|(now, delay, health, _)| (now, delay, health))
+    }
+
+    /// Combined now/delay/health/udp from one pinned selection revision.
+    pub fn group_view(&self, name: &str) -> Option<(String, u32, Option<MemberHealth>, bool)> {
+        self.state.group_preview_with_udp(name, &self.selections)
+    }
+
+    /// Fixed preference from the same revision as the rest of this view.
+    pub fn group_fixed(&self, name: &str) -> Option<String> {
+        let (canonical, _) = self.state.find_group(name)?;
+        self.selections.fixed(canonical).cloned()
+    }
+}
+
+/// Resolve a provider name like the control API: exact first, then the first
+/// case-insensitive match in BTree order. Manual updates must target the same
+/// provider the caller observed through GET.
+fn find_provider<'a, T>(
+    providers: &'a BTreeMap<String, T>,
+    name: &str,
+) -> Option<(&'a str, &'a T)> {
+    providers
+        .get_key_value(name)
+        .or_else(|| {
+            providers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        })
+        .map(|(key, provider)| (key.as_str(), provider))
 }
 
 impl Engine {
@@ -4629,6 +4844,20 @@ impl Engine {
         source: ProviderSource,
         name: &str,
     ) -> Result<(), ProviderRefreshError> {
+        // Resolve the same canonical provider GET exposes, then make an
+        // inline refresh a verified no-op instead of a file or cache read.
+        let config = Arc::clone(&self.current().config);
+        let resolved = match source {
+            ProviderSource::Proxy => find_provider(&config.proxy_providers, name)
+                .map(|(canonical, provider)| (canonical, provider.kind)),
+            ProviderSource::Rule => find_provider(&config.rule_providers, name)
+                .map(|(canonical, provider)| (canonical, provider.kind)),
+        };
+        let name = match resolved {
+            Some((_, ProxyProviderKind::Inline)) => return Ok(()),
+            Some((canonical, _)) => canonical,
+            None => name,
+        };
         let updates = self
             .running
             .read()
@@ -4651,7 +4880,19 @@ impl Engine {
 
     /// Pin the configured outbounds and effective groups, including the implicit GLOBAL.
     pub fn proxy_view(&self) -> ProxyView {
-        ProxyView(self.current())
+        let state = self.current();
+        let selections = state.group_selection.load_full();
+        ProxyView { state, selections }
+    }
+
+    /// Effective UDP capability of one runtime outbound, from the current view.
+    pub fn outbound_udp(&self, name: &str) -> bool {
+        self.current().outbound_udp(name)
+    }
+
+    /// Effective UDP capability of a group's current selected leaf.
+    pub fn group_udp(&self, name: &str) -> bool {
+        self.current().group_udp(name)
     }
 
     /// Pin the configured DNS resolver and its enable flag to one published snapshot.
@@ -4938,7 +5179,7 @@ impl fmt::Display for TcpError<'_> {
             ProxyError::Tls(_, error) => write!(f, "TLS error: {}", error.kind()),
             ProxyError::Protect(_) => f.write_str("socket protection failed"),
             ProxyError::Dns { .. } => f.write_str("DNS resolution failed"),
-            ProxyError::Protocol(_) => f.write_str("protocol error"),
+            ProxyError::Protocol(_) | ProxyError::XudpPeerError => f.write_str("protocol error"),
             ProxyError::Unsupported(_) => f.write_str("unsupported operation"),
             ProxyError::Connect(_) => f.write_str("connection error"),
             ProxyError::Timeout(_) => f.write_str("timed out"),
@@ -4981,7 +5222,9 @@ impl EngineState {
                 );
             }
         })?;
-        let sniffed = self.sniff_tcp(&lookup, stream.as_mut()).await;
+        let sniffed = self
+            .sniff_tcp(&lookup, stream.as_mut(), meta.source.ip())
+            .await;
         let (mut flow, mut route) = self
             .select_flow(lookup, sniffed, &mut meta, Network::Tcp)
             .await?;
@@ -5126,13 +5369,14 @@ impl EngineState {
         replies: udp::OutboundReplies,
         inbound_type: InboundType,
     ) -> xudao_proxy::Result<()> {
+        let source = flow.client.ip();
         let lookup = self.lookup_target(flow.target)?;
         let admission_deadline = (self.quic_fallback.is_some()
             && lookup.flow.target.port == 443
             && lookup.flow.target.ip().is_some())
         .then(|| Instant::now() + udp::UDP_IDLE_TIMEOUT);
         let (sniffed, first_packet) =
-            if let Some(protocols) = self.sniff_protocols(&lookup, Network::Udp) {
+            if let Some(protocols) = self.sniff_protocols(&lookup, Network::Udp, source) {
                 let idle = udp::UDP_IDLE_TIMEOUT;
                 let packet = tokio::time::timeout(idle, packets.recv())
                     .await
@@ -5162,6 +5406,7 @@ impl EngineState {
             replies,
             first_packet,
             retry_deadline: None,
+            source,
         };
         loop {
             let tracked = admitted.track(
@@ -5244,6 +5489,14 @@ impl EngineState {
 
 #[async_trait]
 impl TrafficHandler for Engine {
+    fn inbound_access(
+        &self,
+        inbound: &str,
+        source: IpAddr,
+    ) -> xudao_common::inbound::InboundAccess {
+        self.resolve_inbound_access(inbound, source)
+    }
+
     #[cfg(target_os = "linux")]
     fn tcp_admission(&self) -> Option<Arc<TcpAdmission>> {
         self.tcp_admission.clone()
@@ -5674,6 +5927,11 @@ fn build_resolver(
         ipv6: dns.ipv6,
         nameserver_policy: build_dns_policy(dns),
         geosites,
+        rule_sets: config
+            .dns_rule_sets
+            .iter()
+            .map(|(name, matcher)| (name.clone(), Arc::clone(matcher)))
+            .collect(),
         fake_ip_range: dns.fake_ip_range,
         fake_ip_filter_mode: match dns.fake_ip_filter_mode {
             ConfigFakeIpFilterMode::Blacklist => xudao_dns::FakeIpFilterMode::Blacklist,
@@ -5684,6 +5942,7 @@ fn build_resolver(
             ConfigCacheAlgorithm::Lru => xudao_dns::CacheAlgorithm::Lru,
             ConfigCacheAlgorithm::Arc => xudao_dns::CacheAlgorithm::Arc,
         },
+        cache_size: dns.cache_max_size,
         hosts: dns
             .hosts
             .iter()
@@ -6848,6 +7107,21 @@ mod tests {
     }
 
     #[test]
+    fn missing_dns_rule_set_fails_engine_without_fallback() {
+        let mut config = Config::default();
+        config.dns.enable = true;
+        config.dns.nameserver_policy.insert(
+            "rule-set:missing".to_string(),
+            vec![DnsServerSpec::parse("1.1.1.1")],
+        );
+        let error = match Engine::new(config) {
+            Ok(_) => panic!("missing DNS rule-set must fail closed"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("rule-set"), "{error}");
+    }
+
+    #[test]
     fn health_probe_limit_is_global() {
         let engine = Engine::new(Config::default()).expect("engine");
         assert_eq!(
@@ -7225,6 +7499,7 @@ mod tests {
             filter: None,
             exclude_filter: None,
             additional_prefix: None,
+            additional_suffix: None,
             health_check,
             proxy: None,
             nodes,
@@ -7264,7 +7539,7 @@ mod tests {
         let inbound = &mut config.inbounds[0];
         inbound.listen = ([127, 0, 0, 2], 0).into();
         let mut occupied = None;
-        let (address, tcp, udp) = bind_inbound(inbound, async |candidate| {
+        let (address, tcp, udp) = bind_inbound(inbound, true, async |candidate| {
             if occupied.is_none() {
                 occupied = Some(UdpSocket::bind(candidate).await?);
             }
@@ -7301,7 +7576,7 @@ mod tests {
         ] {
             inbound.listen = listen;
             let mut attempts = Vec::new();
-            let error = bind_inbound(inbound, async |candidate| {
+            let error = bind_inbound(inbound, true, async |candidate| {
                 attempts.push(candidate);
                 assert!(attempts.len() <= limit, "unexpected extra bind");
                 if listen.port() == 0 {
@@ -7317,6 +7592,24 @@ mod tests {
             assert!(matches!(error, CoreError::Bind { name, addr, source }
                 if name == inbound.name && Some(&addr) == attempts.last() && source.kind() == kind));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn inbound_bind_skips_udp_when_the_policy_disables_it() -> io::Result<()> {
+        let mut config = Config::default();
+        add_test_inbound(&mut config);
+        let inbound = &config.inbounds[0];
+        let (address, tcp, udp) = bind_inbound(inbound, false, async |candidate| {
+            UdpSocket::bind(candidate).await
+        })
+        .await
+        .expect("bind TCP without UDP");
+        assert!(
+            udp.is_none(),
+            "UDP must not be bound for a disabled listener"
+        );
+        assert_eq!(tcp.local_addr()?, address);
         Ok(())
     }
 
@@ -8191,6 +8484,8 @@ proxy-groups:
         }
         let protocol = ProxyError::Protocol("WebSocket upgrade returned `secret`".into());
         assert_eq!(TcpError(&protocol).to_string(), "protocol error");
+        let xudp = ProxyError::XudpPeerError;
+        assert_eq!(TcpError(&xudp).to_string(), "protocol error");
         let io = ProxyError::Io(std::io::Error::new(
             std::io::ErrorKind::ConnectionReset,
             "secret",
@@ -8277,6 +8572,7 @@ proxy-groups:
                     } else {
                         vec![]
                     },
+                    ..SnifferConfig::default()
                 },
                 rules: vec![Rule::parse_mihomo("MATCH,DIRECT").unwrap()],
                 ..Config::default()
@@ -8294,7 +8590,9 @@ proxy-groups:
             };
             let target = Target::parse_authority(&address.to_string()).unwrap();
             let lookup = state.lookup_target(target.clone()).unwrap();
-            let sniffed = state.sniff_tcp(&lookup, &mut stream).await;
+            let sniffed = state
+                .sniff_tcp(&lookup, &mut stream, meta.source.ip())
+                .await;
             let (flow, _) = state
                 .select_flow(lookup, sniffed, &mut meta, Network::Tcp)
                 .await
@@ -8302,6 +8600,55 @@ proxy-groups:
             assert_eq!(flow.host.as_deref(), Some(expected));
             if override_destination && expected == "sniffed.test" {
                 assert_eq!(flow.target.domain(), Some(expected));
+            } else {
+                assert_eq!(flow.target, target);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn per_protocol_override_controls_the_http_dial_target() {
+        for (global, http, rewritten) in [(false, Some(true), true), (true, Some(false), false)] {
+            let mut stream = http_sniff_stream("sniffed.test").await;
+            let address = stream.local_addr().unwrap();
+            let port = address.port();
+            let config = Config {
+                sniffer: SnifferConfig {
+                    enable: true,
+                    parse_pure_ip: true,
+                    override_destination: global,
+                    protocol_overrides: http
+                        .map(|value| BTreeMap::from([(SnifferProtocol::Http, value)]))
+                        .unwrap_or_default(),
+                    protocols: BTreeMap::from([(
+                        SnifferProtocol::Http,
+                        vec![PortRange::new(port, port).unwrap()],
+                    )]),
+                    ..SnifferConfig::default()
+                },
+                rules: vec![Rule::parse_mihomo("MATCH,DIRECT").unwrap()],
+                ..Config::default()
+            };
+            let state = Engine::new(config).unwrap().current();
+            let mut meta = ConnectionMeta {
+                inbound: "mixed".into(),
+                inbound_port: port,
+                source: stream.peer_addr().unwrap(),
+                client_remote: None,
+                process: None,
+            };
+            let target = Target::parse_authority(&address.to_string()).unwrap();
+            let lookup = state.lookup_target(target.clone()).unwrap();
+            let sniffed = state
+                .sniff_tcp(&lookup, &mut stream, meta.source.ip())
+                .await;
+            let (flow, _) = state
+                .select_flow(lookup, sniffed, &mut meta, Network::Tcp)
+                .await
+                .unwrap();
+            assert_eq!(flow.host.as_deref(), Some("sniffed.test"));
+            if rewritten {
+                assert_eq!(flow.target.domain(), Some("sniffed.test"));
             } else {
                 assert_eq!(flow.target, target);
             }
@@ -8430,6 +8777,10 @@ mod global_tests {
             selector(&mut config, &name, &[&member]);
             member = name;
         }
+        let mut unrelated =
+            ProxyGroup::new("unrelated-disabled", GroupKind::Select, vec![DIRECT.into()]);
+        unrelated.disable_udp = true;
+        config.groups.insert("unrelated-disabled".into(), unrelated);
         let engine = Engine::new(config).unwrap();
         let state = engine.current();
         for network in [Network::Tcp, Network::Udp] {

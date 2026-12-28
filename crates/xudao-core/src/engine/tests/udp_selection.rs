@@ -797,21 +797,60 @@ fn follows_only_the_chosen_selector_and_preserves_explicit_failures() {
     let first = route(&state, GLOBAL);
     assert_eq!(first.outbound_name, "b");
     assert_eq!(first.groups, [GLOBAL, "manual", "auto"]);
-    assert_eq!(route(&state, "Pick").outbound_name, "disabled");
-    assert_eq!(route(&state, "none").outbound_name, "disabled");
-    assert!(route(&state, "none").udp.is_none());
+    assert!(state.resolve_udp_route("Pick", None, 443).is_none());
+    let none = route(&state, "none");
+    assert_eq!(none.outbound_name, "web");
+    assert!(none.udp.is_none());
     engine.select_group("pick", "a").unwrap();
     let chosen = route(&state, GLOBAL);
     assert_eq!(chosen.outbound_name, "a");
     assert_eq!(chosen.groups, [GLOBAL, "manual", "auto", "Pick"]);
-    assert!(route(&state, "Pick").udp.is_none());
+    assert_eq!(route(&state, "Pick").outbound_name, "a");
     assert!(route(&state, "a").udp.is_none());
     engine.select_group("Pick", REJECT).unwrap();
     assert!(!chosen.udp.unwrap().on_unanswered_initials());
     assert_eq!(route(&state, "Pick").outbound_name, REJECT);
     assert_eq!(route(&state, GLOBAL).outbound_name, "b");
     engine.select_group("manual", "disabled").unwrap();
-    assert_eq!(route(&state, GLOBAL).outbound_name, "disabled");
+    assert!(state.resolve_udp_route(GLOBAL, None, 443).is_none());
+}
+
+#[test]
+fn saved_capable_off_leaf_is_not_selected_over_a_positive_sibling() {
+    let config = xudao_config::parse_mihomo(
+        r#"
+mixed-port: 7890
+proxies:
+  - {name: off, type: socks5, server: 127.0.0.1, port: 1, udp: false}
+  - {name: b, type: socks5, server: 127.0.0.1, port: 2, udp: true}
+proxy-groups:
+  - {name: auto, type: url-test, proxies: [off, b]}
+rules: ['MATCH,auto']
+"#,
+    )
+    .expect("config")
+    .config;
+    let engine = Engine::new(config).unwrap();
+    let state = engine.current();
+    engine.health().set_selected("auto", "off");
+    let route = state.resolve_udp_route("auto", None, 443).expect("route");
+    assert_eq!(route.outbound_name, "b");
+}
+
+#[test]
+fn transport_only_http_group_preserves_explicit_failure() {
+    let mut config = config(
+        "  - {name: Solo, type: select, proxies: [web]}
+  - {name: auto, type: select, proxies: [web]}",
+    );
+    config.rules = vec![Rule::parse_mihomo("MATCH,Solo").expect("rule")];
+    let engine = Engine::new(config).unwrap();
+    let state = engine.current();
+    let route = state
+        .resolve_udp_route("Solo", None, 443)
+        .expect("transport-only leaf keeps its explicit UDP failure");
+    assert_eq!(route.outbound_name, "web");
+    assert!(route.udp.is_none());
 }
 
 #[test]
@@ -875,6 +914,71 @@ async fn stalled_manual_preference_retries_automatically_and_only_cools_udp_443(
     assert_eq!(other.outbound_name, "b");
     advance(Duration::from_secs(30)).await;
     assert_eq!(route(&state, "auto").outbound_name, "b");
+}
+
+#[tokio::test(start_paused = true)]
+async fn disabled_udp_member_is_not_a_quic_replacement() {
+    let mut config = config(
+        "  - {name: auto, type: url-test, proxies: [blocked, a, b]}
+  - {name: blocked, type: select, proxies: [web]}",
+    );
+    config
+        .groups
+        .get_mut("blocked")
+        .expect("blocked group")
+        .disable_udp = true;
+    let engine = Engine::new(config).unwrap();
+    let state = engine.current();
+    engine.health().record("a", Some(5));
+    engine.health().record("b", Some(100));
+    engine.health().set_selected("auto", "a");
+
+    let first = route(&state, "auto");
+    assert_eq!(first.outbound_name, "a");
+    assert!(first.udp.as_ref().unwrap().on_unanswered_initials());
+    let retry = route(&state, "auto");
+    assert_ne!(retry.outbound_name, "blocked");
+    assert_eq!(retry.outbound_name, "b");
+}
+
+#[test]
+fn group_udp_reports_reference_leaf_semantics() {
+    let mut config = Config::default();
+    config
+        .outbounds
+        .insert("udp-yes".into(), ConfigOutbound::Direct);
+    config
+        .outbounds
+        .insert("udp-no".into(), ConfigOutbound::Direct);
+    config.isolated_udp_disabled.insert("udp-no".into());
+    let mut inner = ProxyGroup::new(
+        "inner",
+        GroupKind::Select,
+        vec!["udp-yes".into(), "udp-no".into()],
+    );
+    inner.default_selected = Some("udp-yes".into());
+    let mut outer = ProxyGroup::new(
+        "outer",
+        GroupKind::Select,
+        vec!["inner".into(), "udp-yes".into()],
+    );
+    outer.default_selected = Some("inner".into());
+    let lb = ProxyGroup::new(
+        "lb",
+        GroupKind::LoadBalance,
+        vec!["udp-no".into(), "udp-yes".into()],
+    );
+    config.groups.insert("inner".into(), inner);
+    config.groups.insert("outer".into(), outer);
+    config.groups.insert("lb".into(), lb);
+    let engine = Engine::new(config).unwrap();
+    assert!(engine.group_udp("inner"));
+    assert!(engine.group_udp("outer"));
+    assert!(engine.group_udp("lb"));
+    assert!(!engine.group_udp("missing"));
+    engine.select_group("inner", "udp-no").unwrap();
+    assert!(!engine.group_udp("inner"));
+    assert!(!engine.group_udp("outer"));
 }
 
 #[test]
@@ -1174,6 +1278,7 @@ async fn socks_udp_setup_eof_keeps_the_proxy_for_application_and_dns() {
         replies: udp::OutboundReplies::Plain(replies),
         first_packet: None,
         retry_deadline: None,
+        source: "192.0.2.2".parse().unwrap(),
     };
     let peer = async {
         let (mut stream, _) = listener.accept().await.unwrap();
@@ -1360,13 +1465,29 @@ async fn relay_only_penalizes_typed_transient_transport_errors() {
             Arc::new(ErrorKind::ConnectionReset.into()),
         ),
         ProxyError::Timeout("send".into()),
+        ProxyError::XudpPeerError,
     ] {
         route(&state, "auto").udp.unwrap().on_relay_error(&error);
         assert_eq!(route(&state, "auto").outbound_name, "b", "{error}");
         advance(Duration::from_secs(30)).await;
         assert_eq!(route(&state, "auto").outbound_name, "a");
     }
-    assert_eq!(engine.tracker().udp_quality_snapshot().relay_failures, 4);
+    assert_eq!(engine.tracker().udp_quality_snapshot().relay_failures, 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn known_xudp_peer_error_cools_once_even_after_a_reply() {
+    let engine = Engine::new(config("  - {name: auto, type: url-test, proxies: [a, b]}")).unwrap();
+    let state = engine.current();
+    let udp = route(&state, "auto").udp.unwrap();
+    udp.on_reply();
+    udp.on_relay_error(&ProxyError::XudpPeerError);
+    assert_eq!(route(&state, "auto").outbound_name, "b");
+    let quality = engine.tracker().udp_quality_snapshot();
+    assert_eq!(quality.first_replies, 1);
+    assert_eq!(quality.relay_failures, 1);
+    advance(Duration::from_secs(30)).await;
+    assert_eq!(route(&state, "auto").outbound_name, "a");
 }
 
 #[tokio::test(start_paused = true)]

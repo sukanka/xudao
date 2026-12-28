@@ -37,12 +37,12 @@ use xudao_config::{
     ApiConfig, Config, ExternalControllerCors, GroupKind, Mode, Outbound, ProviderSource,
     ProxyGroup, ProxyProvider, ProxyProviderKind, RuleProvider,
 };
-use xudao_core::Engine;
 use xudao_core::health::{
     DEFAULT_HEALTH_TIMEOUT_MS, DEFAULT_HEALTH_URL, MAX_CONCURRENT_HEALTH_PROBES,
     MAX_HEALTH_TIMEOUT_MS,
 };
 use xudao_core::tracker::format_rfc3339;
+use xudao_core::{Engine, ProxyView};
 
 static ACCESS_CONTROL_REQUEST_PRIVATE_NETWORK: HeaderName =
     HeaderName::from_static("access-control-request-private-network");
@@ -437,15 +437,15 @@ fn configured_group_names(config: &Config) -> impl Iterator<Item = &str> {
 
 fn group_entries<'a>(
     state: &'a ApiState,
-    config: &'a Config,
-    groups: &'a BTreeMap<String, ProxyGroup>,
+    view: &'a ProxyView,
 ) -> impl Iterator<Item = (&'a str, Value)> {
+    let config = view.config();
     let implicit_global = (!config.groups.contains_key(GLOBAL)).then_some(GLOBAL);
     configured_group_names(config)
         .chain(implicit_global)
         .filter_map(move |name| {
-            let group = groups.get(name)?;
-            Some((name, group_json(state, config, name, group)))
+            let group = view.groups().get(name)?;
+            Some((name, group_json(state, view, name, group)))
         })
 }
 
@@ -466,12 +466,14 @@ impl Serialize for ProxyMap {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let state = &self.0;
         let view = state.engine.proxy_view();
-        let outbounds =
-            view.config().outbounds.iter().map(|(name, outbound)| {
-                (name.as_str(), outbound_json(state, name, Some(outbound)))
-            });
+        let outbounds = view.config().outbounds.iter().map(|(name, outbound)| {
+            (
+                name.as_str(),
+                outbound_json(state, &view, name, Some(outbound)),
+            )
+        });
         // Going through serde_json::Value here would sort the keys again.
-        serializer.collect_map(outbounds.chain(group_entries(state, view.config(), view.groups())))
+        serializer.collect_map(outbounds.chain(group_entries(state, &view)))
     }
 }
 
@@ -491,7 +493,7 @@ async fn groups(
 ) -> Result<Json<ProxyList<Vec<Value>>>, StatusCode> {
     authorize(&state, &headers)?;
     let view = state.engine.proxy_view();
-    let proxies = group_entries(&state, view.config(), view.groups())
+    let proxies = group_entries(&state, &view)
         .map(|(_, group)| group)
         .collect();
     Ok(Json(ProxyList { proxies }))
@@ -510,7 +512,7 @@ async fn group(
         .filter(|(canonical, _)| *canonical == name || name.eq_ignore_ascii_case(GLOBAL));
     Ok(match found {
         Some((canonical, group)) => {
-            Json(group_json(&state, view.config(), canonical, group)).into_response()
+            Json(group_json(&state, &view, canonical, group)).into_response()
         }
         None => (
             StatusCode::NOT_FOUND,
@@ -528,32 +530,48 @@ async fn proxy(
     authorize(&state, &headers)?;
     let view = state.engine.proxy_view();
     if let Some((canonical, outbound)) = find_outbound(view.config(), &name) {
-        return Ok(Json(outbound_json(&state, canonical, Some(outbound))));
+        return Ok(Json(outbound_json(
+            &state,
+            &view,
+            canonical,
+            Some(outbound),
+        )));
     }
     let (canonical, group) = view.find_group(&name).ok_or(StatusCode::NOT_FOUND)?;
-    Ok(Json(group_json(&state, view.config(), canonical, group)))
+    Ok(Json(group_json(&state, &view, canonical, group)))
 }
 
-fn outbound_json(state: &ApiState, name: &str, outbound: Option<&Outbound>) -> Value {
+fn outbound_json(
+    state: &ApiState,
+    view: &ProxyView,
+    name: &str,
+    outbound: Option<&Outbound>,
+) -> Value {
     let health = state.engine.health_entry(name);
     let mut value = json!({
         "name": name,
         "type": outbound.map(outbound_type).unwrap_or("Unknown"),
         "alive": health.as_ref().map_or(outbound.is_some(), |entry| entry.alive),
         "delay": health.as_ref().and_then(|entry| entry.delay).unwrap_or(0),
+        "udp": view.outbound_udp(name),
     });
     value["history"] = Value::Array(history_json(health.as_ref()));
     value
 }
 
-fn group_json(state: &ApiState, config: &Config, name: &str, group: &ProxyGroup) -> Value {
-    let (now, delay, health) = state.engine.group_preview(name).unwrap_or_default();
+fn group_json(state: &ApiState, view: &ProxyView, name: &str, group: &ProxyGroup) -> Value {
+    let config = view.config();
+    let (now, delay, health, udp) = view
+        .group_view(name)
+        .unwrap_or_else(|| (String::new(), 0, None, false));
     let mut value = json!({
         "name": name,
         "type": group.kind.clash_type(),
         "now": now,
         "alive": state.engine.is_alive(name),
         "delay": delay,
+        "hidden": group.hidden,
+        "udp": udp,
     });
     value["history"] = Value::Array(history_json(health.as_ref()));
     value["all"] = if name == GLOBAL && !config.groups.contains_key(GLOBAL) {
@@ -568,7 +586,7 @@ fn group_json(state: &ApiState, config: &Config, name: &str, group: &ProxyGroup)
         json!(group.members)
     };
     if matches!(group.kind, GroupKind::UrlTest | GroupKind::Fallback) {
-        value["fixed"] = Value::String(state.engine.group_fixed(name).unwrap_or_default());
+        value["fixed"] = Value::String(view.group_fixed(name).unwrap_or_default());
     }
     if let Some(icon) = &group.icon
         && let Some(object) = value.as_object_mut()
@@ -622,12 +640,13 @@ async fn provider_proxies(
     headers: HeaderMap,
 ) -> Result<Json<ProviderList>, StatusCode> {
     authorize(&state, &headers)?;
-    let config = state.engine.config();
+    let view = state.engine.proxy_view();
+    let config = view.config();
     let mut providers = Map::new();
     for (name, provider) in &config.proxy_providers {
         providers.insert(
             name.clone(),
-            proxy_provider_json(&state, &config, name, provider),
+            proxy_provider_json(&state, &view, name, provider),
         );
     }
     Ok(Json(ProviderList { providers }))
@@ -639,27 +658,29 @@ async fn provider_proxy(
     headers: HeaderMap,
 ) -> Result<Json<Value>, StatusCode> {
     authorize(&state, &headers)?;
-    let config = state.engine.config();
-    let Some((canonical, provider)) = find_proxy_provider(&config, &name) else {
+    let view = state.engine.proxy_view();
+    let config = view.config();
+    let Some((canonical, provider)) = find_proxy_provider(config, &name) else {
         return Err(StatusCode::NOT_FOUND);
     };
     Ok(Json(proxy_provider_json(
-        &state, &config, canonical, provider,
+        &state, &view, canonical, provider,
     )))
 }
 
 fn proxy_provider_json(
     state: &ApiState,
-    config: &Config,
+    view: &ProxyView,
     name: &str,
     provider: &ProxyProvider,
 ) -> Value {
+    let config = view.config();
     let nodes: Vec<Value> = provider
         .nodes
         .iter()
         .map(|node| {
             let outbound = find_outbound(config, node).map(|(_, outbound)| outbound);
-            outbound_json(state, node, outbound)
+            outbound_json(state, view, node, outbound)
         })
         .collect();
     let mut json = json!({
@@ -776,6 +797,7 @@ fn provider_vehicle_type(kind: ProxyProviderKind) -> &'static str {
     match kind {
         ProxyProviderKind::Http => "HTTP",
         ProxyProviderKind::File => "File",
+        ProxyProviderKind::Inline => "Inline",
     }
 }
 
@@ -1677,15 +1699,120 @@ mod tests {
         );
     }
 
+    #[test]
+    fn proxy_view_pins_now_and_udp_to_one_selection() {
+        let config = xudao_config::parse_mihomo(
+            r#"
+mixed-port: 7890
+proxies:
+  - {name: Silent, type: socks5, server: 127.0.0.1, port: 1, udp: false}
+  - {name: Active, type: socks5, server: 127.0.0.1, port: 2, udp: true}
+proxy-groups:
+  - {name: manual, type: select, proxies: [Silent, Active]}
+rules: ['MATCH,manual']
+"#,
+        )
+        .expect("config")
+        .config;
+        let engine = Engine::new(config).expect("engine");
+        let old = engine.proxy_view();
+        let before = old.group_view("manual").expect("group");
+        assert_eq!(before.0, "Silent");
+        assert!(!before.3);
+
+        engine.select_group("manual", "Active").unwrap();
+        let before_again = old.group_view("manual").expect("old group");
+        assert_eq!(before_again.0, "Silent");
+        assert!(!before_again.3);
+
+        let fresh = engine.proxy_view();
+        let after = fresh.group_view("manual").expect("fresh group");
+        assert_eq!(after.0, "Active");
+        assert!(after.3);
+    }
+
+    #[test]
+    fn proxy_view_honors_depth_global_exemption_and_disabled_kinds() {
+        let chain = |count: usize| {
+            let mut groups = String::new();
+            for index in 0..count {
+                let tail = if index + 1 == count {
+                    "a".to_string()
+                } else {
+                    format!("g{}", index + 1)
+                };
+                groups.push_str(&format!(
+                    "  - {{name: g{index}, type: select, proxies: [{tail}]}}\n"
+                ));
+            }
+            xudao_config::parse_mihomo(&format!(
+                "mixed-port: 7890\nproxies: [{{name: a, type: socks5, server: 127.0.0.1, port: 1, udp: true}}]\nproxy-groups:\n{groups}rules: ['MATCH,g0']\n"
+            ))
+            .expect("config")
+            .config
+        };
+        let sixteen = Engine::new(chain(16)).unwrap().proxy_view();
+        assert!(sixteen.group_view("g0").expect("group").3);
+        let seventeen = Engine::new(chain(17)).unwrap().proxy_view();
+        assert!(!seventeen.group_view("g0").expect("group").3);
+        assert!(sixteen.group_view(GLOBAL).expect("global").3);
+
+        let mut explicit = chain(16);
+        explicit.groups.insert(
+            "gLoBaL".to_string(),
+            ProxyGroup::new("gLoBaL", GroupKind::Select, vec!["g0".to_string()]),
+        );
+        let explicit = Engine::new(explicit).unwrap().proxy_view();
+        assert!(!explicit.group_view("gLoBaL").expect("mixed global").3);
+
+        let mut explicit = chain(15);
+        explicit.groups.insert(
+            "gLoBaL".to_string(),
+            ProxyGroup::new("gLoBaL", GroupKind::Select, vec!["g0".to_string()]),
+        );
+        let explicit = Engine::new(explicit).unwrap().proxy_view();
+        assert!(explicit.group_view("gLoBaL").expect("mixed global").3);
+
+        let mut config = Config::default();
+        config.outbounds.insert("node".into(), Outbound::Direct);
+        for (name, kind) in [
+            ("off-select", GroupKind::Select),
+            ("off-lb", GroupKind::LoadBalance),
+            ("off-fallback", GroupKind::Fallback),
+            ("off-urltest", GroupKind::UrlTest),
+        ] {
+            let mut group = ProxyGroup::new(name, kind, vec!["node".into()]);
+            group.disable_udp = true;
+            config.groups.insert(name.into(), group);
+        }
+        let view = Engine::new(config).unwrap().proxy_view();
+        for name in ["off-select", "off-lb", "off-fallback", "off-urltest"] {
+            assert!(!view.group_view(name).expect("kind").3, "{name}");
+        }
+    }
+
     #[tokio::test]
     async fn proxy_endpoint_reports_single_proxy_and_group() {
         let mut config = Config::default();
         config
             .outbounds
             .insert("node".to_string(), Outbound::Direct);
+        config.isolated_udp_disabled.insert("node".to_string());
         let mut group = ProxyGroup::new("manual", GroupKind::Select, vec!["node".to_string()]);
         group.icon = Some("https://example.invalid/manual.png".to_string());
+        group.hidden = true;
         config.groups.insert("manual".to_string(), group);
+        let mut disabled = ProxyGroup::new("Disabled", GroupKind::Select, vec!["node".to_string()]);
+        disabled.disable_udp = true;
+        config.groups.insert("Disabled".to_string(), disabled);
+        config.groups.insert(
+            "Pool".to_string(),
+            ProxyGroup::new("Pool", GroupKind::LoadBalance, vec!["node".to_string()]),
+        );
+        let mut pool_off =
+            ProxyGroup::new("PoolOff", GroupKind::LoadBalance, vec!["node".to_string()]);
+        pool_off.disable_udp = true;
+        config.groups.insert("PoolOff".to_string(), pool_off);
         let engine = Arc::new(Engine::new(config).expect("engine"));
         engine.health().record("node", Some(37));
         let server = start(
@@ -1720,6 +1847,11 @@ mod tests {
         assert_eq!(group["delay"], 37);
         assert_eq!(group["history"].as_array().map(Vec::len), Some(1));
         assert_eq!(group["icon"], "https://example.invalid/manual.png");
+        assert_eq!(group["hidden"], true);
+        assert_eq!(group["udp"], false);
+        assert_eq!(value["proxies"]["Disabled"]["udp"], false);
+        assert_eq!(value["proxies"]["Pool"]["udp"], true);
+        assert_eq!(value["proxies"]["PoolOff"]["udp"], false);
 
         let single = request(
             server.address(),
@@ -1741,6 +1873,27 @@ mod tests {
         let value: Value = serde_json::from_str(response_body(&group_single)).expect("group JSON");
         assert_eq!(value["name"], "manual");
         assert_eq!(value["type"], "Selector");
+        assert_eq!(value["hidden"], true);
+        assert!(value["udp"].is_boolean());
+
+        let groups = request(
+            server.address(),
+            "GET /group HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(groups.starts_with("HTTP/1.1 200"), "{groups}");
+        let value: Value = serde_json::from_str(response_body(&groups)).expect("groups JSON");
+        let listed = value["proxies"].as_array().expect("group list");
+        let manual = listed
+            .iter()
+            .find(|group| group["name"] == "manual")
+            .expect("hidden group stays listed");
+        assert_eq!(manual["hidden"], true);
+        let global = listed
+            .iter()
+            .find(|group| group["name"] == GLOBAL)
+            .expect("implicit GLOBAL stays listed");
+        assert_eq!(global["hidden"], false);
 
         let missing = request(
             server.address(),
@@ -1862,6 +2015,7 @@ mod tests {
                 filter: None,
                 exclude_filter: None,
                 additional_prefix: None,
+                additional_suffix: None,
                 health_check: HealthCheckConfig {
                     enabled: true,
                     url: Some(format!("http://{health}/generate_204")),
@@ -2077,6 +2231,7 @@ mod tests {
                 filter: None,
                 exclude_filter: None,
                 additional_prefix: None,
+                additional_suffix: None,
                 health_check: HealthCheckConfig::default(),
                 proxy: None,
                 nodes: Vec::new(),
@@ -2142,6 +2297,7 @@ mod tests {
                 filter: None,
                 exclude_filter: None,
                 additional_prefix: None,
+                additional_suffix: None,
                 health_check: HealthCheckConfig::default(),
                 proxy: None,
                 nodes: vec!["node".to_string()],
@@ -2154,6 +2310,35 @@ mod tests {
                 behavior: "domain".to_string(),
                 format: "yaml".to_string(),
                 rule_count: 2,
+            },
+        );
+        config
+            .outbounds
+            .insert("inline-node".to_string(), Outbound::Direct);
+        config.proxy_providers.insert(
+            "inline_sub".to_string(),
+            ProxyProvider {
+                kind: ProxyProviderKind::Inline,
+                url: None,
+                path: PathBuf::new(),
+                interval_secs: None,
+                headers: BTreeMap::new(),
+                filter: None,
+                exclude_filter: None,
+                additional_prefix: None,
+                additional_suffix: None,
+                health_check: HealthCheckConfig::default(),
+                proxy: None,
+                nodes: vec!["inline-node".to_string()],
+            },
+        );
+        config.rule_providers.insert(
+            "inline_ads".to_string(),
+            RuleProvider {
+                kind: ProxyProviderKind::Inline,
+                behavior: "domain".to_string(),
+                format: "mrs".to_string(),
+                rule_count: 3,
             },
         );
         let engine = Arc::new(Engine::new(config).expect("engine"));
@@ -2195,6 +2380,11 @@ mod tests {
         assert_eq!(node["alive"], true);
         assert_eq!(node["delay"], 0);
         assert_eq!(node["history"], json!([]));
+        let inline = &value["providers"]["inline_sub"];
+        assert_eq!(inline["type"], "Proxy");
+        assert_eq!(inline["vehicleType"], "Inline");
+        assert_eq!(inline["proxies"][0]["name"], "inline-node");
+        assert!(inline.get("subscriptionInfo").is_none());
 
         let rules = request(
             server.address(),
@@ -2208,6 +2398,11 @@ mod tests {
         assert_eq!(provider["vehicleType"], "File");
         assert_eq!(provider["behavior"], "domain");
         assert_eq!(provider["ruleCount"], 2);
+        let inline = &value["providers"]["inline_ads"];
+        assert_eq!(inline["type"], "Rule");
+        assert_eq!(inline["vehicleType"], "Inline");
+        assert_eq!(inline["behavior"], "domain");
+        assert_eq!(inline["ruleCount"], 3);
 
         let provider_detail = request(
             server.address(),
@@ -2254,6 +2449,110 @@ mod tests {
         )
         .await;
         assert!(missing_rule.starts_with("HTTP/1.1 404"), "{missing_rule}");
+
+        for path in [
+            "/providers/proxies/inline_sub",
+            "/providers/rules/inline_ads",
+        ] {
+            let response = request(
+                server.address(),
+                &format!("PUT {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
+            assert!(response.starts_with("HTTP/1.1 204"), "{path}: {response}");
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_puts_resolve_the_same_canonical_provider_as_get() {
+        fn provider(kind: ProxyProviderKind, node: &str) -> ProxyProvider {
+            ProxyProvider {
+                kind,
+                url: None,
+                path: PathBuf::new(),
+                interval_secs: None,
+                headers: BTreeMap::new(),
+                filter: None,
+                exclude_filter: None,
+                additional_prefix: None,
+                additional_suffix: None,
+                health_check: HealthCheckConfig::default(),
+                proxy: None,
+                nodes: vec![node.to_string()],
+            }
+        }
+
+        let mut config = Config::default();
+        for node in ["one-node", "local-inline", "file-node"] {
+            config.outbounds.insert(node.to_string(), Outbound::Direct);
+        }
+        config.proxy_providers.insert(
+            "One".into(),
+            provider(ProxyProviderKind::Inline, "one-node"),
+        );
+        config.proxy_providers.insert(
+            "Local".into(),
+            provider(ProxyProviderKind::Inline, "local-inline"),
+        );
+        let mut file = provider(ProxyProviderKind::File, "file-node");
+        file.path = PathBuf::from("local.yaml");
+        config.proxy_providers.insert("local".into(), file);
+        for (name, kind) in [
+            ("Rules", ProxyProviderKind::Inline),
+            ("rules", ProxyProviderKind::File),
+        ] {
+            config.rule_providers.insert(
+                name.into(),
+                RuleProvider {
+                    kind,
+                    behavior: "domain".into(),
+                    format: "yaml".into(),
+                    rule_count: 0,
+                },
+            );
+        }
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        let server = start(
+            engine,
+            ApiConfig {
+                listen: "127.0.0.1:0".parse().expect("listen"),
+                secret: None,
+            },
+        )
+        .await
+        .expect("API server");
+
+        for path in [
+            "/providers/proxies/ONE",
+            "/providers/proxies/LOCAL",
+            "/providers/rules/RULES",
+        ] {
+            let get = request(
+                server.address(),
+                &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
+            assert!(get.starts_with("HTTP/1.1 200"), "{path}: {get}");
+            let value: Value = serde_json::from_str(response_body(&get)).expect("provider JSON");
+            assert_eq!(value["vehicleType"], "Inline");
+
+            let put = request(
+                server.address(),
+                &format!("PUT {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
+            assert!(put.starts_with("HTTP/1.1 204"), "{path}: {put}");
+        }
+
+        let missing = request(
+            server.address(),
+            "PUT /providers/proxies/missing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            !missing.starts_with("HTTP/1.1 204"),
+            "unknown provider must fail: {missing}"
+        );
     }
 
     #[tokio::test]
@@ -2284,6 +2583,7 @@ mod tests {
                 filter: None,
                 exclude_filter: None,
                 additional_prefix: None,
+                additional_suffix: None,
                 health_check: HealthCheckConfig {
                     enabled: true,
                     url: Some(format!("http://{health}/generate_204")),

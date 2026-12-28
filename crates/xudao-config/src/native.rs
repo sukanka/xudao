@@ -9,7 +9,10 @@ use xudao_common::vless::VlessUdpMode;
 use xudao_rules::{Network, Rule};
 
 use crate::BuildResult;
-use crate::dns_conf::{HostsValue, parse_fake_ip_filter_mode, parse_hosts, parse_servers};
+use crate::dns_conf::{
+    HostsValue, NATIVE_DNS_CACHE_DEFAULT, parse_fake_ip_filter_mode, parse_hosts, parse_servers,
+    resolve_cache_size,
+};
 use crate::error::ConfigError;
 use crate::hysteria2::{Hysteria2PortHopping, Hysteria2Scalar};
 use crate::model::{
@@ -20,9 +23,9 @@ use crate::model::{
     VlessOutbound, VmessOutbound, WsOptions,
 };
 use crate::provider_files::ProviderFiles;
-use crate::providers::{ProviderSet, RuleProviderInput};
+use crate::providers::{ProviderSet, RuleProviderInput, resolve_dns_rule_sets};
 use crate::smux::SmuxInput;
-use crate::sniffer::{SnifferInput, convert_sniffer};
+use crate::sniffer::{Frontend, SnifferInput, convert_sniffer};
 #[cfg(feature = "ssh")]
 use crate::ssh::{SshInput, invalid_ssh};
 use crate::stream_transport::{
@@ -442,6 +445,10 @@ pub(crate) struct NativeGroup {
     tolerance: Option<u64>,
     #[serde(default, rename = "max-failed-times", alias = "max_failed_times")]
     max_failed_times: Option<u32>,
+    #[serde(default)]
+    hidden: bool,
+    #[serde(default, rename = "disable-udp", alias = "disable_udp")]
+    disable_udp: bool,
     #[serde(flatten)]
     extra: BTreeMap<String, toml::Value>,
 }
@@ -500,6 +507,16 @@ pub(crate) enum NativeRule {
     },
     SrcIpCidr {
         value: String,
+        target: String,
+    },
+    IpAsn {
+        value: u32,
+        target: String,
+        #[serde(default, alias = "no-resolve")]
+        no_resolve: bool,
+    },
+    SrcIpAsn {
+        value: u32,
         target: String,
     },
     DstPort {
@@ -588,6 +605,14 @@ pub(crate) enum NativeCondition {
     SrcIpCidr {
         value: String,
     },
+    IpAsn {
+        value: u32,
+        #[serde(default, alias = "no-resolve")]
+        no_resolve: bool,
+    },
+    SrcIpAsn {
+        value: u32,
+    },
     DstPort {
         value: u16,
     },
@@ -671,10 +696,40 @@ pub(crate) struct NativeDns {
     pub(crate) use_system_hosts: Option<bool>,
     #[serde(alias = "cache-algorithm")]
     pub(crate) cache_algorithm: Option<String>,
+    #[serde(
+        default,
+        alias = "cache-max-size",
+        alias = "cache_size",
+        alias = "cache-size"
+    )]
+    pub(crate) cache_max_size: Option<i64>,
     #[serde(default)]
     pub(crate) hosts: BTreeMap<String, HostsValue>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde::de::IgnoredAny>,
+}
+
+impl NativeDns {
+    pub(crate) fn has_values(&self) -> bool {
+        self.enable.is_some()
+            || self.strict.is_some()
+            || self.respect_rules.is_some()
+            || self.listen.is_some()
+            || self.mode.is_some()
+            || self.nameservers.is_some()
+            || self.fallback.is_some()
+            || self.default_nameservers.is_some()
+            || self.proxy_server_nameservers.is_some()
+            || self.direct_nameservers.is_some()
+            || self.fake_ip_range.is_some()
+            || self.fake_ip_filter.is_some()
+            || self.fake_ip_filter_mode.is_some()
+            || self.use_hosts.is_some()
+            || self.use_system_hosts.is_some()
+            || self.cache_algorithm.is_some()
+            || self.cache_max_size.is_some()
+            || !self.hosts.is_empty()
+    }
 }
 
 #[cfg(test)]
@@ -885,6 +940,8 @@ pub(crate) fn convert_groups(
         parsed_group.interval_secs = interval_secs;
         parsed_group.tolerance_ms = tolerance_ms;
         parsed_group.max_failed_times = group.max_failed_times;
+        parsed_group.hidden = group.hidden;
+        parsed_group.disable_udp = group.disable_udp;
         groups.insert(name, parsed_group);
     }
 
@@ -917,6 +974,7 @@ pub(crate) fn convert_rule_providers(
                 format: provider.format,
                 header: provider.header,
                 proxy: provider.proxy,
+                payload: None,
                 extra: BTreeMap::new(),
             },
         );
@@ -1009,7 +1067,7 @@ pub(crate) fn parse_with_files(
         &mut files.ignored_group_defaults,
         &mut warnings,
     )?;
-    let dns = convert_dns(raw.dns)?;
+    let mut dns = convert_dns(raw.dns)?;
     dns.validate_strict()?;
     files.set_download_policy(
         tun.as_ref().is_some_and(|tun| tun.enable)
@@ -1054,6 +1112,7 @@ pub(crate) fn parse_with_files(
     let entries = convert_rule_providers(raw.rule_providers, &mut warnings)?;
     let mut providers = ProviderSet::load(entries, base, files, &mut warnings)?;
     let rules = convert_rules(raw.rules.unwrap_or_default(), &mut providers, files)?;
+    let dns_rule_sets = resolve_dns_rule_sets(&mut dns, &mut providers, files, &mut warnings)?;
 
     providers.validate_unused(files)?;
     let rule_providers = providers.metadata();
@@ -1073,11 +1132,12 @@ pub(crate) fn parse_with_files(
         policies: raw.policies.unwrap_or_default(),
         isolated_udp_disabled: std::mem::take(&mut files.isolated_udp_disabled),
         dns,
+        dns_rule_sets,
         rule_providers,
         rule_provider_caches,
         tun,
         ebpf,
-        sniffer: convert_sniffer(raw.sniffer, &mut warnings)?,
+        sniffer: convert_sniffer(raw.sniffer, &mut warnings, Frontend::Native)?,
         profile,
         adaptive_quic: raw.general.adaptive_quic.unwrap_or(false),
         max_tcp_connections: raw.general.max_tcp_connections,
@@ -1659,6 +1719,22 @@ fn convert_rule(rule: NativeRule) -> Result<Rule, ConfigError> {
             validate_nonempty(&target, "rule target")?;
             Ok(Rule::SrcIpCidr { value, target })
         }
+        NativeRule::IpAsn {
+            value,
+            target,
+            no_resolve,
+        } => {
+            validate_nonempty(&target, "rule target")?;
+            Ok(Rule::IpAsn {
+                asn: value,
+                no_resolve,
+                target,
+            })
+        }
+        NativeRule::SrcIpAsn { value, target } => {
+            validate_nonempty(&target, "rule target")?;
+            Ok(Rule::SrcIpAsn { asn: value, target })
+        }
         NativeRule::DstPort { value, target } => {
             validate_port(value, "destination port")?;
             validate_nonempty(&target, "rule target")?;
@@ -1793,6 +1869,12 @@ fn convert_condition(condition: NativeCondition) -> Result<Rule, ConfigError> {
                 no_resolve,
             })
         }
+        NativeCondition::IpAsn { value, no_resolve } => Ok(Rule::IpAsn {
+            asn: value,
+            no_resolve,
+            target,
+        }),
+        NativeCondition::SrcIpAsn { value } => Ok(Rule::SrcIpAsn { asn: value, target }),
         NativeCondition::SrcIpCidr { value } => {
             let value = parse_cidr(&value)?;
             Ok(Rule::SrcIpCidr { value, target })
@@ -1919,6 +2001,11 @@ fn convert_dns(dns: NativeDns) -> Result<DnsConfig, ConfigError> {
         })?,
         None => CacheAlgorithm::default(),
     };
+    let cache_max_size = resolve_cache_size(
+        dns.cache_max_size,
+        NATIVE_DNS_CACHE_DEFAULT,
+        "dns.cache_max_size",
+    )?;
     Ok(DnsConfig {
         enable: dns.enable.unwrap_or_default(),
         strict: dns.strict.unwrap_or_default(),
@@ -1953,6 +2040,7 @@ fn convert_dns(dns: NativeDns) -> Result<DnsConfig, ConfigError> {
         use_hosts: dns.use_hosts.unwrap_or(true),
         use_system_hosts: dns.use_system_hosts.unwrap_or(true),
         cache_algorithm,
+        cache_max_size,
         ..DnsConfig::default()
     })
 }
@@ -2024,6 +2112,74 @@ target = "DIRECT"
                 CacheAlgorithm::Arc,
                 "{key}"
             );
+        }
+    }
+
+    #[test]
+    fn parses_dns_cache_size_defaults_and_aliases() {
+        let result = parse(MINIMAL).expect("config should parse");
+        assert_eq!(result.config.dns.cache_max_size, 8192);
+
+        for key in [
+            "cache_max_size",
+            "cache-max-size",
+            "cache_size",
+            "cache-size",
+        ] {
+            let config = format!(
+                r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[dns]
+enable = true
+{key} = 0
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#
+            );
+            let result = parse(&config).expect("config should parse");
+            assert_eq!(result.config.dns.cache_max_size, 8192, "{key}");
+        }
+
+        for key in ["cache_max_size", "cache-size"] {
+            let config = format!(
+                r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[dns]
+enable = true
+{key} = 12288
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#
+            );
+            let result = parse(&config).expect("config should parse");
+            assert_eq!(result.config.dns.cache_max_size, 12288, "{key}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_native_dns_cache_sizes() {
+        for value in ["-1", "65537"] {
+            let config = format!(
+                r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[dns]
+enable = true
+cache_max_size = {value}
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#
+            );
+            let error = parse(&config).expect_err("invalid cache size");
+            assert!(error.to_string().contains("[dns-cache-size]"), "{error}");
         }
     }
 
@@ -2350,6 +2506,35 @@ target = "auto"
             result.config.groups["auto"].kind,
             crate::model::GroupKind::Select
         );
+    }
+
+    #[test]
+    fn parses_native_asn_rules() {
+        let config = r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[[rules]]
+type = "ip-asn"
+value = 15169
+target = "DIRECT"
+[[rules]]
+type = "src-ip-asn"
+value = 1221
+target = "DIRECT"
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#;
+        let result = parse(config).expect("config should parse");
+        assert!(matches!(
+            result.config.rules[0],
+            Rule::IpAsn { asn: 15169, .. }
+        ));
+        assert!(matches!(
+            result.config.rules[1],
+            Rule::SrcIpAsn { asn: 1221, .. }
+        ));
     }
 
     #[test]
@@ -3451,5 +3636,66 @@ target = "DIRECT"
             "warnings leaked a value: {:?}",
             result.warnings
         );
+    }
+
+    #[test]
+    fn binds_native_fake_filter_rule_sets() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("names.yaml"),
+            "payload:\n  - '+.blocked.test'\n",
+        )
+        .expect("provider");
+        let config = r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[rule-providers.names]
+type = "file"
+behavior = "domain"
+path = "names.yaml"
+[dns]
+enable = true
+listen = "127.0.0.1:1053"
+nameserver = ["1.1.1.1"]
+fake_ip_filter = ["rule-set:names"]
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#;
+        let loaded = parse_at(config, Some(directory.path())).expect("native DNS rule-set");
+        assert!(loaded.config.dns_rule_sets["names"].matches("a.blocked.test"));
+        assert_eq!(loaded.config.rule_providers["names"].rule_count, 1);
+    }
+    #[test]
+    fn native_groups_parse_disable_udp_and_underscore_alias() {
+        let base = r#"
+version = 1
+
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+
+[[rules]]
+type = "match"
+target = "DIRECT"
+
+[proxy-groups.Off]
+type = "select"
+proxies = ["DIRECT"]
+disable-udp = true
+
+[proxy-groups.On]
+type = "select"
+proxies = ["DIRECT"]
+disable-udp = false
+"#;
+        let parsed = crate::parse_native(base).expect("native kebab group");
+        assert!(parsed.config.groups["Off"].disable_udp);
+        assert!(!parsed.config.groups["On"].disable_udp);
+
+        let alias =
+            crate::parse_native(&base.replace("disable-udp", "disable_udp")).expect("alias group");
+        assert!(alias.config.groups["Off"].disable_udp);
+        assert!(!alias.config.groups["On"].disable_udp);
     }
 }

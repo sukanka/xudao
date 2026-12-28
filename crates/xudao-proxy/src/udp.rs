@@ -244,6 +244,13 @@ pub trait UdpObserver: Sync {
     /// The session failed to send or receive, including a relay send timeout.
     /// The caller decides which errors are transient.
     fn on_relay_error(&self, _error: &ProxyError) {}
+
+    /// The session failed to receive while a successfully sent QUIC Initial
+    /// still awaited its first reply. The default preserves the ordinary error
+    /// feedback for existing observers.
+    fn on_pending_receive_error(&self, error: &ProxyError) {
+        self.on_relay_error(error);
+    }
 }
 
 enum Initials {
@@ -395,6 +402,20 @@ impl Observation {
                 Some(*deadline)
             }
             _ => None,
+        }
+    }
+
+    /// Report a receive error while a successfully sent QUIC Initial still
+    /// awaits its first reply. Every other state keeps the ordinary feedback.
+    fn report_receive_error(&self, observer: Option<&dyn UdpObserver>, error: &ProxyError) {
+        let Some(observer) = observer else {
+            return;
+        };
+        match self {
+            Self::AwaitingReply(Initials::First { .. } | Initials::Retried { .. }) => {
+                observer.on_pending_receive_error(error);
+            }
+            _ => observer.on_relay_error(error),
         }
     }
 
@@ -607,7 +628,11 @@ pub async fn run_queued_session(
                     }
                 } => {
                     if let Some(reply) = reply {
-                        break Datagram::Reply(reply.inspect_err(report_error)?);
+                        break Datagram::Reply(
+                            reply.inspect_err(|error| {
+                                observation.report_receive_error(observer, error);
+                            })?,
+                        );
                     }
                     let active = observer.filter(|_| {
                         !packets.is_closed() && !replies.is_closed() && !idle_timer.is_elapsed()
@@ -646,7 +671,9 @@ pub async fn run_queued_session(
                             result = &mut send => break result,
                             reply = &mut recv, if delivery.is_none() => {
                                 drop(recv);
-                                let reply = reply.inspect_err(report_error)?;
+                                let reply = reply.inspect_err(|error| {
+                                    observation.report_receive_error(observer, error);
+                                })?;
                                 delivery.set(Some(forward_reply(reply, &mut observation)?));
                                 recv = session.recv();
                             }

@@ -60,6 +60,11 @@ rules:
 
 `include` 只接受一个本地 `.yaml` 或 `.yml` 文件，不支持列表、glob、URL 或嵌套引用。相对路径按外层 TOML 文件所在目录解析。`-d/--directory` 仍用于 provider 和 GEO 数据，不影响引用路径。每个文件分别受大小限制。文件缺失、扩展名错误或打开失败都会在校验前报错。引用的 YAML 必须先通过解析和类型检查，随后对合并后的配置执行校验，因此 YAML 可以省略由 TOML 提供的值，例如入站端口。HTTP provider 缓存不能与任一配置文件的路径相同。
 
+mihomo 配置和 YAML 提供者文件在类型检查前展开 `<<: *base`，继承映射中的键值。显式键优先，
+`<<: [*a, *b]` 中的同名键以 `*a` 为准。普通带引号的 `"<<"`、`!!str <<` 和用作键的别名
+不会触发合并。重复键、不支持的标签或无效的合并来源会导致加载失败。每个合并列表最多含
+64 个映射，合并最多嵌套 32 层。文件大小、嵌套深度、别名展开和字符串长度仍有上限。
+
 TOML 按以下规则覆盖基础配置。
 
 - `general`、`profile`、`api`、`dns`、`tun`、`ebpf` 和 `sniffer` 按字段覆盖，`dns.hosts` 按主机名覆盖。TOML 中显式写出的 `false`、`0`、空字符串和空列表也会覆盖基础配置。`[api]` 中可以只设置 `secret`，其余 API 字段继续继承。YAML 顶层的 `hosts` 映射到 `[dns.hosts]`。
@@ -140,13 +145,39 @@ conflicting_metadata = "REJECT"
 
 **共享 IP（默认行为）。** 无论是否配置 `[routing]`，当一个目标 IP 对应多个有效的 DNS 域名时，只有所有候选都选中同一首匹配策略才会应用该策略一次，且不声称具体域名。否则依次应用 `ambiguous_domain`、`unknown_domain`，再回落到无需域名的普通规则。更早出现的、与域名无关的确定规则仍然优先。这取代了此前最后写入者胜出的做法，后者会在共享 IP 上悄悄选中一个域名。
 
-**缺失与冲突的域名。** 仅当保守的三值匹配无法在未知域名下证明唯一目标时，缺失的域名才使用 `unknown_domain`。参与判断的有 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、域名类 `RULE-SET`、`GEOSITE` 以及 `AND`、`OR`、`NOT`。更早的确定匹配仍然优先，否则流量落到 `unknown_domain`，未设置时则使用普通规则。冲突指已接受的 HTTP `Host`、TLS SNI 或 QUIC SNI 域名不在当前、未截断且非空的 DNS 集合中，DNS 问题不参与冲突判断。默认以嗅探结果为准。配置 `conflicting_metadata` 后，冲突会抑制任何目标改写，按原始连接进行路由，只有该判断仍未确定时才应用所配置的兜底。
+**缺失与冲突的域名。** 仅当保守的三值匹配无法在未知域名下证明唯一目标时，缺失的域名才使用 `unknown_domain`。参与判断的有 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-WILDCARD`、域名类 `RULE-SET`、`GEOSITE` 以及 `AND`、`OR`、`NOT`。更早的确定匹配仍然优先，否则流量落到 `unknown_domain`，未设置时则使用普通规则。冲突指已接受的 HTTP `Host`、TLS SNI 或 QUIC SNI 域名不在当前、未截断且非空的 DNS 集合中，DNS 问题不参与冲突判断。默认以嗅探结果为准。配置 `conflicting_metadata` 后，冲突会抑制任何目标改写，按原始连接进行路由，只有该判断仍未确定时才应用所配置的兜底。
 
 **严格模式。** `strict = true` 会把记录历史之外的未知域名也视为风险。单个不确定域名使用 `unknown_domain`，多个域名（包括全体一致）先使用 `ambiguous_domain`，再使用 `unknown_domain`。只有策略对所有域名都成立，包括未见过的域名，流量才正常路由。规则顺序仍具有语义，这些回退只在没有确定的首次匹配后生效。
 
 **限制。** 每个真实地址最多保留 8 个域名，每个域名最多 253 字节，按应答 TTL 保留且最长 1 小时，地址总数最多 8192 个。集合已满或溢出时可能保守地多报歧义，证据随 TTL 过期。路由决策按流进行，新流取一次快照，之后 DNS 变化不会改变已建立的流。
 
 此处的 `strict` 与 [`dns.strict`](#严格-dns) 无关，后者强制 DNS 经代理转发。[ADR 0061](../../adr/0061-linux-domain-routing.md) · [English](../../config.md#linux-domain-routing)
+
+# mihomo 路由规则
+
+`DOMAIN-WILDCARD,*.example.com,proxy` 匹配整个主机名，忽略 ASCII 大小写。`*` 匹配零个或
+多个字节，`?` 匹配一个字节，两者都能匹配点号。因此 `a.b.example.com` 匹配此模式，
+`example.com` 则不匹配。模式长度须为 1 至 253 字节，超过 253 字节的主机名不会匹配。
+在逻辑规则中用作条件时省略目标。
+
+逻辑规则最多嵌套 32 层。含多个条件的嵌套表达式可写成 `(OR,(DOMAIN,a.test),(DOMAIN,b.test))`
+或 `(OR,((DOMAIN,a.test),(DOMAIN,b.test)))`。顶层规则和单个条件的列表须保留外层括号。
+`NOT` 只能有一个条件。[English](../../config.md#routing-rules)
+
+**自治系统。** `IP-ASN,64500,proxy` 匹配目标 ASN，`SRC-IP-ASN,64500,proxy` 或
+`IP-ASN,64500,proxy,src` 匹配客户端 IP 所属的 ASN。原生 TOML 使用 `type = "ip-asn"` 或
+`type = "src-ip-asn"`，`value` 为整数。两者都可用作逻辑条件。ASN 只写数字，省略 `AS` 前缀。
+
+使用这些规则时，须在数据目录（`-d` 指定，默认配置文件所在目录）放置可信的本地 MMDB v2
+数据库，如 GeoLite2-ASN，文件名为 `ASN.mmdb` 或 `asn.mmdb`，大小不超过 64 MiB。xudao 在
+加载时编译引用的地址前缀，不会自动下载数据库。VPN 私有配置拒绝 ASN 规则。若提供者刷新
+因引入未编译的 ASN 规则而失败，请备好数据库后重载完整配置。
+
+应用选路时，只有执行到目标 `IP-ASN` 条件且缺少目标 IP，才可能在选定代理前将域名交给配置的
+目标解析器。HTTP/TLS 目标改写不会触发该查询。匹配优先使用首个 IPv4 地址，否则使用首个返回
+地址。后续条件可复用该地址，先前的判断保持不变。解析失败时选路终止并报 `[ip-asn-resolve]`。
+追加 `no-resolve`（TOML 为 `no_resolve = true`）可限定只用已有目标 IP。`SRC-IP-ASN` 不发起
+DNS 查询，也不接受 `no-resolve`。
 
 # 隔离路径策略
 
@@ -255,6 +286,17 @@ DNS 或路由失败时不会改用独立的直连下载器。若没有可用的�
 
 订阅尚不可用时，受影响的空组默认使用 `REJECT`。如果选择组的默认成员或已保存成员暂时缺失，该组会使用 `REJECT` 等待成员恢复。定时重试和手动 PUT 均会重新校验提供者节点的 TLS 配置，包括 Hysteria2 指纹和 VLESS REALITY 配置。校验成功后才提交缓存并发布新的代理组。[提供者热更新](provider-live-updates.md)
 
+# 内联提供者
+
+mihomo YAML 的 `type: inline` 必须提供 `payload` 列表。`proxy-providers` 使用代理节点映射，
+`rule-providers` 使用规则字符串，数字会转成文本，布尔值、空值和嵌套集合会导致校验失败。
+允许 `payload: []`，但引用的规则目标仍须存在。即使设置 `format: mrs`，内联规则也按声明的
+`behavior` 直接解析。内联提供者忽略 `path`、`url` 和 `interval`，修改数据后须重载配置。代理过滤、
+覆盖选项和健康检查仍生效。Android VPN 配置支持本地内联数据，仍拒绝远程提供者。
+
+提供者 API 的 GET 和 PUT 优先精确匹配名称，否则按名称排序，取首个忽略 ASCII 大小写的匹配项。
+对 `vehicleType: Inline` 执行 PUT 会返回 204，数据保持不变。
+
 # 代理组自动包含与类型过滤
 
 以下选项以前会作为不支持的键告警并被忽略，现在会生效。升级前请检查已有配置。
@@ -265,13 +307,15 @@ DNS 或路由失败时不会改用独立的直连下载器。若没有可用的�
 `exclude-type` 过滤。最终顺序为：显式 `proxies` 按声明顺序，自动加入的顶层节点按名称
 排序，随后是提供者节点（显式 `use` 按声明顺序，自动加入的提供者按名称排序，提供者内
 保持节点顺序）。同名成员保留首次出现。`filter`/`exclude-filter` 只作用于自动加入的
-顶层和提供者节点，不作用于显式 `proxies`。提供者级过滤匹配加前缀前的原始名称。
+顶层和提供者节点，不作用于显式 `proxies`。提供者先按原始节点名过滤，再添加
+`override.additional-prefix` 和 `override.additional-suffix`（合计最多 1024 字节）。组级过滤
+匹配最终名称。最终名称不能与 `DIRECT`、`REJECT` 或已有出站名重复，比较时忽略 ASCII
+大小写。每个提供者最多 100,000 个节点，最终名称总计最多 8 MiB。
 提供者均可用时，若展开和过滤后没有成员且未设置 `empty-fallback`，配置校验失败。
 一次加载或提供者更新中，所有自动加入的成员共享 1,000,000 个成员或 64 MiB 名称的
 预算（计入自动加入的提供者名），超过任一限制会以 `[mihomo-auto-group-limit]` 失败。
 未知 `use` 提供者仅在 `use` 仍然生效时报错，例如普通组和 `include-all-proxies` 组。
 `include-all` 和 `include-all-providers` 会替换 `use`，原列表中的未知名称不再检查。
-提供者生成的节点名重复仍会导致校验失败。
 
 组的 `exclude-type` 匹配转换后的规范出站类型名（如 `Shadowsocks`、`Selector`、
 `Direct`、`Reject`），并过滤显式成员和自动成员。提供者的 `exclude-type` 匹配节点
@@ -283,10 +327,22 @@ DNS 或路由失败时不会改用独立的直连下载器。若没有可用的�
 节点仍须满足文档结构和字段类型，例如 `port: 70000` 会在 `u16` 反序列化阶段失败。
 排除只发生在协议转换和名称冲突校验之前。
 
-提供者的 `override.udp` 会覆盖其中每个节点的 `udp` 字段，但不会增加协议本身不具备的
-能力。HTTP 和 SSH 仍只支持 TCP，HTTP 在 `udp: true` 时告警。VLESS 按该值启用或禁用
+加载和刷新时，提供者的 `override.udp` 会覆盖所含节点的 `udp` 字段。显式设为 `false` 会让
+应用 UDP 选路跳过该节点。`true` 无法增加协议本身不具备的能力。HTTP 和 SSH 仍只支持 TCP，
+HTTP 在 `udp: true` 时告警。VLESS 按该值启用或禁用
 XUDP。TUIC 不接受 `udp: false`，会以 `[tuic-unsupported-option]` 失败，请设为 `true`
-或省略。该覆盖只作用于该提供者的节点，不是全局 UDP 开关。
+或省略。该覆盖只作用于该提供者的节点。
+
+**提供者的 TLS 和选路。** 加载和刷新时，只有布尔值 `override.skip-cert-verify` 能覆盖节点的
+证书校验设置。显式设为 `false` 会恢复校验。`true` 可能削弱常规 TLS 校验，但不会关闭
+Hysteria2 证书固定或 REALITY 对端认证。在 `override` 中，`skip_cert_verify`、`allow-insecure`
+和 `allow_insecure` 会告警并被忽略。标准键取值无效时报 `[provider-override-invalid]`。
+
+HTTP 提供者的 `proxy` 指定下载所用的出站，`dialer-proxy` 则要求成员连接经过另一层代理。
+若提供者要求使用代理链，加载器会在读取提供者数据前报 `[provider-dialer-proxy]`。只有
+`override: {dialer-proxy: ''}` 能清除有效的提供者代理链，仅在允许成员省略这一跳时使用。
+`override` 中不支持的证书固定、接口绑定或路由标记要求会触发 `[provider-override-unsupported]`。
+单个节点若要求不支持的证书固定、绑定或代理链，会被跳过，引用该节点可能导致校验失败。
 
 # 出站 TCP 多路复用
 
@@ -377,9 +433,18 @@ YAML 用 `support-x25519mlkem768`）。遇到不支持的设置时，TOML 验证
 
 [English](../../config.md#udp-routing-in-automatic-groups)
 
-对 UDP 流量（含经代理的 UDP DNS），`url-test`、`fallback` 和 `load-balance` 会跳过
-不支持 UDP 的成员。嵌套的 `select` 组按显式选择解析。显式选择器或规则指向不支持 UDP
-的出站时直接失败，不会改用 `DIRECT`。HTTP 和 SSH 不支持 UDP，VLESS 的 UDP 支持取决于
+在 mihomo YAML 的代理组中设置 `disable-udp: true`，或在原生 TOML 中设置 `disable_udp = true`。
+两种格式均接受这两种键名，默认值为 `false`。该开关和出站节点显式设置的 `udp: false` 作用于
+应用数据报，包括 UDP/53。TCP、内部 DNS 和健康探测沿用各自的选路策略。
+
+在 Rule 模式下，若命中目标显式禁用了 UDP，xudao 会继续按顺序检查后续规则。`select` 组沿用
+当前选择。若所选路径禁用了 UDP，则跳过整条路径，保留原选择。自动组会排除禁用的分支，重试时
+也一样。若所有分支都被禁用，则继续检查后续规则。跳过后若无可用规则，或 `GLOBAL`、域名兜底
+目标禁用了 UDP，该流会被拒绝，不会隐式改用 `DIRECT`。
+
+协议能力另行判断。对 UDP 流量（含经代理的 UDP DNS），`url-test`、`fallback` 和 `load-balance`
+会跳过不支持 UDP 的成员。若显式路由指向仅支持 TCP 且未显式禁用 UDP 的出站，仍会在该路由
+上失败。HTTP 和 SSH 不支持 UDP，VLESS 的 UDP 支持取决于
 模式和传输，Hysteria2 和 TUIC 原生支持。[ADR 0055](../../adr/0055-udp-group-routing.md)
 
 对 UDP/443，第一轮选择决定何时使用 `DIRECT` 以及 DNS 等基础设施流量的路由。
@@ -401,8 +466,10 @@ HTTP 健康检查判为存活的节点。对经过 `url-test` 或 `fallback` 组
 继续轮换。其他 UDP 端口的排序不变。
 [ADR 0057](../../adr/0057-url-test-udp-443.md)
 
-应用 UDP/443 还将首次应答后的 QUIC 停滞和瞬时中继错误计为失败。每个出站的应用流量
-有独立的 30 秒冷却期，只有每个会话的首次失败会触发或重置它，任何应答都无法提前解除。
+对于应用 UDP/443，自动组还将首次应答后的 QUIC 停滞和瞬时中继错误计为失败。无论在首次
+应答前还是应答后，收到 VLESS XUDP 对端发来的带 `ERROR` 标志的有效 `END` 帧都计为中继失败。
+普通 `END` 和格式错误的帧不计入。每个出站的应用流量有独立的 30 秒冷却期，只有每个会话的
+首次失败会触发或重置它，任何应答都无法提前解除。
 
 对应用 UDP/443，只有第一轮选出的就绪代理仍处于应用冷却期时，才进行第二轮选择。
 这一轮仅对代理节点排序，按应用冷却期判断是否就绪，只采信晚于最近一次失败的首次应答。
@@ -430,9 +497,9 @@ UDP 建连时，超时、协商被拒和瞬时 I/O 或 TLS 传输错误均计为
 
 以上事件只在 debug 级别输出，记录已知域名、传输类型、入站类型和出站、可用字节计数以及
 重试判断，不包含载荷或凭据。自动组仍会更新 `udpQuality` 和路径健康状态。启用
-[`adaptive_quic`](../../config.md#adaptive-quic-fallback) 后，匹配的显式 Hysteria2 路由
-还会把事件写入按主机划分的回退缓存。该事件仍不会关闭、迁移或重放会话。其余显式
-UDP/443 代理只记录事件，不会触发重试或改变计数。显式 `DIRECT` 和隔离路径不在观测范围内。
+[`adaptive_quic`](../../config.md#adaptive-quic-fallback) 后，匹配的显式 Hysteria2 和
+VLESS XUDP 路由还会把事件写入按主机划分的回退缓存。在显式代理路由上，这些事件不会
+触发重试、关闭、迁移或重放会话，也不会改变 `udpQuality`。显式 `DIRECT` 和隔离路径不在观测范围内。
 
 # 自适应 QUIC 回退
 
@@ -442,19 +509,24 @@ UDP/443 代理只记录事件，不会触发重试或改变计数。显式 `DIRE
 或在 mihomo YAML 顶层设置 `adaptive-quic: true`。两者默认均为 `false`。该设置需手动开启，
 只作用于新建的应用流。
 
-路由首先仍由常规选路、健康检查和备选选择决定。只有当选中的叶子节点为 Hysteria2，且路由名称
-来自以下任一时，UDP/443 上的新建 QUIC v1/v2 客户端 Initial 才进入回退：显式域名、
-fake-IP 映射、已接受的 QUIC SNI，或 `[routing] strict` 为 false 时唯一的 Linux DNS 关联。
+路由首先仍由常规选路、健康检查和备选选择决定。只有选中的叶子节点使用 Hysteria2 或
+VLESS XUDP 时，UDP/443 上的新建 QUIC v1/v2 客户端 Initial 才进入回退。普通 VLESS UDP
+（命令 2）不在范围内。路由名称必须来自显式域名、fake-IP 映射、已接受的 QUIC SNI，
+或 `[routing] strict` 为 false 时唯一的 Linux DNS 关联。
 仅由 Android DNS 关联或 Linux 严格 DNS 历史得出的名称不符合条件，未知或冲突的名称也不符合条件。
 DNS、控制面流量和隔离的 `xudao exec` 流不在范围内。需要关闭透明 `block_quic`，让这些
 Initial 到达中继。
 
 引擎按快照维护一个有界且会过期的缓存，以规范化路由名称和选中叶子为键，每个快照最多
 1024 个键。替换快照从空开始。每个符合条件的失败会话只按其最先检测到的原因计一次，
-即使处于冷却期也计数。原因包括首应答后的疑似停滞，以及重传后仍无应答的 Initial。
-两个不同会话间隔小于 60 秒即构成一对。一对会话启动 60 秒冷却。冷却到期后，若再出现
-一对间隔小于 60 秒的会话，冷却依次延长到 300 秒，最高 900 秒。冷却到期或最后一次
-新失败之后保持安静 15 分钟，引擎才在逻辑上遗忘该键，一次单独失败也会推迟遗忘时间。
+即使处于冷却期也计数。两种传输都计入 Initial 重传到期仍无应答和首次应答后疑似停滞这两种情况。
+对于 VLESS XUDP，若中继成功发送 Initial 后，在首次应答前收到对端发来的带 `ERROR` 标志的
+有效 `END` 帧，也会立即计为失败，无需等待重传。
+
+对于同一主机和同一选中叶子节点，两个不同会话的失败间隔小于 60 秒就会启动 60 秒冷却，
+即使失败原因不同也能触发。每次冷却到期后，若再出现一对这样的失败会话，冷却期依次
+延长到 300 秒、最高 900 秒。冷却到期或最后一次新失败之后保持安静 15 分钟，引擎才在
+逻辑上遗忘该键，一次单独失败也会推迟遗忘时间。
 缓存满时，淘汰会保护仍在生效的冷却。`suppressedInitials` 按连接尝试计数，不统计同一次
 连接尝试中的重传 Initial。挂起的连接尝试会在缓存到期前丢弃重传且不再计数；新流的立即拒绝
 不会建立 ID 过滤，因此后续独立尝试可以再次计数。抑制不会延长冷却。
@@ -479,8 +551,8 @@ Fake-IP 流会被立即拒绝，而被抑制的替代尝试只丢弃当前数据
 剩余的原准入时限用完前丢弃该四元组上的所有数据报；更早的重试时限优先。整个过程不会重放
 数据报。
 
-`block_quic` 在透明入站丢弃全部 UDP/443。`adaptive_quic` 只影响某个已知主机和 Hysteria2
-叶子上的匹配 Initial，并且同样覆盖显式路由与自动组选出的节点。
+`block_quic` 在透明入站丢弃全部 UDP/443。`adaptive_quic` 只影响与已知主机和选中叶子节点
+匹配的 Initial，并且同样覆盖显式路由与自动组选出的节点。
 [自动恢复偏好](#自动组稳定性)保持独立。聚合计数见
 [仪表盘连接和内存快照](#仪表盘连接和内存快照)中 `/connections` 的 `quicFallback`。
 
@@ -585,9 +657,42 @@ HTTP 健康检查判为失效），则检查常规 TCP 节点（含首选备用�
 不同规则、后续探测或嵌套组仍可能产生不同出口。各流实际路径见 `/connections` 的 `chains`。
 UDP/443 观察不新增配置项（可选的 [`adaptive_quic`](../../config.md#adaptive-quic-fallback) 回退单独配置）。自动选择不保证网站验证、风控或验证码的结果。[ADR 0069](../../adr/0069-automatic-recovery.md)
 
+# 规则提供者
+
+**原生 TOML 和 mihomo YAML 的域名匹配行为均有变化。** 在 `domain` 规则提供者中，
+`example.com` 现在只精确匹配该域名。若要继续匹配该域名及其所有子域，请改用
+`+.example.com`。`.example.com` 只匹配子域。`*` 恰好匹配一个完整标签，也可放在中间，
+如 `api.*.example.com`。`api*` 这类不完整的通配标签和空标签会导致校验失败。每个模式
+最多 253 字节，最多含 8 个通配标签。每个提供者最多接受 131,072 个不同的通配模式，
+超出内存或匹配开销上限的规则集会在加载时被拒绝。
+
+在 mihomo YAML 中，`SUB-RULE,(DST-PORT,443),web` 仅对目标端口为 443 的流量按顺序检查
+`sub-rules.web` 的条目。提供者更新后，其中的 `RULE-SET` 仍保留原条件、目标、位置和
+`no-resolve` 设置。若没有条目匹配，则继续检查 `SUB-RULE` 后面的规则。将 `RULE-SET` 用作
+入口条件或放在 `AND`、`OR`、`NOT` 条件中会报 `[rule-set-condition]`。子规则不能嵌套。
+
+`RULE-SET,provider,target` 的可选第四个字段只接受 `no-resolve`。顶层 `domain` 和 `ipcidr`
+引用各编译成一条 `RuleSet`，均不会主动查询 DNS。对映射为 IPv6 的 IPv4 目标，`ipcidr` 先匹配
+原地址，再匹配其 IPv4 形式。独立的 `IP-CIDR` 规则仍只匹配原地址。
+
+`classical` 逐条原地展开，条目不含目标，也不能使用 `MATCH`。在引用处添加 `no-resolve` 后，
+目标 CIDR、`GEOIP` 和 `IP-ASN` 条目只使用已有 IP。若该提供者包含 `AND`、`OR` 或 `NOT`，
+使用此选项会导致校验失败并报 `[rule-set-no-resolve]`。
+
+三种行为均支持 `yaml`（默认）和 `text`。文件和 HTTP 提供者还可为 `domain` 或 `ipcidr`
+指定 `mrs`。MRS v1 文件必须是单个 Zstandard 帧，解压后最多 32 MiB，声明的条目数为
+1 至 500,000，行为须与配置一致。
+文件上限为 8 MiB。刷新失败时保留原规则。[English](../../config.md#rule-providers)
+
 # 提供者缓存路径
 
 [English](../../config.md#5-mihomo-yaml-frontend)
+
+mihomo YAML 的 HTTP 提供者须配置有效 URL。省略 `path` 或设为 `""` 时，规则和代理提供者
+分别默认使用 `rules/<digest>` 和 `proxies/<digest>`。文件名为配置中原始 URL 字节（含查询串，
+不做规范化）的 MD5 小写十六进制值，无扩展名。仅含空白字符的路径会导致校验失败。文件提供者
+和原生 TOML 仍须显式指定路径。发布缓存前会检查自动生成和显式指定的 HTTP 缓存路径，防止
+覆盖主配置或引用的配置文件，包括通过符号链接指向同一文件的情况。
 
 文件提供者与 Geo 数据库属于输入：相对路径以 `-d` 指定的数据目录（未指定时为配置文件所在目录）为基准解析。`type = "http"` 的 `path` 是缓存路径。Linux 上打包服务使用 `--directory /etc/xudao`，该目录在 `ProtectSystem=strict` 下为只读，因此相对的 HTTP 缓存路径会解析到 `/var/lib/xudao` 下并保留子目录（例如 `./rules/ads.yaml` 变为 `/var/lib/xudao/rules/ads.yaml`）。显式绝对缓存路径按原样使用，自定义数据目录保持 mihomo 的解析行为。会越出 `/var/lib/xudao` 的相对缓存路径（如 `../etc/...`）会以 `provider-cache-path` 拒绝。
 
@@ -783,15 +888,27 @@ Android VPN 的捕获方式。明文 DNS 离开代理后仍是明文；如需加
 可开启 `respect_rules`，去掉 `#edge` 后缀，并在最后的 `match` 前添加一条将 `1.1.1.1/32`
 送往 `edge` 的 `ip-cidr` 规则。缺少该规则时会选中 `DIRECT`，严格 DNS 查询将失败。
 
-显式 `#selector` 优先于模式和规则，最后一个 `#` 后面指定出站或嵌套代理组。按规则选路或开启严格
-模式时，同一次上游请求在重试其他地址、UDP 应答截断后改用 TCP 重试时，均沿用已选定的最终出站。
+最后一个 `#` 后最多指定一个选择器。显式指定出站或嵌套代理组（如 `#edge`）优先于模式和规则。
+即使关闭 `respect_rules`，`#RULES` 也会对该服务器按端点选路。规则仍可选中名为 `RULES` 的
+代理。`#DIRECT` 仅在非严格模式下允许直连。按规则选路或开启严格模式时，同一次上游请求在
+重试其他地址、UDP 应答截断后改用 TCP 重试时，均沿用已选定的最终出站。
 
-开启 `respect_rules` 后，xudao 会对 `system` 从 `/etc/resolv.conf` 展开的每个可用服务器，
-分别按 IP、端口和 UDP 协议选路。关闭时，普通 `system` 直连。`system#edge` 始终为每个展开的
+用 `&` 分隔 `key=value` 参数。例如 `#edge&h3=true` 选择 `edge`，不会启用 HTTP/3。解析器忽略
+这些参数，对 `h3` 和其他不支持的参数分别只告警一次，不回显片段内容。多个选择器或 TLS 选项
+`skip-cert-verify`、`insecure`、`allow-insecure`、`no-verify` 会导致校验失败。
+
+`system://` 和 `dhcp://system` 都是 `system` 的别名，其他 `dhcp://` 写法会导致校验失败。
+开启 `respect_rules` 或指定 `system#RULES` 后，xudao 会对从 `/etc/resolv.conf` 展开的每个可用服务器，
+分别按 IP、端口和 UDP 协议选路。否则，普通 `system` 在允许直连时直连。`system#edge` 为每个展开的
 服务器保留 `#edge`。展开时忽略回环地址和监听器自身地址，以免形成解析循环。代理节点解析和
-仅限直连的 DNS 引导解析不按流量规则选路，即使相应列表中包含 `system` 也一样。
+仅限直连的 DNS 引导解析会跳过标有 `#RULES` 的上游。
 未指定选择器的 `udp://` 主机名需要开启 `respect_rules`；普通直连 UDP 和所有明文 TCP 上游请使用 IP。
 UDP 和 DoQ 需要支持 UDP 的出站。
+
+选中 `rcode://<code>` 时，解析器在本地返回不含应答记录的响应，无需访问上游，严格模式下也一样。
+可用名称为 `success`（`noerror`）、`format_error`（`formerr`）、`server_failure`（`servfail`）、
+`name_error`（`nxdomain`）、`not_implemented`（`notimp`）和 `refused`。`default-nameserver` 和
+`proxy-server-nameserver` 需要解析出真实地址，因此拒绝固定响应。
 
 ## DNS 引导解析
 
@@ -805,11 +922,13 @@ UDP 和 DoQ 需要支持 UDP 的出站。
 | `direct_nameservers`       | `direct-nameserver`       | 仅非严格模式用于解析 `DIRECT` 目标，不用于引导解析。 |
 | `fake_ip_filter`           | `fake-ip-filter`          | 在 Fake-IP 模式下决定哪些域名使用合成应答。          |
 
-例如，`default_nameservers = ["9.9.9.9"]` 显式允许直连引导解析。严格模式下，本地引导解析
-DNS 服务器域名时，先从 `default_nameservers`、再从 `proxy_server_nameservers` 中选用
-直连的明文 UDP/TCP IP 地址或显式指定的 `system`。代理 DoQ 和通过 VLESS XUDP 传输的 DNS
-需要数字地址，因此会先解析 DNS 服务器域名，再建立传输通道。接受域名的代理也可在远端解析。
-引导解析结果会缓存。
+本地引导解析 DNS 服务器域名时，按顺序尝试 `default_nameservers`，严格模式下还会接着尝试
+`proxy_server_nameservers`。两种模式均可使用以 IP 地址指定的直连 UDP、TCP 或 DoT 上游，
+包括显式标注 `#DIRECT` 的上游。DoT 证书必须与该 IP 地址匹配。显式指定 `system` 时，系统
+解析器列表只展开一次。引导解析会跳过经代理的上游和用域名指定的 DoT 上游。
+
+代理 DoQ 和通过 VLESS XUDP 传输的 DNS 需要数字地址，因此会先解析 DNS 服务器域名，
+再建立传输通道。接受域名的代理也可在远端解析。引导解析结果会缓存。
 
 代理节点解析还会在独立缓存中保留已验证的正向 A 和 AAAA 应答。应答按 TTL 过期，
 最长 60 秒。缓存最多 256 项。只有不超过 16 个地址的应答才缓存，超出时仍照常返回完整结果。
@@ -822,8 +941,9 @@ DNS 服务器域名时，先从 `default_nameservers`、再从 `proxy_server_nam
 严格模式不会用常规上游解析代理节点，也不会用基础设施列表解析客户端查询或目标域名，
 更不会隐式添加公共 DNS。缺少必要的引导解析路径时，查询失败。非严格模式下，代理节点解析
 可回退到常规列表的直连上游；`nameservers` 为空时使用 `default_nameservers`，若也为空则使用
-`1.1.1.1` 和 `8.8.8.8`。非严格模式下，若 `default_nameservers` 中没有可用的明文直连 IP
-上游，本地引导解析 DNS 服务器域名也会使用这两个公共解析器。
+`1.1.1.1` 和 `8.8.8.8`。非严格模式下，仅当 `default_nameservers` 未设置或为空时，本地引导
+解析 DNS 服务器域名才会默认使用这两个公共解析器。若非空列表中没有可用上游或所有尝试
+都失败，引导解析就会失败。
 
 原生 TOML 还接受表中各键、`respect_rules` 和 `fake_ip_filter_mode` 的连字符写法，前三个
 服务器列表也接受单数形式。常规列表必须写 **`nameservers`**，不能写 `nameserver`。
@@ -838,8 +958,36 @@ YAML `nameserver-policy` 按查询域名从上到下匹配，首个命中生效�
 YAML `dns.ipv6` 控制解析代理节点和直连目标时是否查询 AAAA，不控制 IPv6 报文捕获或
 客户端显式发起的 AAAA 查询。
 
+YAML `nameserver-policy` 按顺序展开用逗号分隔的键。例如 `geosite:cn,private` 中的两个代码
+都沿用 `geosite:` 前缀。`rule-set:` 前缀同样适用于列表中的每个名称。
+展开后同一模式对应不同服务器列表时，保留首个列表并告警。空模式会导致校验失败。
+每个键最多展开 256 个模式，总计最多 4096 个。复制的服务器配置最多 65,536 项、共 64 MiB。
+
+YAML 的 `nameserver-policy` 和 `fake-ip-filter` 以及原生 TOML 的 `fake_ip_filter` 均可使用
+`rule-set:names` 或 `rule-set:first,second`。`nameserver-policy` 仅支持在 YAML 中配置，包括通过 TOML `include`
+引用的 YAML。原生 TOML 没有 `nameserver_policy` 表。提供者名称区分大小写。两项合计最多引用
+256 个不同的[规则提供者](#规则提供者)，引用次数最多 4096 次，引用的名称合计最多 256 KiB。
+过滤列表中重复引用的规则集仍计入限额，但只匹配一次。
+
+DNS 复用已编译的 `domain` 规则集，包括 MRS 和内联数据。`classical` 可提供 `DOMAIN`、
+`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD` 和 `DOMAIN-WILDCARD`。在 `DOMAIN-WILDCARD` 中，
+`*` 匹配零个或多个字节，可跨越点号，`?` 匹配一个字节。例如 `*.example` 在此处可匹配
+`a.b.example`。在 `domain` 规则集或直接写入 `fake-ip-filter` 的模式中，该星号只匹配一个标签。
+每个用于 DNS 的 `classical` 规则集最多包含 256 个关键字和 256 个通配模式，每类各限 64 KiB。
+
+DNS 会跳过非域名条目并告警。规则集缺失、暂不可用、类型为 `ipcidr`、为空或没有可用域名时，校验失败。
+含 `DOMAIN-REGEX`、`GEOSITE`、嵌套 `RULE-SET` 或逻辑条件的规则集也会被拒绝。
+
+仅供 DNS 使用的文件和 HTTP 提供者也沿用[常规刷新设置](../../config.md#provider-refresh)。
+更新时同时发布 DNS 和路由规则，校验失败则保留原快照。启动时若没有缓存，且通过代理或在
+严格 DNS 模式下下载所需的域名解析依赖尚未加载的规则集，下载可能在发出 DNS 或 HTTP 请求前
+就失败，不会回退到系统 DNS。请预先准备可信缓存或使用本地提供者。直接指定 IP 可避免该查询。
+
 `fake_ip_filter_mode`（YAML 为 `fake-ip-filter-mode`）默认是 `blacklist`：匹配
 `fake_ip_filter`（如 `+.lan`）的域名走真实解析；`whitelist` 则只给匹配的域名分配虚拟 IP。
+`fake-ip-filter` 中每个独占一个标签的 `*` 恰好匹配一个非空标签。单独的 `*` 匹配 `printer` 或
+`PRINTER.`。`*.example` 匹配 `a.example`，不匹配 `example` 或 `a.b.example`。`time.*.com`
+中的通配符也遵循相同规则。若要匹配域名本身及其所有子域，请用 `+.example`。
 真实解析仍遵循严格 DNS。对于符合合成条件的域名，AAAA、HTTPS 和 SVCB 查询返回空 NOERROR 应答，
 客户端无法利用这些记录中的真实地址提示绕过合成映射，也不会从这些应答获得基于记录的
 ECH 或 ALPN。其他记录类型照常转发；被过滤的域名仍解析真实地址，redir-host 行为不变。
@@ -850,9 +998,42 @@ ECH 或 ALPN。其他记录类型照常转发；被过滤的域名仍解析真�
 
 [English](../../config.md#52-dns-resolver-and-engine-integration)
 
-DNS 应答缓存默认最多 8192 项，以规范化后的 qname、qtype、qclass 和上游列表标识为键。条目按应答和授权记录中的最小 TTL 过期，命中缓存不会递减 TTL；Fake-IP 合成应答不进入缓存。
+在 mihomo YAML 中用 `dns.cache-max-size`（别名 `cache-size`）设置 DNS 应答缓存容量，
+在原生 TOML 中用 `dns.cache_max_size`（别名 `cache_size`、`cache-max-size`、`cache-size`）。
+只用一种写法，取值为 0 至 65,536 的整数。省略或设为 `0` 时，mihomo YAML 默认 4096 项，
+独立 TOML 默认 8192 项。TOML 叠加配置中，`0` 将容量重置为 8192，省略则沿用已有 YAML
+DNS 段的容量。独立的代理节点缓存容量取该值与 256 中的较小值。
+
+应答缓存以规范化后的 qname、qtype、qclass 和上游列表标识为键。条目按应答和授权记录中的最小 TTL 过期，命中缓存不会递减 TTL；Fake-IP 合成应答不进入缓存。
 
 `cache-algorithm` 选择淘汰策略：`lru`（默认，最近最少使用）或 `arc`（自适应替换缓存）。两种策略都有固定上限，过期与淘汰互不影响。未知取值会使配置校验失败。原生 TOML 使用 `cache_algorithm`（别名 `cache-algorithm`），Mihomo YAML 使用 `cache-algorithm`。
+
+# 域名嗅探
+
+嗅探纯 IP 目标须开启 `sniffer.enable`（默认 `false`）和 `parse-pure-ip`，并匹配协议端口。
+若原始 mihomo YAML 已开启嗅探，声明了 HTTP、TLS 或 QUIC 且未声明 DNS，则 `parse-pure-ip`
+和 `override-destination` 默认均为 `true`。显式设置优先。原生 TOML 以及由 TOML 叠加配置新增
+或首次启用的嗅探器，这两个选项默认均为 `false`。
+
+只要启用的嗅探器声明了 DNS（包括通过叠加配置添加），整个嗅探配置就不再默认开启这两个选项。
+此时 YAML 省略 `parse-pure-ip` 会告警。要嗅探 DNS 问题，须显式将其设为 `true`。
+
+`sniff.<protocol>.ports` 接受单个端口和闭区间，如 `8080-8880`。在 mihomo YAML 中，已声明的
+协议省略端口时，HTTP 默认使用 80，TLS 和 QUIC 默认使用 443。`ports: []` 禁用该协议。
+原生 TOML 不添加默认端口，叠加配置省略端口时沿用已有列表。
+
+YAML 的 `sniff` 为空或缺失时，可使用已弃用的 `sniffing` 协议列表。非空的 `port-whitelist`
+为这些协议指定共用端口，否则使用各协议的默认端口。非空的 `sniff` 优先。原生 TOML 忽略这两个旧键。
+
+`skip-src-address` 和 `skip-dst-address` 接受 IPv4、IPv6 地址或 CIDR。源地址或原始目标地址
+命中时，嗅探器在读取载荷前跳过检查，包括 DNS 问题和后续 QUIC 主机切换。IPv4 规则也匹配
+映射为 IPv6 的 IPv4 地址。无效条目、`geoip:`、`rule-set:` 及未知的 `skip-` 或 `skip_` 选项
+会导致校验失败。`skip-domain` 则在解析后丢弃匹配的嗅探结果。
+
+HTTP 和 TLS 可通过 `override-destination: true` 改用嗅探域名拨号。显式设置的
+`sniff.<protocol>.override-destination`（`true` 或 `false`）优先于全局设置。
+QUIC 保留原始 IP，单独为 QUIC 开启该选项会告警。可选的 [DNS 问题嗅探](../../sniff-dns.md)
+默认端口列表为空，始终保留解析器的 IP 和端口。[English](../../config.md#53-domain-sniffing-and-plain-http-forwarding)
 
 # 出站 TCP 拨号
 
@@ -882,7 +1063,7 @@ DNS 应答缓存默认最多 8192 项，以规范化后的 qname、qtype、qclas
 收到 SIGHUP 后，守护进程校验并原子发布新配置。新流使用新快照，已有 TCP 连接和 UDP 流保留原快照。
 可重载[出站接口](#linux-出站接口)。保持 DNS 监听不变时，`strict`、`respect_rules`、上游、策略、引导解析和
 Fake-IP 过滤设置适用于后续查询，包括已有 TCP 连接上的新查询；进行中的查询仍用原解析器。
-启停 DNS、修改监听地址或端口、`max_tcp_connections`、`tun`（包括 `dns_hijack` 和排除网段）、
+启停 DNS、修改监听地址或端口、代理入站访问策略或 UDP 开关、`max_tcp_connections`、`tun`（包括 `dns_hijack` 和排除网段）、
 eBPF 设置或派生的出站标记都需要重启。重载失败时继续使用原配置和原分配器。[完整重启条件](cli.md#重载)
 
 重载前后都启用 fake-IP 且 IPv4 网络地址和前缀长度相同时，新解析器会接收符合条件的双向映射、
@@ -896,7 +1077,10 @@ eBPF 设置或派生的出站标记都需要重启。重载失败时继续使用
 
 # 控制接口与代理端口的访问控制
 
-**控制接口。** 控制器监听 `127.0.0.0/8` 和 `[::1]` 以外的地址时，若 `secret` 缺失、
+**控制接口。** mihomo YAML 中省略 `external-controller` 或将其留空会关闭控制接口。
+`localhost:9090` 直接绑定 `127.0.0.1:9090`，无需 DNS 查询。控制器端口设为 `0` 会导致校验失败。
+
+控制器监听 `127.0.0.0/8` 和 `[::1]` 以外的地址时，若 `secret` 缺失、
 为空字符串或仅含空白字符，原生 TOML 和 mihomo YAML 都会触发配置警告 `[api-secret-blank]`。
 这些地址包括 `0.0.0.0`、`[::]`，也包括 YAML 简写 `external-controller: ':9090'`，
 它会展开为 `0.0.0.0:9090`。
@@ -911,17 +1095,39 @@ eBPF 设置或派生的出站标记都需要重启。重载失败时继续使用
 这条警告不会阻止启动、`check`、`check --offline` 或控制接口配置未变时的重载。
 显式使用 `check --strict` 时，包括这条警告在内的任何配置警告都会使检查失败。
 
-**代理端口。** 在 mihomo YAML 中，`allow-lan` 为 `false` 或省略时，即使显式指定了 `bind-address`，
-`mixed-port`、`port` 和 `socks-port` 也只会监听 `127.0.0.1`。设置 `allow-lan: true` 后才会使用
+**代理端口。** 在 mihomo YAML 中，将 `mixed-port`、`port` 或 `socks-port` 设为 `0` 只会禁用
+对应的监听器。守护进程仍要求至少有一个入站。`allow-lan` 为 `false` 或省略时，即使显式指定了
+`bind-address`，这三个端口也只会监听 `127.0.0.1`。设置 `allow-lan: true` 后才会使用
 `bind-address`，地址省略或为 `'*'` 时监听 `0.0.0.0`。该开关不影响控制接口。原生 TOML 的代理入站
 仍使用各自指定的 `listen` 地址。
 
-xudao 暂不支持 mihomo 顶层的 `authentication`、`lan-allowed-ips` 和 `lan-disallowed-ips`。
-配置上述任一代理端口后，启用这些设置会导致校验返回 `[mihomo-inbound-access]`，即使仅监听回环地址也一样。
-省略、`null` 或空列表 `[]` 表示未启用。请将代理限制在回环地址，并在前端落实所需的身份验证或 IP 过滤策略，
-再移除这些设置。Android VPN 加载器在校验前会移除桌面配置中的代理监听器和控制接口。
+**自定义监听器。** mihomo YAML 的 `listeners` 最多接受 64 个明文 `http`、`socks` 或 `mixed`
+监听器。每项须有 `name`（1 至 128 字节，忽略 ASCII 大小写后唯一）、`type` 和整数 `port`
+（1 至 65535）。省略 `listen` 时沿用代理端口的绑定地址。**显式设置时须填写 IP 地址，即使 `allow-lan: false`
+也会绑定该地址。** 只有 `socks` 和 `mixed` 接受布尔值 `udp`（默认 `true`）。设为 `false` 后，
+即使未启用认证也不会绑定 UDP 套接字或接受 `UDP ASSOCIATE`。重复的监听地址和端口组合、
+TLS 选项、单独指定代理或路由的选项及未知字段会导致校验失败并报 `[mihomo-inbound-access]`。
 
-重载校验失败时，原配置继续生效。更改监听地址或控制接口密钥后须重启守护进程。
+**代理访问控制。** YAML 顶层策略适用于所有非透明代理入站，包括 TOML 叠加配置替换的入站。
+控制接口认证和透明捕获保持独立。
+
+- `lan-disallowed-ips` 优先于 `lan-allowed-ips`。省略允许列表时，拒绝列表外的来源均可访问。
+  **`lan-allowed-ips: []` 拒绝所有来源。** 映射为 IPv6 的 IPv4 地址按 IPv4 检查。
+  `skip-auth-prefixes` 仅对已获准的来源免除认证。每个列表最多接受 1024 个 CIDR。
+- `authentication` 为字符串列表，用第一个冒号分隔用户名与密码。自定义监听器默认继承该列表。
+  `users` 中的用户名和密码映射会替换整份列表，`users: []` 关闭该监听器的认证。每个列表最多
+  256 个用户，用户名不得重复或含冒号。用户名和密码各为 1 至 255 字节，均不得含控制字符。
+- HTTP（含 `CONNECT`）使用代理 Basic 认证。SOCKS5 在 `CONNECT` 或 `UDP ASSOCIATE` 前按
+  RFC 1929 认证。两者都不加密传输凭据，仅适合可信或受保护的链路。
+
+启用访问策略或设置 `udp: false` 时，非透明监听器总数不得超过 64 个。Android VPN 导入时会
+移除桌面监听器和控制接口。若私有配置仍保留受保护的代理监听器，校验失败。
+
+HTTP 和混合入站转发明文 HTTP 时，若存在访问策略（包括免认证来源）或请求携带代理凭据，
+会移除 `Proxy-Authorization` 和逐跳首部，每个连接只转发一个请求。请求体须由单个
+`Content-Length` 指定，最多 1 MiB。拒绝 `Transfer-Encoding` 和 `Expect`。TLS 使用 `CONNECT`。
+
+重载校验失败时，原配置继续生效。更改监听地址、控制接口密钥、代理访问策略或监听器 UDP 开关后须重启守护进程。
 [English](../../config.md#controller-and-proxy-access) · [ADR 0042](../../adr/0042-controller-and-inbound-access.md)
 
 # 仪表盘代理选择与模式切换
@@ -935,8 +1141,24 @@ xudao 暂不支持 mihomo 顶层的 `authentication`、`lan-allowed-ips` 和 `la
 重载会保留仍有效的选择。Linux CLI 启用 [`profile.store-selected`](cli-profile.md#代理组选择)
 后也能在重启时恢复这些选择。
 
+仅路由规则可用大写 `GLOBAL` 指向自动生成的选择组。组成员、兜底目标和提供者下载路由仍须引用
+显式配置的目标。显式名称仍忽略 ASCII 大小写，默认选择、固定选择和 UDP 限制不变。若节点最终名称
+（含提供者前后缀）与 `GLOBAL` 仅大小写不同或完全相同，即使未被引用，过滤或跳过该节点也会报
+`[implicit-global-conflict]`。规则直接引用大写 `GLOBAL` 时，提供者热更新不得使其在显式目标和
+自动生成的选择组之间切换。
+
 `/group` 和 `/proxies` 中的代理组按 TOML 或 YAML 的声明顺序列出。显式配置的 `GLOBAL` 保持其声明位置，
 运行时生成的 `GLOBAL` 排在最后。该顺序只影响展示，不改变默认路由。
+
+在原生 TOML 的代理组中设置 `hidden = true`，或在 mihomo YAML 的代理组中设置 `hidden: true`，
+支持该选项的仪表盘即可隐藏该组。这个布尔值默认为 `false`。`GET /group`、`GET /group/{name}`、
+`GET /proxies` 和 `GET /proxies/{name}` 返回的代理组对象均包含 `hidden` 字段。运行时生成的
+`GLOBAL` 返回 `false`，显式配置的 `GLOBAL` 代理组使用自身的设置。隐藏的代理组仍按原顺序
+列在 API 中。该选项不影响代理组之间的嵌套引用、`GLOBAL.all`、成员选择或路由。
+
+代理组和代理的列表与详情也会返回独立于 `hidden` 的 `udp`。出站节点（含代理提供者的成员）
+只有在协议支持 UDP 且节点未显式禁用时才返回 `true`。禁用 UDP 的组返回 `false`。其余组沿当前
+选择逐层判断，`LoadBalance` 只反映本组的 UDP 开关。该字段不保证特定 UDP 流一定可达。
 
 `GET /group` 列出配置中的代理组和运行时生成的代理组。`GET /group/<name>` 和
 `GET /group/<name>/` 按组名精确匹配，只有 `GLOBAL` 别名不区分大小写。
@@ -998,17 +1220,17 @@ Linux 两种透明 UDP 路径以及 Android VPN 的 TCP 和 UDP 均为 `Tun`。�
 | `setupFailures`      | 建连时发生瞬时传输错误或 UDP 协商被拒                |
 | `unansweredInitials` | QUIC Initial 重传到期仍无应答，即使会话未关闭也计数  |
 | `quicStalls`         | 首次应答后疑似停滞，每个会话最多一次                 |
-| `relayFailures`      | 首次应答前后发生的瞬时收发错误，含发送超时           |
+| `relayFailures`      | 首次应答前后的瞬时收发错误、发送超时或 XUDP 对端报错 |
 
 同一会话可先后记录应答、停滞和中继错误，因此计数之和不代表独立连接数。
 这些计数独立于 Linux 的 `udpQueues`，无法证明发生了丢包或 QUIC 内的 HTTP 传输有进展。
 
-所有 `/connections` 快照还包含顶层对象 `quicFallback`，其字段为 `enabled`、
-`activeCooldowns`、`maxRemainingMs`、`quicStalls`、`unansweredInitials` 和
-`suppressedInitials`。`enabled` 反映 [`adaptive_quic`](../../config.md#adaptive-quic-fallback)
+所有 `/connections` 快照还包含顶层对象 `quicFallback`。
+`enabled` 反映 [`adaptive_quic`](../../config.md#adaptive-quic-fallback)
 的取值。`activeCooldowns` 统计当前处于冷却期的键数，`maxRemainingMs` 为最长剩余冷却时间，
-无冷却时为 `0`。`quicStalls` 和 `unansweredInitials` 按每个符合条件的失败会话最先检测到的
-原因计数，冷却期内也计数。`suppressedInitials` 按每次被抑制的连接尝试计数，不统计同一次
+无冷却时为 `0`。`quicStalls`、`unansweredInitials` 和 `xudpPeerErrors` 按每个符合条件的失败会话
+最先检测到的原因计数，冷却期内也计数。`xudpPeerErrors` 仅统计成功发送 Initial 后、首次应答前
+收到的 XUDP 对端显式报错。`suppressedInitials` 按每次被抑制的连接尝试计数，不统计同一次
 挂起尝试中的重传 Initial，并且不会延长冷却。这些值属于当前快照，重载后重置。
 该对象不包含主机标识。
 

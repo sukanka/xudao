@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -7,14 +7,21 @@ use serde::Deserialize;
 use xudao_rules::{DomainMatcher, IpMatcher, Rule, RuleSetBehavior, RuleSetMatcher};
 
 use crate::error::ConfigError;
-use crate::fetch::{resolve_http_cache_path, resolve_path};
-use crate::model::{ProxyProviderKind, RuleProvider, RuleProviderCache};
+use crate::fetch::{HttpCacheKind, http_provider_cache_path, resolve_path};
+use crate::model::{DnsConfig, ProxyProviderKind, RuleProvider, RuleProviderCache};
 use crate::provider_files::ProviderFiles;
 use crate::refresh::MIN_PROVIDER_REFRESH_INTERVAL_SECS;
 use crate::stream_transport::StringOrList;
 
+mod mrs;
+
 const MAX_PROVIDER_ENTRIES: usize = 500_000;
 const MAX_ENTRY_BYTES: usize = 4096;
+const MAX_DNS_RULE_SETS: usize = 256;
+const MAX_DNS_RULE_SET_REFERENCES: usize = 4096;
+const MAX_DNS_RULE_SET_REFERENCE_BYTES: usize = 256 * 1024;
+const MAX_DNS_CLASSICAL_KEYWORDS: usize = 256;
+const MAX_DNS_CLASSICAL_KEYWORD_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProviderBehavior {
@@ -49,6 +56,7 @@ impl ProviderBehavior {
 pub(crate) enum ProviderFormat {
     Yaml,
     Text,
+    Mrs,
 }
 
 impl ProviderFormat {
@@ -57,6 +65,8 @@ impl ProviderFormat {
             Some(Self::Yaml)
         } else if value.eq_ignore_ascii_case("text") {
             Some(Self::Text)
+        } else if value.eq_ignore_ascii_case("mrs") {
+            Some(Self::Mrs)
         } else {
             None
         }
@@ -66,6 +76,7 @@ impl ProviderFormat {
         match self {
             Self::Yaml => "yaml",
             Self::Text => "text",
+            Self::Mrs => "mrs",
         }
     }
 }
@@ -88,6 +99,8 @@ pub(crate) struct RuleProviderInput {
     pub(crate) header: BTreeMap<String, StringOrList>,
     #[serde(default)]
     pub(crate) proxy: Option<String>,
+    #[serde(default)]
+    pub(crate) payload: Option<Vec<serde_yaml_ng::Value>>,
     #[serde(flatten)]
     pub(crate) extra: BTreeMap<String, serde::de::IgnoredAny>,
 }
@@ -99,6 +112,18 @@ pub(crate) fn normalize_headers(
         .into_iter()
         .map(|(name, values)| (name, values.into_vec()))
         .collect()
+}
+
+fn yaml_value_kind(value: &serde_yaml_ng::Value) -> &'static str {
+    match value {
+        serde_yaml_ng::Value::Null => "null",
+        serde_yaml_ng::Value::Bool(_) => "boolean",
+        serde_yaml_ng::Value::Number(_) => "number",
+        serde_yaml_ng::Value::String(_) => "string",
+        serde_yaml_ng::Value::Sequence(_) => "sequence",
+        serde_yaml_ng::Value::Mapping(_) => "mapping",
+        serde_yaml_ng::Value::Tagged(_) => "tagged value",
+    }
 }
 
 pub(crate) fn warn_provider_interval(
@@ -131,6 +156,8 @@ pub(crate) struct ProviderSpec {
     pub proxy: Option<String>,
     /// Resolved local file or HTTP cache path.
     pub path: PathBuf,
+    /// Declared entries for an inline provider.
+    pub payload: Option<Arc<[String]>>,
 }
 
 #[derive(Debug)]
@@ -161,6 +188,7 @@ impl ProviderRules {
 pub(crate) struct ProviderSet {
     specs: BTreeMap<String, ProviderSpec>,
     loaded: BTreeMap<String, ProviderRules>,
+    domain_matchers: BTreeMap<String, Arc<DomainMatcher>>,
 }
 
 impl ProviderSet {
@@ -177,6 +205,7 @@ impl ProviderSet {
                 &format!("rule provider `{name}`"),
                 &provider.extra,
             );
+            let inline = provider.kind.eq_ignore_ascii_case("inline");
             let behavior = ProviderBehavior::parse(&provider.behavior).ok_or_else(|| {
                 ConfigError::Unsupported(format!(
                     "rule provider `{name}` uses unsupported behavior `{}`",
@@ -191,21 +220,24 @@ impl ProviderSet {
                     ))
                 })?,
             };
-            let path = provider.path.as_deref().ok_or_else(|| {
-                ConfigError::Invalid(format!("rule provider `{name}` is missing path"))
-            })?;
-            if path.trim().is_empty() {
-                return Err(ConfigError::Invalid(format!(
-                    "rule provider `{name}` path must not be empty"
+            if !inline && format == ProviderFormat::Mrs && behavior == ProviderBehavior::Classical {
+                return Err(ConfigError::Unsupported(format!(
+                    "rule provider `{name}` uses mrs with classical behavior; \
+                     mrs supports domain or ipcidr [rule-provider-format]"
                 )));
             }
-            let path = Path::new(path);
             let headers = normalize_headers(provider.header);
             let (kind, resolved) = if provider.kind.eq_ignore_ascii_case("http") {
-                let resolved = resolve_http_cache_path(base, path)?;
                 let url = provider.url.as_deref().ok_or_else(|| {
                     ConfigError::Invalid(format!("rule provider `{name}` is missing url"))
                 })?;
+                let resolved = http_provider_cache_path(
+                    base,
+                    HttpCacheKind::Rule,
+                    provider.path.as_deref(),
+                    provider.url.as_deref(),
+                    &name,
+                )?;
                 files.open_http(
                     "rule provider",
                     &name,
@@ -216,6 +248,14 @@ impl ProviderSet {
                 )?;
                 (ProxyProviderKind::Http, resolved)
             } else if provider.kind.eq_ignore_ascii_case("file") {
+                let path = provider.path.as_deref().ok_or_else(|| {
+                    ConfigError::Invalid(format!("rule provider `{name}` is missing path"))
+                })?;
+                if path.trim().is_empty() {
+                    return Err(ConfigError::Invalid(format!(
+                        "rule provider `{name}` path must not be empty"
+                    )));
+                }
                 crate::provider_routes::validate_selector(
                     "rule provider",
                     &name,
@@ -227,18 +267,70 @@ impl ProviderSet {
                         "rule provider `{name}` sets url on a file provider; url is ignored"
                     ));
                 }
-                (ProxyProviderKind::File, resolve_path(base, path))
+                (ProxyProviderKind::File, resolve_path(base, Path::new(path)))
+            } else if inline {
+                if provider.path.is_some() || provider.url.is_some() {
+                    warnings.push(format!(
+                        "rule provider `{name}` is inline; path and url are ignored"
+                    ));
+                }
+                if provider.proxy.is_some() || provider.interval.is_some() {
+                    warnings.push(format!(
+                        "rule provider `{name}` is inline; refresh and download settings are ignored"
+                    ));
+                }
+                // Inline payloads are typed entries, so format is ignored here
+                // and never selects a decoder or a filesystem read.
+                (ProxyProviderKind::Inline, PathBuf::new())
             } else {
                 return Err(ConfigError::Unsupported(format!(
-                    "rule provider `{name}` uses unsupported type `{}`; expected http or file",
+                    "rule provider `{name}` uses unsupported type `{}`; expected http, file or inline",
                     provider.kind
                 )));
             };
 
-            warn_provider_interval("rule provider", &name, provider.interval, warnings);
+            let payload = if kind == ProxyProviderKind::Inline {
+                let entries = provider.payload.ok_or_else(|| {
+                    ConfigError::Invalid(format!("rule provider `{name}` is missing payload"))
+                })?;
+                let mut entries_text = Vec::with_capacity(entries.len());
+                for (index, entry) in entries.into_iter().enumerate() {
+                    let text = match entry {
+                        serde_yaml_ng::Value::String(value) => value,
+                        // The reference accepts numeric scalars and rejects
+                        // booleans, null and structured values.
+                        serde_yaml_ng::Value::Number(value) => value.to_string(),
+                        other => {
+                            return Err(ConfigError::Invalid(format!(
+                                "rule provider `{name}` payload entry {} must be a string \
+                                 or number, found {}",
+                                index + 1,
+                                yaml_value_kind(&other)
+                            )));
+                        }
+                    };
+                    entries_text.push(text);
+                }
+                Some(Arc::from(entries_text))
+            } else {
+                if provider.payload.is_some() {
+                    return Err(ConfigError::Invalid(format!(
+                        "rule provider `{name}` sets payload without inline type"
+                    )));
+                }
+                None
+            };
+            if kind != ProxyProviderKind::Inline {
+                warn_provider_interval("rule provider", &name, provider.interval, warnings);
+            }
             let (url, interval_secs, headers) = match kind {
                 ProxyProviderKind::Http => (provider.url, provider.interval, headers),
                 ProxyProviderKind::File => (None, provider.interval, BTreeMap::new()),
+                ProxyProviderKind::Inline => (None, None, BTreeMap::new()),
+            };
+            let proxy = match kind {
+                ProxyProviderKind::Inline => None,
+                _ => provider.proxy,
             };
 
             providers.insert(
@@ -250,8 +342,9 @@ impl ProviderSet {
                     url,
                     interval_secs,
                     headers,
-                    proxy: provider.proxy,
+                    proxy,
                     path: resolved,
+                    payload,
                 },
             )?;
         }
@@ -296,6 +389,8 @@ impl ProviderSet {
     pub fn refresh_specs(&self) -> BTreeMap<String, RuleProviderCache> {
         self.specs
             .iter()
+            // Inline payloads have no origin to watch or download.
+            .filter(|(_, spec)| spec.kind != ProxyProviderKind::Inline)
             .map(|(name, spec)| {
                 (
                     name.clone(),
@@ -319,7 +414,10 @@ impl ProviderSet {
 
     pub(crate) fn validate_unused(&self, files: &ProviderFiles<'_>) -> Result<(), ConfigError> {
         for (name, spec) in &self.specs {
-            if (spec.kind == ProxyProviderKind::Http || files.embedded())
+            if (matches!(
+                spec.kind,
+                ProxyProviderKind::Http | ProxyProviderKind::Inline
+            ) || files.embedded())
                 && !self.loaded.contains_key(name)
             {
                 load_provider(files, name, spec)?.validate_unused(name)?;
@@ -333,6 +431,16 @@ impl ProviderSet {
         files: &ProviderFiles<'_>,
         name: &str,
         target: &str,
+    ) -> Result<Vec<Rule>, ConfigError> {
+        self.expand_with_files_no_resolve(files, name, target, false)
+    }
+
+    pub(crate) fn expand_with_files_no_resolve(
+        &mut self,
+        files: &ProviderFiles<'_>,
+        name: &str,
+        target: &str,
+        no_resolve: bool,
     ) -> Result<Vec<Rule>, ConfigError> {
         if target.trim().is_empty() {
             return Err(ConfigError::Invalid(
@@ -350,11 +458,256 @@ impl ProviderSet {
             ConfigError::Invalid(format!("rule provider `{name}` is not defined"))
         })?;
 
-        rules.expand(name, target)
+        rules.expand_with(name, target, no_resolve)
+    }
+
+    pub(crate) fn emitted_len(
+        &mut self,
+        files: &ProviderFiles<'_>,
+        name: &str,
+    ) -> Result<usize, ConfigError> {
+        if !self.loaded.contains_key(name) {
+            let spec = self.specs.get(name).cloned().ok_or_else(|| {
+                ConfigError::Invalid(format!("rule provider `{name}` is not defined"))
+            })?;
+            let rules = load_provider(files, name, &spec)?;
+            self.loaded.insert(name.to_string(), rules);
+        }
+        Ok(self.loaded.get(name).map_or(0, ProviderRules::emitted_len))
+    }
+
+    pub(crate) fn domain_matcher(
+        &mut self,
+        files: &ProviderFiles<'_>,
+        name: &str,
+        warnings: &mut Vec<String>,
+    ) -> Result<Arc<DomainMatcher>, ConfigError> {
+        if let Some(matcher) = self.domain_matchers.get(name) {
+            return Ok(Arc::clone(matcher));
+        }
+        if !self.loaded.contains_key(name) {
+            let spec = self.specs.get(name).cloned().ok_or_else(|| {
+                ConfigError::Invalid(format!(
+                    "rule provider `{name}` is not defined [dns-rule-set-missing]"
+                ))
+            })?;
+            let rules = load_provider(files, name, &spec)?;
+            self.loaded.insert(name.to_string(), rules);
+        }
+        let rules = self.loaded.get(name).ok_or_else(|| {
+            ConfigError::Invalid(format!(
+                "rule provider `{name}` is not defined [dns-rule-set-missing]"
+            ))
+        })?;
+        let matcher = rules.domain_matcher(name, warnings)?;
+        self.domain_matchers
+            .insert(name.to_string(), Arc::clone(&matcher));
+        Ok(matcher)
     }
 }
 
+/// Bind every `rule-set:` reference in nameserver-policy and fake-ip-filter to
+/// a compiled provider matcher and record DNS-only use for refresh scheduling.
+pub(crate) fn resolve_dns_rule_sets(
+    dns: &mut DnsConfig,
+    providers: &mut ProviderSet,
+    files: &ProviderFiles<'_>,
+    warnings: &mut Vec<String>,
+) -> Result<BTreeMap<String, Arc<DomainMatcher>>, ConfigError> {
+    let mut names = BTreeSet::new();
+    let mut references = 0usize;
+    let mut reference_bytes = 0usize;
+    for pattern in dns.nameserver_policy.keys() {
+        if let Some(name) = dns_rule_set_name(pattern) {
+            charge_dns_reference(&mut references, &mut reference_bytes, name)?;
+            names.insert(name.to_string());
+        }
+    }
+    let filter = std::mem::take(&mut dns.fake_ip_filter);
+    let mut expanded = Vec::with_capacity(filter.len());
+    let mut emitted_refs = BTreeSet::new();
+    for pattern in filter {
+        if let Some(rest) = dns_rule_set_name(&pattern) {
+            for token in rest.split(',') {
+                let name = token.trim();
+                if name.is_empty() {
+                    return Err(ConfigError::Invalid(
+                        "dns.fake-ip-filter contains an empty rule-set name \
+                         [dns-rule-set-name]"
+                            .into(),
+                    ));
+                }
+                charge_dns_reference(&mut references, &mut reference_bytes, name)?;
+                names.insert(name.to_string());
+                let pattern = format!("rule-set:{name}");
+                if emitted_refs.insert(pattern.clone()) {
+                    expanded.push(pattern);
+                }
+            }
+        } else {
+            expanded.push(pattern);
+        }
+    }
+    dns.fake_ip_filter = expanded;
+    if names.len() > MAX_DNS_RULE_SETS {
+        return Err(ConfigError::Invalid(format!(
+            "DNS rule-set references exceed the {MAX_DNS_RULE_SETS}-provider limit \
+             [dns-rule-set-limit]"
+        )));
+    }
+
+    let mut matchers = BTreeMap::new();
+    for name in names {
+        let matcher = providers.domain_matcher(files, &name, warnings)?;
+        files.inputs.borrow_mut().record_dns_use(&name);
+        matchers.insert(name, matcher);
+    }
+    Ok(matchers)
+}
+
+fn charge_dns_reference(
+    references: &mut usize,
+    bytes: &mut usize,
+    name: &str,
+) -> Result<(), ConfigError> {
+    *references = references.checked_add(1).ok_or_else(dns_reference_limit)?;
+    *bytes = bytes
+        .checked_add(name.len())
+        .ok_or_else(dns_reference_limit)?;
+    if *references > MAX_DNS_RULE_SET_REFERENCES || *bytes > MAX_DNS_RULE_SET_REFERENCE_BYTES {
+        return Err(dns_reference_limit());
+    }
+    Ok(())
+}
+
+fn dns_reference_limit() -> ConfigError {
+    ConfigError::Invalid(format!(
+        "DNS rule-set references exceed the {MAX_DNS_RULE_SET_REFERENCES}-entry or \
+         {MAX_DNS_RULE_SET_REFERENCE_BYTES}-byte limit [dns-rule-set-limit]"
+    ))
+}
+
+fn dns_rule_set_name(pattern: &str) -> Option<&str> {
+    let pattern = pattern.trim();
+    pattern
+        .get(..9)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("rule-set:"))
+        .map(|_| &pattern[9..])
+}
+
 impl ProviderRules {
+    pub(crate) fn emitted_len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Domain { .. } | Self::IpCidr { .. } => 1,
+            Self::Classical(entries) => entries.len(),
+        }
+    }
+
+    /// Build the immutable domain matcher used by DNS `rule-set:` patterns.
+    /// Domain providers (including MRS and inline) reuse their compiled
+    /// matcher; classical providers contribute only supported domain rules.
+    pub(crate) fn domain_matcher(
+        &self,
+        name: &str,
+        warnings: &mut Vec<String>,
+    ) -> Result<Arc<DomainMatcher>, ConfigError> {
+        match self {
+            Self::Domain { matcher, .. } => {
+                if matcher.is_empty() {
+                    return Err(empty_dns_rule_set(name));
+                }
+                Ok(Arc::clone(matcher))
+            }
+            Self::IpCidr { .. } => Err(ConfigError::Unsupported(format!(
+                "rule provider `{name}` has ipcidr behavior and cannot back a DNS rule-set \
+                 [dns-rule-set-behavior]"
+            ))),
+            Self::Empty => Err(ConfigError::Invalid(format!(
+                "rule provider `{name}` is unavailable for a DNS rule-set \
+                 [dns-rule-set-unavailable]"
+            ))),
+            Self::Classical(entries) => {
+                let mut matcher = DomainMatcher::new();
+                let mut supported = 0usize;
+                let mut ignored = 0usize;
+                let mut keywords = 0usize;
+                let mut keyword_bytes = 0usize;
+                for (index, entry) in entries.iter().enumerate() {
+                    let rule = parse_classical_entry(name, index, entry, crate::DIRECT)?;
+                    match rule {
+                        Rule::Domain { value, .. } => {
+                            matcher.push_exact(value.to_ascii_lowercase());
+                            supported += 1;
+                        }
+                        Rule::DomainSuffix { value, .. } => {
+                            matcher.push_suffix(value.to_ascii_lowercase());
+                            supported += 1;
+                        }
+                        Rule::DomainKeyword { value, .. } => {
+                            let value = value.to_ascii_lowercase();
+                            keywords += 1;
+                            keyword_bytes =
+                                keyword_bytes.checked_add(value.len()).ok_or_else(|| {
+                                    unsupported_dns_rule(
+                                        name,
+                                        index,
+                                        "a DOMAIN-KEYWORD beyond its bounded scan capacity",
+                                    )
+                                })?;
+                            if keywords > MAX_DNS_CLASSICAL_KEYWORDS
+                                || keyword_bytes > MAX_DNS_CLASSICAL_KEYWORD_BYTES
+                            {
+                                return Err(unsupported_dns_rule(
+                                    name,
+                                    index,
+                                    "a DOMAIN-KEYWORD beyond its bounded scan capacity",
+                                ));
+                            }
+                            matcher.push_keyword(value);
+                            supported += 1;
+                        }
+                        Rule::DomainWildcard {
+                            matcher: wildcard, ..
+                        } => {
+                            matcher.push_wildcard(wildcard).map_err(|_| {
+                                unsupported_dns_rule(
+                                    name,
+                                    index,
+                                    "a DOMAIN-WILDCARD beyond its bounded capacity",
+                                )
+                            })?;
+                            supported += 1;
+                        }
+                        Rule::DomainRegex { .. } => {
+                            return Err(unsupported_dns_rule(name, index, "DOMAIN-REGEX"));
+                        }
+                        Rule::RuleSet { .. } => {
+                            return Err(unsupported_dns_rule(name, index, "a nested RULE-SET"));
+                        }
+                        Rule::GeoSite { .. } | Rule::GeoSiteSet { .. } => {
+                            return Err(unsupported_dns_rule(name, index, "GEOSITE"));
+                        }
+                        Rule::And { .. } | Rule::Or { .. } | Rule::Not { .. } => {
+                            return Err(unsupported_dns_rule(name, index, "logical rules"));
+                        }
+                        _ => ignored += 1,
+                    }
+                }
+                if ignored > 0 {
+                    warnings.push(format!(
+                        "rule provider `{name}`: {ignored} non-domain entries ignored for DNS \
+                         rule-set use"
+                    ));
+                }
+                if supported == 0 {
+                    return Err(empty_dns_rule_set(name));
+                }
+                Ok(Arc::new(matcher.build()))
+            }
+        }
+    }
+
     pub(crate) fn validate_unused(&self, name: &str) -> Result<(), ConfigError> {
         if let Self::Classical(entries) = self {
             for (index, entry) in entries.iter().enumerate() {
@@ -364,7 +717,12 @@ impl ProviderRules {
         Ok(())
     }
 
-    pub(crate) fn expand(&self, name: &str, target: &str) -> Result<Vec<Rule>, ConfigError> {
+    pub(crate) fn expand_with(
+        &self,
+        name: &str,
+        target: &str,
+        no_resolve: bool,
+    ) -> Result<Vec<Rule>, ConfigError> {
         match self {
             ProviderRules::Empty => Ok(Vec::new()),
             ProviderRules::Domain { matcher, .. } => Ok(vec![Rule::RuleSet {
@@ -382,12 +740,82 @@ impl ProviderRules {
             ProviderRules::Classical(entries) => {
                 let mut rules = Vec::with_capacity(entries.len());
                 for (index, entry) in entries.iter().enumerate() {
-                    rules.push(parse_classical_entry(name, index, entry, target)?);
+                    let rule = parse_classical_entry(name, index, entry, target)?;
+                    rules.push(if no_resolve {
+                        apply_no_resolve(name, index, rule)?
+                    } else {
+                        rule
+                    });
                 }
                 Ok(rules)
             }
         }
     }
+}
+
+/// Force no-resolve on every direct IP predicate in a classical entry. Logical
+/// entries are rejected because they cannot be rewritten without changing
+/// evaluation semantics; domain and port predicates need no resolution.
+fn apply_no_resolve(name: &str, index: usize, rule: Rule) -> Result<Rule, ConfigError> {
+    Ok(match rule {
+        Rule::IpCidr {
+            value,
+            target,
+            no_resolve: _,
+        } => Rule::IpCidr {
+            value,
+            target,
+            no_resolve: true,
+        },
+        Rule::GeoIp {
+            code,
+            target,
+            no_resolve: _,
+        } => Rule::GeoIp {
+            code,
+            target,
+            no_resolve: true,
+        },
+        Rule::GeoIpSet {
+            code,
+            matcher,
+            target,
+            no_resolve: _,
+        } => Rule::GeoIpSet {
+            code,
+            matcher,
+            target,
+            no_resolve: true,
+        },
+        Rule::IpAsn {
+            asn,
+            target,
+            no_resolve: _,
+        } => Rule::IpAsn {
+            asn,
+            target,
+            no_resolve: true,
+        },
+        Rule::IpAsnSet {
+            asn,
+            matcher,
+            target,
+            no_resolve: _,
+        } => Rule::IpAsnSet {
+            asn,
+            matcher,
+            target,
+            no_resolve: true,
+        },
+        Rule::And { .. } | Rule::Or { .. } | Rule::Not { .. } => {
+            return Err(ConfigError::Unsupported(format!(
+                "rule provider `{name}` entry {} contains a logical condition that \
+                 cannot be forced to no-resolve [rule-set-no-resolve]",
+                index + 1
+            )));
+        }
+        other => other,
+    })
 }
 
 fn parse_classical_entry(
@@ -415,18 +843,43 @@ fn parse_classical_entry(
     Ok(rule)
 }
 
+fn empty_dns_rule_set(name: &str) -> ConfigError {
+    ConfigError::Invalid(format!(
+        "rule provider `{name}` has no usable domain entries for a DNS rule-set \
+         [dns-rule-set-empty]"
+    ))
+}
+
+fn unsupported_dns_rule(name: &str, index: usize, kind: &str) -> ConfigError {
+    ConfigError::Unsupported(format!(
+        "rule provider `{name}` entry {} uses {kind}, which cannot be represented safely in a \
+         DNS rule-set [dns-rule-set-unsupported]",
+        index + 1
+    ))
+}
+
 fn load_provider(
     files: &ProviderFiles<'_>,
     name: &str,
     spec: &ProviderSpec,
 ) -> Result<ProviderRules, ConfigError> {
+    if spec.kind == ProxyProviderKind::Inline {
+        let entries = spec.payload.as_deref().unwrap_or_default();
+        let count = validate_entries(name, entries.iter().map(String::as_str))?;
+        return compile_entries(
+            name,
+            spec.behavior,
+            count,
+            entries.iter().map(String::as_str),
+        );
+    }
     if spec.kind == ProxyProviderKind::Http
         && files.is_deferred(crate::ProviderSource::Rule, name, &spec.path)
     {
         return Ok(ProviderRules::Empty);
     }
-    let text = files.read_text("rule provider", name, &spec.path)?;
-    parse_provider(name, &spec.path, spec.format, spec.behavior, &text)
+    let bytes = files.read_bytes("rule provider", name, &spec.path)?;
+    parse_provider(name, &spec.path, spec.format, spec.behavior, &bytes)
 }
 
 fn validate_entries<'a>(
@@ -466,7 +919,14 @@ fn compile_entries<'a>(
         ProviderBehavior::Domain => {
             let mut matcher = DomainMatcher::new();
             for (index, entry) in entries.enumerate() {
-                matcher.push_suffix(normalize_domain(name, index, entry)?);
+                matcher.push_provider_pattern(entry).map_err(|error| {
+                    ConfigError::Invalid(format!(
+                        "rule provider `{name}` entry {} is not a supported domain \
+                         pattern ({}) [rule-provider-pattern]",
+                        index + 1,
+                        provider_pattern_category(&error)
+                    ))
+                })?;
             }
             Ok(ProviderRules::Domain {
                 matcher: Arc::new(matcher.build()),
@@ -500,10 +960,11 @@ pub(crate) fn parse_provider(
     path: &Path,
     format: ProviderFormat,
     behavior: ProviderBehavior,
-    text: &str,
+    data: &[u8],
 ) -> Result<ProviderRules, ConfigError> {
     match format {
         ProviderFormat::Yaml => {
+            let text = provider_text(name, path, data)?;
             let entries = parse_yaml(name, path, text)?;
             let count = validate_entries(name, entries.iter().map(String::as_str))?;
             match behavior {
@@ -513,6 +974,7 @@ pub(crate) fn parse_provider(
             }
         }
         ProviderFormat::Text => {
+            let text = provider_text(name, path, data)?;
             let entries = text
                 .lines()
                 .map(str::trim)
@@ -520,6 +982,86 @@ pub(crate) fn parse_provider(
             let count = validate_entries(name, entries.clone())?;
             compile_entries(name, behavior, count, entries)
         }
+        ProviderFormat::Mrs => parse_mrs(name, path, behavior, data),
+    }
+}
+
+fn provider_text<'a>(name: &str, path: &Path, data: &'a [u8]) -> Result<&'a str, ConfigError> {
+    std::str::from_utf8(data).map_err(|_| {
+        ConfigError::Invalid(format!(
+            "rule provider `{name}` file {} is not valid UTF-8",
+            path.display()
+        ))
+    })
+}
+
+fn parse_mrs(
+    name: &str,
+    path: &Path,
+    behavior: ProviderBehavior,
+    data: &[u8],
+) -> Result<ProviderRules, ConfigError> {
+    let decoded = mrs::decode(data).map_err(|error| {
+        ConfigError::Invalid(format!(
+            "rule provider `{name}` file {} is not a valid MRS rule set \
+             ({error}) [rule-provider-mrs]",
+            path.display()
+        ))
+    })?;
+    match (decoded, behavior) {
+        (mrs::MrsData::Domain { declared, patterns }, ProviderBehavior::Domain) => {
+            validate_entries(name, patterns.iter().map(String::as_str))?;
+            let mut matcher = DomainMatcher::new();
+            for (index, pattern) in patterns.iter().enumerate() {
+                matcher.push_provider_pattern(pattern).map_err(|error| {
+                    ConfigError::Invalid(format!(
+                        "rule provider `{name}` entry {} is not a supported domain \
+                         pattern ({}) [rule-provider-pattern]",
+                        index + 1,
+                        provider_pattern_category(&error)
+                    ))
+                })?;
+            }
+            Ok(ProviderRules::Domain {
+                matcher: Arc::new(matcher.build()),
+                count: declared,
+            })
+        }
+        (mrs::MrsData::IpCidr { declared, prefixes }, ProviderBehavior::IpCidr) => {
+            let mut matcher = IpMatcher::new();
+            for prefix in &prefixes {
+                matcher.push(*prefix);
+            }
+            Ok(ProviderRules::IpCidr {
+                matcher: Arc::new(matcher),
+                count: declared,
+            })
+        }
+        (_, _) => Err(ConfigError::Invalid(format!(
+            "rule provider `{name}` file {} MRS behavior does not match the \
+             configured behavior [rule-provider-mrs]",
+            path.display()
+        ))),
+    }
+}
+
+// The reviewed matcher base grows new error variants; keep a stable category
+// for variants this tree does not name yet. The allow is only needed on bases
+// where every current variant is already covered.
+#[allow(unreachable_patterns)]
+fn provider_pattern_category(error: &xudao_rules::ProviderPatternError) -> &'static str {
+    use xudao_rules::ProviderPatternError;
+    match error {
+        ProviderPatternError::Empty => "empty",
+        ProviderPatternError::TooLong => "too-long",
+        ProviderPatternError::EmptyLabel => "empty-label",
+        ProviderPatternError::InvalidCharacter => "invalid-character",
+        ProviderPatternError::TooManyWildcards => "too-many-wildcards",
+        ProviderPatternError::UnsupportedWildcardPosition => "unsupported-wildcard-position",
+        // Forward-compatible category for newer matcher releases; the exact
+        // variant is intentionally not named so this tree builds on both the
+        // reviewed rules base and its follow-ups.
+        _ => "unsupported",
     }
 }
 
@@ -529,40 +1071,13 @@ fn parse_yaml(name: &str, path: &Path, text: &str) -> Result<Vec<String>, Config
         payload: Vec<String>,
     }
 
-    let document: ProviderDocument = serde_yaml_ng::from_str(text).map_err(|error| {
+    let document: ProviderDocument = crate::yaml::load(text).map_err(|error| {
         ConfigError::Invalid(format!(
-            "rule provider `{name}` failed to parse {}{}",
-            path.display(),
-            crate::error::yaml_location(&error)
+            "rule provider `{name}` failed to parse {}: {error}",
+            path.display()
         ))
     })?;
     Ok(document.payload)
-}
-
-fn normalize_domain<'a>(name: &str, index: usize, entry: &'a str) -> Result<&'a str, ConfigError> {
-    let entry = entry.trim();
-    let entry = entry
-        .strip_prefix("+.")
-        .or_else(|| entry.strip_prefix('.'))
-        .unwrap_or(entry);
-    let entry = entry.trim_end_matches('.');
-    if entry.is_empty() {
-        return Err(ConfigError::Invalid(format!(
-            "rule provider `{name}` entry {} is an empty domain",
-            index + 1
-        )));
-    }
-    if entry.chars().any(|ch| {
-        ch.is_whitespace()
-            || ch.is_control()
-            || matches!(ch, '*' | '?' | '/' | '<' | '>' | '&' | '=' | '\'' | '"')
-    }) {
-        return Err(ConfigError::Unsupported(format!(
-            "rule provider `{name}` entry {} uses an unsupported domain form",
-            index + 1
-        )));
-    }
-    Ok(entry)
 }
 
 #[cfg(test)]
@@ -579,6 +1094,7 @@ mod tests {
             headers: BTreeMap::new(),
             proxy: None,
             path,
+            payload: None,
         }
     }
 
@@ -622,6 +1138,7 @@ mod tests {
                 assert_eq!(target, "REJECT");
                 assert!(matcher.matches("www.example.com"));
                 assert!(matcher.matches("EXAMPLE.ORG"));
+                assert!(!matcher.matches("sub.example.org"));
                 assert!(!matcher.matches("notexample.com"));
             }
             other => panic!("expected compiled domain rule set, got {other:?}"),
@@ -635,14 +1152,17 @@ mod tests {
             Path::new("domains.txt"),
             ProviderFormat::Text,
             ProviderBehavior::Domain,
-            "# comment\r\n\r\n  example.com  \r\nEXAMPLE.com\r\n+.example.org\r\n",
+            b"# comment\r\n\r\n  +.example.com  \r\nEXAMPLE.com\r\n+.example.org\r\nbare.example\r\n",
         )
         .expect("parse provider");
         match rules {
             ProviderRules::Domain { matcher, count } => {
-                assert_eq!(count, 3);
+                assert_eq!(count, 4);
                 assert!(matcher.matches("www.example.com"));
+                assert!(matcher.matches("example.com"));
                 assert!(matcher.matches("sub.example.org"));
+                assert!(matcher.matches("bare.example"));
+                assert!(!matcher.matches("sub.bare.example"));
                 assert!(!matcher.matches("other.invalid"));
             }
             other => panic!("expected compiled domain rules, got {other:?}"),
@@ -656,7 +1176,7 @@ mod tests {
             Path::new("cidrs.txt"),
             ProviderFormat::Text,
             ProviderBehavior::IpCidr,
-            "# comment\n\nnot-a-cidr\n",
+            b"# comment\n\nnot-a-cidr\n",
         )
         .expect_err("invalid CIDR");
         assert!(
@@ -752,6 +1272,7 @@ mod tests {
                     headers,
                     proxy: Some("DIRECT".to_string()),
                     path: PathBuf::from("rules.txt"),
+                    payload: None,
                 },
             )
             .expect("insert");
@@ -771,20 +1292,62 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_and_wildcard_entries() {
+    fn whole_label_wildcards_are_accepted_and_partial_ones_rejected() {
         let mut providers = ProviderSet::default();
         assert!(providers.expand("missing", "DIRECT").is_err());
 
         let directory = tempfile::tempdir().expect("temp dir");
+        let wildcard = directory.path().join("wild.yaml");
+        std::fs::write(&wildcard, "payload:\n  - '*.example.com'\n").expect("write provider");
+        providers
+            .insert(
+                "wild".to_string(),
+                spec(ProviderBehavior::Domain, ProviderFormat::Yaml, wildcard),
+            )
+            .expect("insert");
+        let rules = providers
+            .expand("wild", "DIRECT")
+            .expect("whole-label wildcard");
+        let matcher = match &rules[0] {
+            Rule::RuleSet {
+                matcher: RuleSetMatcher::Domain(matcher),
+                ..
+            } => matcher,
+            other => panic!("expected compiled domain rule set, got {other:?}"),
+        };
+        assert!(matcher.matches("a.example.com"));
+        assert!(!matcher.matches("example.com"));
+        assert!(!matcher.matches("b.a.example.com"));
+
         let path = directory.path().join("bad.yaml");
-        std::fs::write(&path, "payload:\n  - '*.example.com'\n").expect("write provider");
+        std::fs::write(&path, "payload:\n  - 'a*b.example.com'\n").expect("write provider");
         providers
             .insert(
                 "bad".to_string(),
                 spec(ProviderBehavior::Domain, ProviderFormat::Yaml, path),
             )
             .expect("insert");
-        assert!(providers.expand("bad", "DIRECT").is_err());
+        let error = providers
+            .expand("bad", "DIRECT")
+            .expect_err("partial wildcard");
+        assert!(
+            error.to_string().contains("[rule-provider-pattern]"),
+            "{error}"
+        );
+
+        let unsupported = directory.path().join("unsupported.yaml");
+        std::fs::write(&unsupported, "payload:\n  - 'bad/domain.example'\n")
+            .expect("write provider");
+        providers
+            .insert(
+                "unsupported".to_string(),
+                spec(ProviderBehavior::Domain, ProviderFormat::Yaml, unsupported),
+            )
+            .expect("insert");
+        let error = providers
+            .expand("unsupported", "DIRECT")
+            .expect_err("unsupported character");
+        assert!(error.to_string().contains("invalid-character"), "{error}");
     }
 
     #[test]
@@ -819,5 +1382,265 @@ mod tests {
         };
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(providers.metadata()["shared"].rule_count, 1);
+    }
+
+    const MRS_DOMAIN_FORMS: &str = "28b52ffd04009d020014044d525301000701000000420cd0000255c556aaaaaaa8aa1aad00266d6f632e6465786c6c69697066776d662e61752a7873652e2e2b2b61622e2e70616565642e2a06002b03cf1c4827b19a0458c825735ad8466107";
+    const MRS_DOMAIN_EXACT: &str = "28b52ffd0400ed0100b4024d5253010002016000010001ad555555555418676d726f6f632e2e65656c6c70706d6d6161787865652e2b06003333d249b872a326011672c99c164ebc7719";
+    // Generated locally with `mihomo convert-ruleset domain text` over four
+    // synthetic entries: three `+.` suffixes and one exact name.
+    const MRS_CONVERTED_SUBSET: &str = "28b52ffd040025020024034d5253010004e5a000017ad555555544aaaa1f656c706d6178652e6174686d7463706d65616c61627861672e652e2e2b2b2b06003333d249b872a326011672c99c1605d12db5";
+    const MRS_IP: &str = "28b52ffd040055010064014d52530101000200000000ffffc63364ffcb007100ff0700a023c06f2609431186e64415cc181c1c9551d31d";
+
+    fn write_mrs(directory: &Path, name: &str, hex: &str) -> PathBuf {
+        let path = directory.join(name);
+        std::fs::write(&path, hex::decode(hex).expect("fixture hex")).expect("write MRS");
+        path
+    }
+
+    #[test]
+    fn mrs_domain_provider_matches_exact_suffix_and_wildcard() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = write_mrs(directory.path(), "forms.mrs", MRS_DOMAIN_FORMS);
+        let mut providers = ProviderSet::default();
+        providers
+            .insert(
+                "mrs".to_string(),
+                spec(ProviderBehavior::Domain, ProviderFormat::Mrs, path),
+            )
+            .expect("insert");
+        assert_eq!(providers.metadata()["mrs"].format, "mrs");
+        let rules = providers.expand("mrs", "REJECT").expect("expand");
+        let matcher = match &rules[0] {
+            Rule::RuleSet {
+                matcher: RuleSetMatcher::Domain(matcher),
+                ..
+            } => matcher,
+            other => panic!("expected compiled domain rule set, got {other:?}"),
+        };
+        // A bare entry is exact-only (checked on a suffix-free fixture below).
+        // `+.` covers the apex and descendants.
+        assert!(matcher.matches("example.com"));
+        assert!(matcher.matches("sub.example.com"));
+        assert!(matcher.matches("suffix.com"));
+        assert!(matcher.matches("x.suffix.com"));
+        // A `*.` wildcard covers exactly one label.
+        assert!(matcher.matches("a.wild.com"));
+        assert!(!matcher.matches("wild.com"));
+        assert!(!matcher.matches("b.a.wild.com"));
+        assert!(matcher.matches("x.deep.a.example.com"));
+        assert_eq!(providers.metadata()["mrs"].rule_count, 7);
+    }
+
+    #[test]
+    fn mrs_bare_domain_stays_exact_only() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = write_mrs(directory.path(), "exact.mrs", MRS_DOMAIN_EXACT);
+        let mut providers = ProviderSet::default();
+        providers
+            .insert(
+                "exact".to_string(),
+                spec(ProviderBehavior::Domain, ProviderFormat::Mrs, path),
+            )
+            .expect("insert");
+        let rules = providers.expand("exact", "REJECT").expect("expand");
+        let matcher = match &rules[0] {
+            Rule::RuleSet {
+                matcher: RuleSetMatcher::Domain(matcher),
+                ..
+            } => matcher,
+            other => panic!("expected compiled domain rule set, got {other:?}"),
+        };
+        assert!(matcher.matches("example.org"));
+        assert!(!matcher.matches("sub.example.org"));
+        assert!(matcher.matches("example.com"));
+        assert!(matcher.matches("sub.example.com"));
+    }
+
+    #[test]
+    fn mrs_matches_a_converter_subset_fixture() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = write_mrs(directory.path(), "converted.mrs", MRS_CONVERTED_SUBSET);
+        let mut providers = ProviderSet::default();
+        providers
+            .insert(
+                "converted".to_string(),
+                spec(ProviderBehavior::Domain, ProviderFormat::Mrs, path),
+            )
+            .expect("insert");
+        let rules = providers.expand("converted", "REJECT").expect("expand");
+        let matcher = match &rules[0] {
+            Rule::RuleSet {
+                matcher: RuleSetMatcher::Domain(matcher),
+                ..
+            } => matcher,
+            other => panic!("expected compiled domain rule set, got {other:?}"),
+        };
+        assert!(matcher.matches("alpha.example"));
+        assert!(matcher.matches("a.alpha.example"));
+        assert!(matcher.matches("beta.example"));
+        assert!(matcher.matches("exact.example"));
+        assert!(!matcher.matches("x.exact.example"));
+        assert!(!matcher.matches("other.invalid"));
+        assert_eq!(providers.metadata()["converted"].rule_count, 4);
+    }
+
+    #[test]
+    fn mrs_ipcidr_provider_matches_literal_ranges() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = write_mrs(directory.path(), "ip.mrs", MRS_IP);
+        let mut providers = ProviderSet::default();
+        providers
+            .insert(
+                "mrs".to_string(),
+                spec(ProviderBehavior::IpCidr, ProviderFormat::Mrs, path),
+            )
+            .expect("insert");
+        let rules = providers.expand("mrs", "DIRECT").expect("expand");
+        let matcher = match &rules[0] {
+            Rule::RuleSet {
+                matcher: RuleSetMatcher::Ip(matcher),
+                ..
+            } => matcher,
+            other => panic!("expected compiled IP rule set, got {other:?}"),
+        };
+        let inside: std::net::IpAddr = "198.51.100.7".parse().expect("ip");
+        let outside: std::net::IpAddr = "198.51.101.7".parse().expect("ip");
+        assert!(matcher.contains(inside));
+        assert!(matcher.contains("203.0.113.9".parse().expect("ip")));
+        assert!(!matcher.contains(outside));
+        assert_eq!(providers.metadata()["mrs"].rule_count, 2);
+    }
+
+    #[test]
+    fn mrs_rejects_invalid_data_and_behavior_mismatch() {
+        let error = parse_provider(
+            "bad",
+            Path::new("bad.mrs"),
+            ProviderFormat::Mrs,
+            ProviderBehavior::Domain,
+            b"not an MRS file",
+        )
+        .expect_err("invalid MRS");
+        assert!(error.to_string().contains("[rule-provider-mrs]"), "{error}");
+
+        let error = parse_provider(
+            "mismatch",
+            Path::new("forms.mrs"),
+            ProviderFormat::Mrs,
+            ProviderBehavior::IpCidr,
+            &hex::decode(MRS_DOMAIN_FORMS).expect("fixture"),
+        )
+        .expect_err("behavior mismatch");
+        assert!(
+            error.to_string().contains("MRS behavior does not match"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn mrs_rejects_classical_behavior_at_load() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = write_mrs(directory.path(), "forms.mrs", MRS_DOMAIN_FORMS);
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "bad".to_string(),
+            RuleProviderInput {
+                kind: "file".to_string(),
+                behavior: "classical".to_string(),
+                path: Some(path.display().to_string()),
+                url: None,
+                interval: None,
+                format: Some("mrs".to_string()),
+                header: BTreeMap::new(),
+                proxy: None,
+                payload: None,
+                extra: BTreeMap::new(),
+            },
+        );
+        let mut files = ProviderFiles::load(None);
+        let mut warnings = Vec::new();
+        let error = match ProviderSet::load(entries, None, &mut files, &mut warnings) {
+            Ok(_) => panic!("classical mrs must be rejected"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("[rule-provider-format]"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn inline_payload_accepts_only_strings_and_numbers() {
+        fn inline(payload: &str) -> RuleProviderInput {
+            RuleProviderInput {
+                kind: "inline".to_string(),
+                behavior: "domain".to_string(),
+                path: None,
+                url: None,
+                interval: None,
+                format: None,
+                header: BTreeMap::new(),
+                proxy: None,
+                payload: Some(serde_yaml_ng::from_str(payload).expect("yaml payload")),
+                extra: BTreeMap::new(),
+            }
+        }
+
+        let mut files = ProviderFiles::load(None);
+        let mut providers = ProviderSet::load(
+            BTreeMap::from([("set".to_string(), inline("['example.com', 123, !!int 42]"))]),
+            None,
+            &mut files,
+            &mut Vec::new(),
+        )
+        .expect("string and numeric payload");
+        assert_eq!(
+            providers
+                .expand_with_files(&files, "set", "DIRECT")
+                .expect("expand")
+                .len(),
+            1
+        );
+
+        for (payload, kind) in [
+            ("[true]", "boolean"),
+            ("[null]", "null"),
+            ("[{a: b}]", "mapping"),
+        ] {
+            let mut files = ProviderFiles::load(None);
+            let error = match ProviderSet::load(
+                BTreeMap::from([("set".to_string(), inline(payload))]),
+                None,
+                &mut files,
+                &mut Vec::new(),
+            ) {
+                Ok(_) => panic!("invalid scalar was accepted"),
+                Err(error) => error,
+            };
+            assert!(
+                error.to_string().contains("must be a string or number"),
+                "{error}"
+            );
+            assert!(error.to_string().contains(kind), "{error}");
+        }
+    }
+
+    #[test]
+    fn bounds_fake_filter_rule_set_expansion_before_pushing() {
+        let mut dns = DnsConfig {
+            fake_ip_filter: vec![format!(
+                "rule-set:{}",
+                vec!["same"; MAX_DNS_RULE_SET_REFERENCES + 1].join(",")
+            )],
+            ..DnsConfig::default()
+        };
+        let mut providers = ProviderSet::default();
+        let files = ProviderFiles::load(None);
+        let error = resolve_dns_rule_sets(&mut dns, &mut providers, &files, &mut Vec::new())
+            .expect_err("reference expansion limit");
+        assert!(
+            error.to_string().contains("[dns-rule-set-limit]"),
+            "{error}"
+        );
     }
 }

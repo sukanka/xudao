@@ -127,6 +127,48 @@ async fn malformed_control_and_mismatched_reply_sources_fail_before_payload() {
     }
 }
 
+#[tokio::test]
+async fn only_the_known_terminal_peer_error_is_typed() {
+    let peer = "192.0.2.9:443".parse().unwrap();
+    // A complete terminal refusal on session zero is the one typed peer error.
+    let typed = xudp::read_metadata(&mut &b"\x00\x04\x00\x00\x03\x02"[..], peer)
+        .await
+        .unwrap_err();
+    assert!(matches!(&typed, ProxyError::XudpPeerError));
+    assert_eq!(
+        typed.to_string(),
+        "protocol error: XUDP peer reported an error [vless-xudp-closed]"
+    );
+    // Clean END, mixed flags, extra metadata and nonzero sessions keep the
+    // prior neutral protocol text.
+    for (wire, expected) in [
+        (
+            &b"\x00\x04\x00\x00\x03\x00"[..],
+            "protocol error: XUDP peer ended the session [vless-xudp-closed]",
+        ),
+        (
+            &b"\x00\x04\x00\x00\x02\x02"[..],
+            "protocol error: XUDP peer reported an error [vless-xudp-closed]",
+        ),
+        (
+            &b"\x00\x04\x00\x00\x03\x03"[..],
+            "protocol error: XUDP peer reported an error [vless-xudp-closed]",
+        ),
+        (
+            &b"\x00\x05\x00\x00\x03\x02\x00"[..],
+            "protocol error: XUDP peer reported an error [vless-xudp-closed]",
+        ),
+        (
+            &b"\x00\x04\x00\x01\x03\x02"[..],
+            "protocol error: unexpected XUDP session ID [vless-xudp-frame]",
+        ),
+    ] {
+        let error = xudp::read_metadata(&mut &wire[..], peer).await.unwrap_err();
+        assert!(matches!(&error, ProxyError::Protocol(_)), "{wire:?}");
+        assert_eq!(error.to_string(), expected, "{wire:?}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn incomplete_writes_cannot_be_retried_on_the_same_stream() {
     let (stream, _peer) = tokio::io::duplex(4);

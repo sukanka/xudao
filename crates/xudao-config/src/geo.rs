@@ -13,6 +13,10 @@ use xudao_rules::{DomainMatcher, IpMatcher, Rule};
 use crate::error::ConfigError;
 use crate::{Config, DnsConfig};
 
+mod asn;
+
+pub(crate) use asn::{expand_asn_rules, has_unexpanded_asn};
+
 pub const MAX_GEO_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_GEOSITE_DOMAINS: usize = 200_000;
 

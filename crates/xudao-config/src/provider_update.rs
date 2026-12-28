@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use xudao_common::subscription::{ProviderDownload, SubscriptionInfo};
 use xudao_rules::Rule;
 
-use crate::provider_files::{CACHE_PUBLICATION, ObservedProviders};
+use crate::provider_files::{CACHE_PUBLICATION, ObservedProviders, cache_conflicts_with_input};
 use crate::providers::{ProviderBehavior, ProviderFormat, parse_provider};
 use crate::refresh::store_provider_cache;
 use crate::subscription_cache::SubscriptionCache;
@@ -90,6 +90,9 @@ pub(crate) struct ProviderInputs {
     subscriptions: BTreeMap<String, Arc<SubscriptionSlot>>,
     uses: Vec<RuleSetUse>,
     shared_paths: BTreeSet<PathBuf>,
+    sub_rule_rules: usize,
+    sub_rule_bytes: usize,
+    dns_uses: BTreeSet<String>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -109,6 +112,12 @@ struct RuleSetUse {
     name: String,
     target: String,
     range: Range<usize>,
+    no_resolve: bool,
+    guard: Option<Rule>,
+    guard_bytes: usize,
+    entry_bytes: usize,
+    budget_units: usize,
+    compiled_guard: Option<Rule>,
 }
 
 impl ProviderInputs {
@@ -117,13 +126,10 @@ impl ProviderInputs {
     }
 
     pub(crate) fn validate(&self, config: &Config) -> Result<(), ConfigError> {
+        let implicit_global = crate::load::implicit_global_available(config);
         for binding in &self.uses {
             if binding.range.is_empty()
-                && config.resolve_outbound(&binding.target).is_none()
-                && !config
-                    .groups
-                    .keys()
-                    .any(|name| name.eq_ignore_ascii_case(&binding.target))
+                && !crate::load::is_rule_route_target(config, &binding.target, implicit_global)
             {
                 return Err(ConfigError::Invalid(format!(
                     "RULE-SET `{}` targets unknown outbound or group `{}`",
@@ -147,8 +153,16 @@ impl ProviderInputs {
         let paths = config
             .proxy_providers
             .values()
+            // Inline payloads have no origin and never join a shared-path check.
+            .filter(|p| p.kind != ProxyProviderKind::Inline)
             .map(|p| &p.path)
-            .chain(config.rule_provider_caches.values().map(|p| &p.path));
+            .chain(
+                config
+                    .rule_provider_caches
+                    .values()
+                    .filter(|p| p.kind != ProxyProviderKind::Inline)
+                    .map(|p| &p.path),
+            );
         let mut seen = BTreeMap::new();
         for path in paths {
             // Private paths are absolute, component-checked and symlink-free.
@@ -172,11 +186,54 @@ impl ProviderInputs {
     }
 
     pub(crate) fn record_use(&mut self, name: &str, target: &str, start: usize, len: usize) {
+        self.record_guarded_use(name, target, start, len, false, None);
+    }
+
+    pub(crate) fn record_dns_use(&mut self, name: &str) {
+        self.dns_uses.insert(name.to_string());
+    }
+
+    pub(crate) fn record_guarded_use(
+        &mut self,
+        name: &str,
+        target: &str,
+        start: usize,
+        len: usize,
+        no_resolve: bool,
+        guard: Option<Rule>,
+    ) -> usize {
+        let index = self.uses.len();
         self.uses.push(RuleSetUse {
             name: name.to_owned(),
             target: target.to_owned(),
             range: start..start + len,
+            no_resolve,
+            guard,
+            guard_bytes: 0,
+            entry_bytes: 0,
+            budget_units: 1,
+            compiled_guard: None,
         });
+        index
+    }
+
+    pub(crate) fn record_guarded_budget(
+        &mut self,
+        index: usize,
+        guard_bytes: usize,
+        entry_bytes: usize,
+        budget_units: usize,
+    ) {
+        if let Some(use_entry) = self.uses.get_mut(index) {
+            use_entry.guard_bytes = guard_bytes;
+            use_entry.entry_bytes = entry_bytes;
+            use_entry.budget_units = budget_units;
+        }
+    }
+
+    pub(crate) fn account_sub_rules(&mut self, rules: usize, bytes: usize) {
+        self.sub_rule_rules = self.sub_rule_rules.saturating_add(rules);
+        self.sub_rule_bytes = self.sub_rule_bytes.saturating_add(bytes);
     }
 
     /// Only the first registration downloads a missing path. Other filters can
@@ -242,6 +299,7 @@ pub struct PreparedProviderUpdate {
     download: Option<ProviderDownload>,
     subscription: Option<SubscriptionCommit>,
     observed: ObservedProviders,
+    input_paths: Option<Arc<[PathBuf]>>,
 }
 
 /// Staged metadata committed only after the cache write succeeds. A changed
@@ -275,6 +333,24 @@ impl PreparedProviderUpdate {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.observed.verify().map_err(|_| conflict())?;
+        if let Some(inputs) = &self.input_paths {
+            match cache_conflicts_with_input(&self.path, inputs) {
+                Ok(true) => {
+                    return Err(ProviderRefreshError::new(
+                        "provider-cache-path",
+                        "HTTP provider cache would overwrite a configuration file",
+                    ));
+                }
+                Ok(false) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    return Err(ProviderRefreshError::new(
+                        "provider-cache-path",
+                        "cannot resolve HTTP provider cache path",
+                    ));
+                }
+            }
+        }
         let cache = match &self.download {
             Some(download) => store_provider_cache("provider", "", &self.path, &download.body)?,
             None => ProviderCacheStatus::Unchanged,
@@ -340,6 +416,12 @@ impl Config {
                 .map(|p| (p.kind, &p.path)),
         }
         .ok_or_else(|| ProviderRefreshError::new("provider-not-found", "unknown provider"))?;
+        if kind == ProxyProviderKind::Inline {
+            return Err(ProviderRefreshError::new(
+                "provider-not-refreshable",
+                "inline providers have no refresh source",
+            ));
+        }
         let original = self.provider_source.as_deref().ok_or_else(|| {
             ProviderRefreshError::new(
                 "provider-validation-source-required",
@@ -451,6 +533,19 @@ impl Config {
             // The running snapshot already owns its listener topology. An embedder
             // can normalize a desktop source before starting the engine as well.
             let embedded = next.private.is_some() || self.inbounds.is_empty();
+            // A rule target named GLOBAL must not switch between an explicit
+            // leaf and the synthesized selector during a provider update.
+            let global_target = config.rules.iter().any(|rule| rule.target() == "GLOBAL")
+                || next
+                    .inputs
+                    .uses
+                    .iter()
+                    .any(|binding| binding.target == "GLOBAL");
+            if global_target
+                && crate::load::explicit_global(self) != crate::load::explicit_global(&config)
+            {
+                return Err(invalid());
+            }
             next.inputs.validate(&config).map_err(|_| invalid())?;
             next.inputs.digests.insert(path.clone(), digest);
             config.provider_source = Some(Arc::new(next));
@@ -478,6 +573,7 @@ impl Config {
             }),
             subscription,
             observed,
+            input_paths: original.cache_exclusions(),
         })
     }
 
@@ -527,8 +623,36 @@ impl crate::ProviderConfigSource {
             path,
             ProviderFormat::parse(&metadata.format).ok_or_else(invalid)?,
             ProviderBehavior::parse(&metadata.behavior).ok_or_else(invalid)?,
-            std::str::from_utf8(bytes).map_err(|_| invalid())?,
+            bytes,
         )?;
+        let dns_used = self.inputs.dns_uses.contains(name);
+        let dns_matcher = if dns_used {
+            Some(provider.domain_matcher(name, warnings)?)
+        } else {
+            None
+        };
+        let new_len = provider.emitted_len();
+        let new_units = new_len.max(1);
+        let mut rules_total = self.inputs.sub_rule_rules;
+        let mut bytes_total = self.inputs.sub_rule_bytes;
+        for binding in &self.inputs.uses {
+            if binding.name == name && binding.guard.is_some() {
+                let per_entry = binding.guard_bytes.saturating_add(binding.entry_bytes);
+                rules_total = rules_total
+                    .saturating_sub(binding.budget_units)
+                    .saturating_add(new_units);
+                bytes_total = bytes_total
+                    .saturating_sub(binding.budget_units.saturating_mul(per_entry))
+                    .saturating_add(new_units.saturating_mul(per_entry));
+            }
+        }
+        if rules_total > crate::mihomo::MAX_SUB_RULE_RULES
+            || bytes_total as u64 > crate::MAX_CONFIG_BYTES
+        {
+            return Err(ConfigError::Invalid(
+                "guarded RULE-SET update exceeds the sub-rule rule or byte limit".into(),
+            ));
+        }
         let mut rules = Vec::with_capacity(active.len());
         let mut cursor = 0;
         let mut used = false;
@@ -541,7 +665,32 @@ impl crate::ProviderConfigSource {
             let start = rules.len();
             if binding.name == name {
                 used = true;
-                rules.extend(provider.expand(name, &binding.target)?);
+                let mut expanded =
+                    provider.expand_with(name, &binding.target, binding.no_resolve)?;
+                if binding.guard.is_some() {
+                    let active_guard = (!binding.range.is_empty())
+                        .then(|| active.get(binding.range.start))
+                        .flatten()
+                        .and_then(|rule| match rule {
+                            Rule::And { rules, .. } => rules.first().cloned(),
+                            _ => None,
+                        });
+                    let guard = active_guard
+                        .or_else(|| binding.compiled_guard.clone())
+                        .or_else(|| binding.guard.clone());
+                    if let Some(guard) = guard {
+                        binding.compiled_guard = Some(guard.clone());
+                        expanded = expanded
+                            .into_iter()
+                            .map(|rule| Rule::And {
+                                rules: vec![guard.clone(), rule],
+                                target: binding.target.clone(),
+                            })
+                            .collect();
+                    }
+                }
+                binding.budget_units = new_units;
+                rules.extend(expanded);
             } else {
                 rules.extend_from_slice(active.get(binding.range.clone()).ok_or_else(invalid)?);
             }
@@ -549,11 +698,26 @@ impl crate::ProviderConfigSource {
             binding.range = start..rules.len();
         }
         rules.extend_from_slice(active.get(cursor..).ok_or_else(invalid)?);
+        let routing_used = used;
+        let used = routing_used || dns_used;
         if !used {
             provider.validate_unused(name)?;
         }
+        if routing_used {
+            self.inputs.sub_rule_rules = rules_total;
+            self.inputs.sub_rule_bytes = bytes_total;
+        }
         metadata.rule_count = if used { provider.len() } else { 0 };
         config.rules = rules;
+        if let Some(matcher) = dns_matcher {
+            config.dns_rule_sets.insert(name.to_string(), matcher);
+        }
+        if crate::geo::has_unexpanded_asn(&config.rules) {
+            return Err(ConfigError::Unsupported(
+                "a provider update introduced IP-ASN rules; reload with a local ASN database"
+                    .to_string(),
+            ));
+        }
         self.expand_geo(config, warnings)
     }
 }
@@ -637,6 +801,147 @@ rules: ['RULE-SET,feed,REJECT', 'MATCH,DIRECT']
     }
 
     #[test]
+    fn guarded_rule_set_update_preserves_order_guard_and_no_resolve() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = dir.path().join("ips.yaml");
+        fs::write(&provider, "payload:\n  - 10.0.0.0/8\n").unwrap();
+        let profile = dir.path().join("profile.yaml");
+        fs::write(
+            &profile,
+            "mixed-port: 7890\nrule-providers:\n  private: {type: file, behavior: ipcidr, path: ips.yaml}\nsub-rules:\n  web:\n    - RULE-SET,private,DIRECT,no-resolve\n    - DOMAIN,example.com,REJECT\nrules:\n  - SUB-RULE,(DST-PORT,443),web\n  - MATCH,DIRECT\n",
+        )
+        .unwrap();
+        let mut config = crate::load_from_path(&profile).unwrap().config;
+        let rules = std::mem::take(&mut config.rules);
+        fs::write(&provider, "payload:\n  - 203.0.113.0/24\n").unwrap();
+        let mut update = config
+            .prepare_provider_update(&rules, ProviderSource::Rule, "private", None)
+            .expect("stage guarded update");
+        let updated = update.config.take().expect("changed candidate");
+        update.publish(|| {}).expect("publish guarded update");
+        assert_eq!(updated.rules.len(), 3);
+        match &updated.rules[0] {
+            Rule::And { rules, target } => {
+                assert_eq!(target, "DIRECT");
+                assert!(matches!(&rules[0], Rule::DstPort { value: 443, .. }));
+                match &rules[1] {
+                    Rule::RuleSet {
+                        matcher: xudao_rules::RuleSetMatcher::Ip(matcher),
+                        ..
+                    } => {
+                        assert!(matcher.contains("203.0.113.1".parse().unwrap()));
+                        assert!(!matcher.contains("10.1.2.3".parse().unwrap()));
+                    }
+                    other => panic!("expected refreshed IP set, got {other:?}"),
+                }
+                assert!(rules[1].no_resolve());
+            }
+            other => panic!("expected preserved guard, got {other:?}"),
+        }
+        assert!(matches!(&updated.rules[1], Rule::And { target, .. } if target == "REJECT"));
+        assert_eq!(
+            fs::read_to_string(&provider).unwrap(),
+            "payload:\n  - 203.0.113.0/24\n"
+        );
+    }
+
+    #[test]
+    fn deferred_guarded_classical_alternating_updates_keep_own_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("remote.yaml");
+        fs::write(&remote, "payload: []\n").unwrap();
+        let profile = dir.path().join("profile.yaml");
+        fs::write(
+            &profile,
+            "mixed-port: 7890\nrule-providers:\n  remote: {type: file, behavior: classical, path: remote.yaml}\nsub-rules:\n  a:\n    - RULE-SET,remote,REJECT,no-resolve\n  b:\n    - DOMAIN,other.test,DIRECT\nrules:\n  - SUB-RULE,(DST-PORT,443),a\n  - SUB-RULE,(DST-PORT,80),b\n  - MATCH,DIRECT\n",
+        )
+        .unwrap();
+        let mut config = crate::load_from_path(&profile).unwrap().config;
+        for body in [
+            "payload:\n  - DOMAIN,hit.test\n",
+            "payload: []\n",
+            "payload:\n  - DOMAIN,hit.test\n",
+        ] {
+            fs::write(&remote, body).unwrap();
+            let rules = config.rules.clone();
+            let mut update = config
+                .prepare_provider_update(&rules, ProviderSource::Rule, "remote", None)
+                .expect("stage deferred guarded update");
+            let updated = update.config.take().unwrap_or_else(|| config.clone());
+            update
+                .publish(|| {})
+                .expect("publish deferred guarded update");
+            config = updated;
+            let hit = config.rules.iter().find(|rule| matches!(rule, Rule::And { rules, .. } if matches!(&rules[1], Rule::Domain { value, .. } if value == "hit.test")));
+            if body.contains("hit.test") {
+                match hit.expect("guarded hit rule") {
+                    Rule::And { rules, target } => {
+                        assert_eq!(target, "REJECT");
+                        assert!(matches!(&rules[0], Rule::DstPort { value: 443, .. }));
+                    }
+                    other => panic!("expected guarded rule, got {other:?}"),
+                }
+            }
+            assert!(config.rules.iter().any(|rule| matches!(rule, Rule::And { rules, target } if target == "DIRECT" && matches!(&rules[0], Rule::DstPort { value: 80, .. }))));
+        }
+    }
+
+    #[test]
+    fn invalid_mrs_rule_update_keeps_the_old_snapshot() {
+        const MRS_DOMAIN_EXACT: &str = "28b52ffd0400ed0100b4024d5253010002016000010001ad555555555418676d726f6f632e2e65656c6c70706d6d6161787865652e2b06003333d249b872a326011672c99c164ebc7719";
+        const MRS_DOMAIN_FORMS: &str = "28b52ffd04009d020014044d525301000701000000420cd0000255c556aaaaaaa8aa1aad00266d6f632e6465786c6c69697066776d662e61752a7873652e2e2b2b61622e2e70616565642e2a06002b03cf1c4827b19a0458c825735ad8466107";
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile.yaml");
+        let cache = dir.path().join("rules.mrs");
+        let cached = hex::decode(MRS_DOMAIN_EXACT).unwrap();
+        fs::write(&cache, &cached).unwrap();
+        fs::write(
+            &profile,
+            r#"
+mixed-port: 7890
+rule-providers:
+  feed: {type: http, path: rules.mrs, url: 'https://rules.invalid/secret', behavior: domain, format: mrs}
+rules: ['RULE-SET,feed,REJECT', 'MATCH,DIRECT']
+"#,
+        )
+        .unwrap();
+        let active = prepare_daemon_config(&profile, dir.path(), None, &|_, _| {
+            Err(ConfigError::DeferredGeoDownload("fetch-transport"))
+        })
+        .unwrap()
+        .publish()
+        .unwrap()
+        .config;
+        let prepare = |body: Vec<u8>| {
+            active.prepare_provider_update(&active.rules, ProviderSource::Rule, "feed", Some(body))
+        };
+        let update_candidate =
+            |body: Vec<u8>| prepare(body).and_then(|prepared| prepared.publish(|| {}));
+        let error = prepare(b"not an MRS rule set".to_vec())
+            .and_then(|update| update.publish(|| {}))
+            .unwrap_err();
+        assert_eq!(error.code(), "provider-candidate-invalid");
+        assert_eq!(fs::read(&cache).unwrap(), cached);
+        assert_eq!(active.rule_providers["feed"].rule_count, 2);
+
+        let error = update_candidate(Vec::new()).unwrap_err();
+        assert_eq!(error.code(), "provider-candidate-invalid");
+        assert_eq!(fs::read(&cache).unwrap(), cached);
+        let truncated = cached[..cached.len() - 5].to_vec();
+        let error = update_candidate(truncated).unwrap_err();
+        assert_eq!(error.code(), "provider-candidate-invalid");
+        assert_eq!(fs::read(&cache).unwrap(), cached);
+
+        let changed = hex::decode(MRS_DOMAIN_FORMS).unwrap();
+        let prepared = prepare(changed.clone()).expect("valid MRS update");
+        let rebuilt = prepared.config.as_ref().expect("rebuilt snapshot");
+        assert_eq!(rebuilt.rule_providers["feed"].rule_count, 7);
+        assert_eq!(rebuilt.rule_providers["feed"].format, "mrs");
+        prepared.publish(|| {}).expect("publish MRS update");
+        assert_eq!(fs::read(&cache).unwrap(), changed);
+    }
+
+    #[test]
     fn file_provider_updates_preserve_adaptive_quic() {
         let dir = tempfile::tempdir().unwrap();
         let profile = dir.path().join("profile.yaml");
@@ -669,5 +974,51 @@ rules: ['RULE-SET,feed,REJECT', 'MATCH,DIRECT']
             .config
             .expect("a changed provider body rebuilds the snapshot");
         assert!(rebuilt.adaptive_quic);
+    }
+
+    #[test]
+    fn dns_only_rule_provider_updates_refresh_or_roll_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = dir.path().join("names.yaml");
+        let profile = dir.path().join("profile.yaml");
+        fs::write(&provider, "payload:\n  - '+.old.test'\n").unwrap();
+        fs::write(
+            &profile,
+            r#"
+mixed-port: 7890
+rule-providers:
+  names: {type: file, behavior: domain, path: names.yaml}
+dns:
+  enable: true
+  listen: 127.0.0.1:1053
+  nameserver: [1.1.1.1]
+  fake-ip-filter: ['rule-set:names']
+rules: ['MATCH,DIRECT']
+"#,
+        )
+        .unwrap();
+        let config = crate::load_from_path(&profile)
+            .expect("DNS-only provider")
+            .config;
+        assert!(config.dns_rule_sets["names"].matches("a.old.test"));
+
+        fs::write(&provider, "payload:\n  - '+.new.test'\n").unwrap();
+        let mut update = config
+            .prepare_provider_update(&config.rules, ProviderSource::Rule, "names", None)
+            .expect("DNS-only update");
+        let next = update.config.take().expect("changed DNS provider");
+        assert!(next.dns_rule_sets["names"].matches("a.new.test"));
+        assert!(!next.dns_rule_sets["names"].matches("a.old.test"));
+        assert_eq!(next.rules, config.rules);
+
+        for body in ["payload: [", "payload: []\n"] {
+            fs::write(&provider, body).unwrap();
+            let error = config
+                .prepare_provider_update(&config.rules, ProviderSource::Rule, "names", None)
+                .err()
+                .expect("invalid DNS-only update");
+            assert_eq!(error.code(), "provider-candidate-invalid", "{body}");
+            assert!(config.dns_rule_sets["names"].matches("a.old.test"));
+        }
     }
 }

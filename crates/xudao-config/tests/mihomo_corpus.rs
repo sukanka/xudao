@@ -1176,6 +1176,8 @@ fn quic_sniffing_fixture() {
     let config = &loaded.config;
 
     assert!(config.sniffer.enable);
+    assert!(config.sniffer.parse_pure_ip);
+    assert!(config.sniffer.override_destination);
     assert_eq!(
         config.sniffer.protocols[&SnifferProtocol::Http],
         vec![xudao_config::PortRange::new(80, 80).expect("port")]

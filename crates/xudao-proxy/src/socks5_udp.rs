@@ -20,7 +20,7 @@ use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use crate::address::{decode_socks_addr, encode_socks_addr};
 use crate::error::{ProxyError, Result};
@@ -80,6 +80,11 @@ enum RelayCommand {
         key: ClientKey,
         datagrams: mpsc::Sender<ClientDatagram>,
         registered: oneshot::Sender<()>,
+    },
+    /// Replace a wildcard key with the first admitted client endpoint.
+    Pin {
+        id: u64,
+        address: SocketAddr,
     },
     Unregister {
         id: u64,
@@ -169,6 +174,13 @@ impl Relay {
                 })) => self.register(id, key, datagrams, registered),
                 RelayEvent::Command(Some(RelayCommand::Unregister { id })) => {
                     self.unregister(id);
+                }
+                RelayEvent::Command(Some(RelayCommand::Pin { id, address })) => {
+                    if let Some(entry) = self.entries.get_mut(&id)
+                        && matches!(entry.key, ClientKey::AnyPort(_))
+                    {
+                        entry.key = ClientKey::Exact(address);
+                    }
                 }
                 RelayEvent::Command(None) => return Ok(()),
                 RelayEvent::ReapClosed => {
@@ -303,6 +315,16 @@ impl RelayHandle {
         Arc::clone(&self.socket)
     }
 
+    /// Promote a port-less registration to the first admitted client endpoint.
+    ///
+    /// Returns false only when the bounded command queue is full; the caller
+    /// retries on the next admitted datagram.
+    fn pin(&self, id: u64, address: SocketAddr) -> bool {
+        self.commands
+            .try_send(RelayCommand::Pin { id, address })
+            .is_ok()
+    }
+
     fn next_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
@@ -329,6 +351,7 @@ impl RelayHandle {
             relay: self,
             id,
             datagrams: receiver,
+            pin_endpoint: false,
         };
         timeout(RELAY_COMMAND_TIMEOUT, ack)
             .await
@@ -347,6 +370,7 @@ impl RelayHandle {
         source: IpAddr,
         port: u16,
         local: Option<SocketAddr>,
+        protected: bool,
     ) -> Result<Registration> {
         // Only trust the declared port. The IP must belong to the TCP peer.
         let key = if port == 0 {
@@ -354,13 +378,19 @@ impl RelayHandle {
         } else {
             ClientKey::Exact(SocketAddr::new(source, port))
         };
-        let registration = match self.register(key).await {
+        let mut registration = match self.register(key).await {
             Ok(registration) => registration,
             Err(error) => {
                 write_reply_code(control, 0x01).await;
                 return Err(error);
             }
         };
+        // A protected port-less association follows RFC 1928's destination
+        // convention, so it follows only the first valid admitted client UDP
+        // endpoint instead of every host port that shares the IP. The relay
+        // key is promoted to that exact source; this is source registration,
+        // not a stronger UDP identity claim.
+        registration.pin_endpoint = protected && port == 0;
         let mut bound = registration.relay.local_addr();
         if bound.ip().is_unspecified()
             && let Some(local) = local
@@ -423,6 +453,7 @@ pub(crate) struct Registration {
     relay: RelayHandle,
     id: u64,
     datagrams: mpsc::Receiver<ClientDatagram>,
+    pin_endpoint: bool,
 }
 
 impl Registration {
@@ -433,7 +464,10 @@ impl Registration {
         handler: Arc<dyn TrafficHandler>,
         idle: Duration,
     ) -> Result<()> {
-        Association::new(control, meta, self.relay.socket(), handler, idle)
+        let id = self.id;
+        let relay = self.relay.clone();
+        let pin_endpoint = self.pin_endpoint;
+        Association::new(relay, control, meta, handler, idle, id, pin_endpoint)
             .run(&mut self.datagrams)
             .await
     }
@@ -497,6 +531,8 @@ enum AssociationLoopEvent {
 }
 
 struct Association {
+    relay: RelayHandle,
+    id: u64,
     control: TcpStream,
     handler: Arc<dyn TrafficHandler>,
     socket: Arc<UdpSocket>,
@@ -506,18 +542,29 @@ struct Association {
     flows: FlowTable,
     next_flow_id: u64,
     idle: Duration,
+    idle_deadline: Instant,
+    /// Protected port-less associations follow only the first valid admitted
+    /// client endpoint; the relay key is promoted to that exact source.
+    pin_endpoint: bool,
+    pinned_endpoint: Option<SocketAddr>,
+    promoted: bool,
 }
 
 impl Association {
     fn new(
+        relay: RelayHandle,
         control: TcpStream,
         meta: ConnectionMeta,
-        socket: Arc<UdpSocket>,
         handler: Arc<dyn TrafficHandler>,
         idle: Duration,
+        id: u64,
+        pin_endpoint: bool,
     ) -> Self {
+        let socket = relay.socket();
         let (events_tx, events_rx) = mpsc::channel(ASSOCIATION_EVENT_CAPACITY);
         Self {
+            relay,
+            id,
             control,
             handler,
             socket,
@@ -527,13 +574,17 @@ impl Association {
             flows: FlowTable::default(),
             next_flow_id: 1,
             idle,
+            idle_deadline: Instant::now() + idle,
+            pin_endpoint,
+            pinned_endpoint: None,
+            promoted: false,
         }
     }
 
     async fn run(mut self, datagrams: &mut mpsc::Receiver<ClientDatagram>) -> Result<()> {
         let mut control_buffer = [0u8; 1];
         loop {
-            let idle_timer = sleep(self.idle);
+            let idle_timer = sleep_until(self.idle_deadline);
             tokio::pin!(idle_timer);
             let event = {
                 let datagram = datagrams.recv();
@@ -552,18 +603,20 @@ impl Association {
 
             match event {
                 AssociationLoopEvent::Datagram(Some(datagram)) => {
-                    self.handle_datagram(datagram);
+                    if self.handle_datagram(datagram) {
+                        self.touch();
+                    }
                 }
                 AssociationLoopEvent::Datagram(None) => {
                     return Ok(());
                 }
-                AssociationLoopEvent::Event(Some(AssociationEvent::Activity)) => {}
+                AssociationLoopEvent::Event(Some(AssociationEvent::Activity)) => self.touch(),
                 AssociationLoopEvent::Event(Some(AssociationEvent::Closed(id))) => {
                     self.flows.remove_by_id(id);
                 }
                 AssociationLoopEvent::Event(None) => {}
                 AssociationLoopEvent::Control(Ok(0)) => return Ok(()),
-                AssociationLoopEvent::Control(Ok(_)) => {}
+                AssociationLoopEvent::Control(Ok(_)) => self.touch(),
                 AssociationLoopEvent::Control(Err(error)) => {
                     return Err(ProxyError::Io(error));
                 }
@@ -577,7 +630,25 @@ impl Association {
         }
     }
 
-    fn handle_datagram(&mut self, datagram: ClientDatagram) {
+    fn touch(&mut self) {
+        self.idle_deadline = Instant::now() + self.idle;
+    }
+
+    /// Forward one client datagram, returning whether it was admitted.
+    ///
+    /// Only an admitted datagram may claim the protected endpoint or extend
+    /// the association deadline; malformed and dropped traffic does neither.
+    fn handle_datagram(&mut self, datagram: ClientDatagram) -> bool {
+        if self.pin_endpoint
+            && let Some(pinned) = self.pinned_endpoint
+            && pinned != datagram.source
+        {
+            tracing::debug!(
+                source = %datagram.source,
+                "dropping SOCKS5 UDP datagram from a different client endpoint"
+            );
+            return false;
+        }
         let (target, payload) = match parse_datagram(&datagram.payload) {
             Ok(parsed) => parsed,
             Err(error) => {
@@ -586,7 +657,7 @@ impl Association {
                     source = %datagram.source,
                     "dropping malformed SOCKS5 UDP datagram"
                 );
-                return;
+                return false;
             }
         };
         let key = (target.clone(), datagram.source);
@@ -594,14 +665,17 @@ impl Association {
         let mut discard = false;
         if let Some(entry) = self.flows.get(&key) {
             match entry.packets.try_send(payload.to_vec()) {
-                Ok(()) => return,
+                Ok(()) => {
+                    self.admit(datagram.source);
+                    return true;
+                }
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     tracing::debug!(
                         target = %key.0,
                         client = %datagram.source,
                         "SOCKS5 UDP flow queue is full; dropping datagram"
                     );
-                    return;
+                    return false;
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => discard = true,
             }
@@ -619,19 +693,39 @@ impl Association {
                     max = MAX_UDP_FLOWS_PER_ASSOCIATION,
                     "SOCKS5 UDP association flow limit reached; dropping datagram"
                 );
-                return;
+                return false;
             }
         }
 
         let entry = self.spawn_flow(target, datagram.source);
-        if let Err(error) = entry.packets.try_send(payload.to_vec()) {
-            tracing::debug!(
-                %error,
-                client = %datagram.source,
-                "failed to queue the first SOCKS5 UDP datagram for a new flow"
-            );
+        let admitted = match entry.packets.try_send(payload.to_vec()) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    client = %datagram.source,
+                    "failed to queue the first SOCKS5 UDP datagram for a new flow"
+                );
+                false
+            }
+        };
+        if admitted {
+            self.admit(datagram.source);
         }
         self.flows.insert(key, entry);
+        admitted
+    }
+
+    fn admit(&mut self, source: SocketAddr) {
+        if !self.pin_endpoint {
+            return;
+        }
+        if self.pinned_endpoint.is_none() {
+            self.pinned_endpoint = Some(source);
+        }
+        if !self.promoted {
+            self.promoted = self.relay.pin(self.id, source);
+        }
     }
 
     fn spawn_flow(&mut self, target: Target, client: SocketAddr) -> FlowEntry {

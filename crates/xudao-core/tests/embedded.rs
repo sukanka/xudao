@@ -432,6 +432,64 @@ rules: ['RULE-SET,local,REJECT', 'MATCH,DIRECT']
 }
 
 #[tokio::test]
+async fn embedded_accepts_pure_inline_providers() {
+    timeout(DEADLINE, async {
+        let directory = tempfile::tempdir().expect("config directory");
+        let path = directory.path().join("config.yaml");
+        fs::write(
+            &path,
+            r#"
+mixed-port: 7890
+proxy-providers:
+  inline: {type: inline, payload: [{name: node, type: socks5, server: 127.0.0.1, port: 1}]}
+rule-providers:
+  inline: {type: inline, behavior: domain, payload: ['+.example.com']}
+rules: ['RULE-SET,inline,REJECT', 'MATCH,DIRECT']
+"#,
+        )
+        .expect("write config");
+        let mut config = xudao_config::load_from_path(&path)
+            .expect("load config")
+            .config;
+        config.inbounds.clear();
+        config.dns.enable = true;
+        config.dns.listen = Some(EPHEMERAL.parse().expect("normalized DNS address"));
+        let mut server = Arc::new(Engine::new(config).expect("engine"))
+            .start_embedded()
+            .await
+            .expect("start");
+        let engine = server.engine();
+        assert_eq!(
+            engine.config().proxy_providers["inline"].kind,
+            ProxyProviderKind::Inline
+        );
+        engine
+            .refresh_provider(ProviderSource::Proxy, "INLINE")
+            .await
+            .expect("inline proxy no-op");
+        engine
+            .refresh_provider(ProviderSource::Rule, "inline")
+            .await
+            .expect("inline rule no-op");
+
+        // A URL-backed inline provider still fails closed as remote.
+        let mut remote = (*engine.config()).clone();
+        remote
+            .proxy_providers
+            .get_mut("inline")
+            .expect("inline provider")
+            .url = Some("https://example.invalid/list".into());
+        assert!(matches!(
+            server.reload(remote),
+            Err(CoreError::Unsupported(_))
+        ));
+        server.shutdown();
+    })
+    .await
+    .expect("inline provider deadline");
+}
+
+#[tokio::test]
 async fn embedded_rejects_linux_and_public_listen_settings() {
     let mut config = Config::default();
     config.ebpf.interfaces.push("lan0".to_string());

@@ -1,13 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use indexmap::IndexMap;
 
 use ipnet::IpNet;
 use xudao_common::http_transport::{Http2Options, HttpCamouflageOptions};
 use xudao_common::vless::{VlessTlsProfile, VlessUdpMode};
-use xudao_rules::{Network, Rule};
+use xudao_rules::{DomainMatcher, Network, Rule};
+
+pub mod access;
 
 pub const DIRECT: &str = "DIRECT";
 pub const REJECT: &str = "REJECT";
@@ -484,6 +487,8 @@ pub struct DnsConfig {
     pub prefer_h3: Option<bool>,
     /// Eviction policy for the DNS answer cache.
     pub cache_algorithm: CacheAlgorithm,
+    /// Maximum number of entries retained by the DNS answer cache.
+    pub cache_max_size: usize,
 }
 
 impl Default for DnsConfig {
@@ -511,6 +516,7 @@ impl Default for DnsConfig {
             direct_nameserver_follow_policy: false,
             prefer_h3: None,
             cache_algorithm: CacheAlgorithm::default(),
+            cache_max_size: 8192,
         }
     }
 }
@@ -572,6 +578,9 @@ pub struct HealthCheckConfig {
 pub struct ProxyGroup {
     pub name: String,
     pub kind: GroupKind,
+    /// Programmatic transport restriction for application UDP. YAML and native
+    /// parsing land in a separate stage; the default preserves existing routing.
+    pub disable_udp: bool,
     pub members: Vec<String>,
     /// Health check URL. Only used by url-test, fallback, and load-balance.
     pub url: Option<String>,
@@ -599,6 +608,8 @@ pub struct ProxyGroup {
     pub lazy: Option<bool>,
     /// Dashboard icon URL.
     pub icon: Option<String>,
+    /// Dashboard presentation flag. It never changes routing or membership.
+    pub hidden: bool,
 }
 
 impl ProxyGroup {
@@ -606,6 +617,7 @@ impl ProxyGroup {
         Self {
             name: name.into(),
             kind,
+            disable_udp: false,
             members,
             url: None,
             interval_secs: None,
@@ -620,6 +632,7 @@ impl ProxyGroup {
             timeout_ms: None,
             lazy: None,
             icon: None,
+            hidden: false,
         }
     }
 
@@ -647,6 +660,8 @@ impl ProxyGroup {
 pub enum ProxyProviderKind {
     Http,
     File,
+    /// Payload declared in the configuration instead of a file or URL.
+    Inline,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -660,6 +675,7 @@ pub struct ProxyProvider {
     pub filter: Option<String>,
     pub exclude_filter: Option<String>,
     pub additional_prefix: Option<String>,
+    pub additional_suffix: Option<String>,
     pub health_check: HealthCheckConfig,
     /// Outbound or group selected for HTTP downloads.
     pub proxy: Option<String>,
@@ -907,7 +923,45 @@ pub struct SnifferConfig {
     pub override_destination: bool,
     /// Sniffed protocols and the destination ports they apply to.
     pub protocols: BTreeMap<SnifferProtocol, Vec<PortRange>>,
+    /// Explicit `override-destination` values that replace the global flag.
+    pub protocol_overrides: BTreeMap<SnifferProtocol, bool>,
+    /// Source addresses excluded from sniffing.
+    pub skip_src_address: Vec<IpNet>,
+    /// Original destination addresses excluded from sniffing.
+    pub skip_dst_address: Vec<IpNet>,
     pub skip_domain: Vec<String>,
+}
+
+impl SnifferConfig {
+    /// Whether the flow addresses exclude sniffing.
+    ///
+    /// Matching checks the address as given and, for an IPv4-mapped IPv6
+    /// address, its IPv4 form so dual-stack captures cannot bypass a list.
+    pub fn skips_address(&self, source: IpAddr, destination: Option<IpAddr>) -> bool {
+        address_matches(&self.skip_src_address, source)
+            || destination
+                .is_some_and(|destination| address_matches(&self.skip_dst_address, destination))
+    }
+
+    /// Effective `override-destination` value for one protocol.
+    pub fn override_destination_for(&self, protocol: SnifferProtocol) -> bool {
+        self.protocol_overrides
+            .get(&protocol)
+            .copied()
+            .unwrap_or(self.override_destination)
+    }
+}
+
+fn address_matches(nets: &[IpNet], address: IpAddr) -> bool {
+    if nets.iter().any(|net| net.contains(&address)) {
+        return true;
+    }
+    if let IpAddr::V6(v6) = address
+        && let Some(v4) = v6.to_ipv4_mapped()
+    {
+        return nets.iter().any(|net| net.contains(&IpAddr::V4(v4)));
+    }
+    false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1025,6 +1079,10 @@ pub struct Config {
     pub log_level: LogLevel,
     pub api: Option<ApiConfig>,
     pub inbounds: Vec<Inbound>,
+    /// Canonical per-inbound access policy. Empty keeps legacy no-policy behavior.
+    #[doc(hidden)]
+    #[allow(private_interfaces)]
+    pub inbound_access: BTreeMap<String, access::InboundAccessPolicy>,
     pub outbounds: BTreeMap<String, Outbound>,
     pub groups: BTreeMap<String, ProxyGroup>,
     /// Group names in declaration order for display, not routing. Empty if unspecified.
@@ -1034,11 +1092,13 @@ pub struct Config {
     /// Up to 64 isolated Linux policies keyed by original spelling, unique ignoring
     /// ASCII case. Policy, path and metadata names are limited to 4096 bytes each.
     pub policies: BTreeMap<String, PathPolicy>,
-    /// Canonical outbound names with explicit `udp = false` in Linux offline snapshots.
-    /// Only isolated launches consult this, independently of transport support.
+    /// Canonical outbound names with an effective explicit `udp = false`, for
+    /// every load and provider refresh. Transport capability stays separate.
     #[doc(hidden)]
     pub isolated_udp_disabled: BTreeSet<String>,
     pub dns: DnsConfig,
+    /// Compiled domain providers referenced by `rule-set:` DNS patterns.
+    pub dns_rule_sets: BTreeMap<String, Arc<DomainMatcher>>,
     pub geoip_path: Option<PathBuf>,
     pub geosite_path: Option<PathBuf>,
     /// Proxy provider definitions after expansion, keyed by provider name.
@@ -1091,6 +1151,7 @@ impl Default for Config {
             log_level: LogLevel::Info,
             api: None,
             inbounds: Vec::new(),
+            inbound_access: BTreeMap::new(),
             outbounds: BTreeMap::new(),
             groups: BTreeMap::new(),
             group_order: Vec::new(),
@@ -1099,6 +1160,7 @@ impl Default for Config {
             policies: BTreeMap::new(),
             isolated_udp_disabled: BTreeSet::new(),
             dns: DnsConfig::default(),
+            dns_rule_sets: BTreeMap::new(),
             geoip_path: None,
             geosite_path: None,
             proxy_providers: BTreeMap::new(),

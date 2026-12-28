@@ -147,6 +147,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arraydeque"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
+
+[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1761,6 +1767,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
+name = "ipnetwork"
+version = "0.21.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf370abdafd54d13e54a620e8c3e1145f28e46cc9d704bc6d94414559df41763"
+
+[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1935,6 +1947,18 @@ name = "matchit"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
+
+[[package]]
+name = "maxminddb"
+version = "0.35.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "719d3ddcd12b502ef7c2727abc032f91a63e15c07f24a0ddb17a122a5a6d7be8"
+dependencies = [
+ "ipnetwork",
+ "memchr",
+ "serde",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "md-5"
@@ -2958,6 +2982,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
 dependencies = [
  "winapi-util",
+]
+
+[[package]]
+name = "saphyr-parser"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27fbff2b37a9ac0b496eff9046f702203a77d64c5364f7ada7191ed0d02d9b07"
+dependencies = [
+ "arraydeque",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4237,11 +4271,11 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.2.18"
+version = "0.2.19"
 
 [[package]]
 name = "xudao"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "anyhow",
  "clap",
@@ -4258,7 +4292,7 @@ dependencies = [
 
 [[package]]
 name = "xudao-android"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "async-trait",
  "futures-executor",
@@ -4284,7 +4318,7 @@ dependencies = [
 
 [[package]]
 name = "xudao-api"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "axum",
  "base64",
@@ -4305,7 +4339,7 @@ dependencies = [
 
 [[package]]
 name = "xudao-common"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "http",
  "socket2",
@@ -4317,7 +4351,7 @@ dependencies = [
 
 [[package]]
 name = "xudao-config"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "base64",
  "criterion",
@@ -4328,14 +4362,18 @@ dependencies = [
  "indexmap",
  "ipnet",
  "libc",
+ "maxminddb",
+ "md-5",
  "prost",
  "regex",
  "russh",
  "rustix",
  "rustls-pki-types",
+ "saphyr-parser",
  "serde",
  "serde_yaml_ng",
  "sha2 0.10.9",
+ "subtle",
  "tempfile",
  "thiserror 2.0.21",
  "toml",
@@ -4344,11 +4382,12 @@ dependencies = [
  "uuid",
  "xudao-common",
  "xudao-rules",
+ "zstd",
 ]
 
 [[package]]
 name = "xudao-core"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4378,7 +4417,7 @@ dependencies = [
 
 [[package]]
 name = "xudao-datapath"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "async-trait",
  "aya",
@@ -4402,7 +4441,7 @@ dependencies = [
 
 [[package]]
 name = "xudao-dns"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4429,7 +4468,7 @@ dependencies = [
 
 [[package]]
 name = "xudao-ebpf"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "aya",
  "aya-ebpf",
@@ -4437,7 +4476,7 @@ dependencies = [
 
 [[package]]
 name = "xudao-netstack"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "atomic-waker",
  "rand 0.8.8",
@@ -4448,7 +4487,7 @@ dependencies = [
 
 [[package]]
 name = "xudao-proxy"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -4496,7 +4535,7 @@ dependencies = [
 
 [[package]]
 name = "xudao-rules"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "criterion",
  "ipnet",
@@ -4643,3 +4682,31 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zstd"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b04655dc7bf4abd8ebe23dac6bef20fceea52a29ad19e37a4101b3951d7e8b45"
+dependencies = [
+ "zstd-safe",
+]
+
+[[package]]
+name = "zstd-safe"
+version = "7.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df2575690b2a3eccad509fe7898cdde32a5afca06a06449ff4dcfb318c7b7281"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.0+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
+dependencies = [
+ "cc",
+ "pkg-config",
+]

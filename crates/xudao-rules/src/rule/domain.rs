@@ -26,31 +26,69 @@ impl Engine {
         flow: &Flow<'_>,
         defer_process: bool,
     ) -> ControlFlow<(), DomainDecision<'_>> {
+        self.match_unknown_domain_filtered(flow, defer_process, |_| true)
+            .0
+    }
+
+    /// Like [`Self::match_unknown_domain`], ignoring rules whose target is
+    /// rejected by `accept`. The predicate is static per rule, so every
+    /// candidate name observes the same eligible rule set; the bool reports
+    /// whether any rule was skipped.
+    pub fn match_unknown_domain_filtered(
+        &self,
+        flow: &Flow<'_>,
+        defer_process: bool,
+        mut accept: impl FnMut(&str) -> bool,
+    ) -> (ControlFlow<(), DomainDecision<'_>>, bool) {
         // Each unknown can win if all earlier unknowns miss. The first definite
         // match closes that set, so later rules cannot affect the decision.
         let mut possible: Option<&Rule> = None;
+        let mut skipped = false;
         for rule in self.rules() {
-            let verdict = rule.evaluate_unknown_domain(flow, defer_process)?;
+            let verdict = match rule.evaluate_unknown_domain(flow, defer_process) {
+                Continue(verdict) => verdict,
+                // Preserve demand-before-skip: an ineligible target must not
+                // request process metadata, while an eligible one pauses.
+                Break(()) => {
+                    if accept(rule.target()) {
+                        return (Break(()), skipped);
+                    }
+                    skipped = true;
+                    continue;
+                }
+            };
+            // A definite No can never contribute policy, so do not run the
+            // target eligibility walk or report a spurious skip for it.
             if verdict == No {
                 continue;
             }
+            if !accept(rule.target()) {
+                skipped = true;
+                continue;
+            }
             if possible.is_some_and(|first| !first.same_policy(rule)) {
-                return Continue(Uncertain);
+                return (Continue(Uncertain), skipped);
             }
             if verdict == Yes {
-                return Continue(match possible {
-                    Some(first) => Consensus(first.target()),
-                    None => Certain(rule),
-                });
+                return (
+                    Continue(match possible {
+                        Some(first) => Consensus(first.target()),
+                        None => Certain(rule),
+                    }),
+                    skipped,
+                );
             }
             possible.get_or_insert(rule);
         }
         // Without a definite fallback, missing every rule is also possible.
-        Continue(if possible.is_some() {
-            Uncertain
-        } else {
-            NoMatch
-        })
+        (
+            Continue(if possible.is_some() {
+                Uncertain
+            } else {
+                NoMatch
+            }),
+            skipped,
+        )
     }
 
     /// Compare ordinary first matches for a caller-bounded set of names.
@@ -62,31 +100,57 @@ impl Engine {
         candidates: &[String],
         defer_process: bool,
     ) -> ControlFlow<(), DomainDecision<'_>> {
+        self.match_domain_candidates_filtered(flow, candidates, defer_process, |_| true)
+            .0
+    }
+
+    /// Like [`Self::match_domain_candidates`], ignoring targets rejected by
+    /// `accept`. The same static eligible rule set applies to every candidate;
+    /// the bool reports whether any candidate lookup skipped a matched target.
+    pub fn match_domain_candidates_filtered(
+        &self,
+        flow: &Flow<'_>,
+        candidates: &[String],
+        defer_process: bool,
+        mut accept: impl FnMut(&str) -> bool,
+    ) -> (ControlFlow<(), DomainDecision<'_>>, bool) {
         let Some((first, rest)) = candidates.split_first() else {
-            return Continue(NoMatch);
+            return (Continue(NoMatch), false);
         };
-        let lookup = |domain: &str| {
+        let mut skipped = false;
+        let mut lookup = |domain: &str| {
             let named = Flow {
                 domain: Some(domain),
                 ..*flow
             };
             if defer_process {
-                self.match_until_process(&named).map_break(|_| ())
+                let (result, filtered) = self.match_until_process_filtered(&named, &mut accept);
+                skipped |= filtered;
+                result.map_break(|_| ())
             } else {
-                Continue(self.route_with_rule(&named).map(|(_, rule)| rule))
+                let (result, filtered) = self.route_with_rule_filtered(&named, &mut accept);
+                skipped |= filtered;
+                Continue(result.map(|(_, rule)| rule))
             }
         };
-        let first = lookup(first)?;
+        let first = match lookup(first) {
+            Continue(rule) => rule,
+            Break(()) => return (Break(()), skipped),
+        };
         let mut decision = first.map_or(NoMatch, Certain);
         for candidate in rest {
-            match (first, lookup(candidate)?) {
+            let candidate = match lookup(candidate) {
+                Continue(rule) => rule,
+                Break(()) => return (Break(()), skipped),
+            };
+            match (first, candidate) {
                 (None, None) => {}
                 (Some(a), Some(b)) if std::ptr::eq(a, b) => {}
                 (Some(a), Some(b)) if a.same_policy(b) => decision = Consensus(a.target()),
-                _ => return Continue(Uncertain),
+                _ => return (Continue(Uncertain), skipped),
             }
         }
-        Continue(decision)
+        (Continue(decision), skipped)
     }
 }
 
@@ -113,6 +177,7 @@ impl Rule {
             | Self::DomainSuffix { .. }
             | Self::DomainKeyword { .. }
             | Self::DomainRegex { .. }
+            | Self::DomainWildcard { .. }
             | Self::GeoSite { .. } => Continue(Unknown),
             Self::GeoSiteSet { matcher, .. }
             | Self::RuleSet {
@@ -155,6 +220,10 @@ impl Rule {
                 ..
             }
             | Self::SrcIpCidr { .. }
+            | Self::IpAsn { .. }
+            | Self::IpAsnSet { .. }
+            | Self::SrcIpAsn { .. }
+            | Self::SrcIpAsnSet { .. }
             | Self::DstPort { .. }
             | Self::SrcPort { .. }
             | Self::InPort { .. }

@@ -205,6 +205,15 @@ impl udp::UdpObserver for QuicDiagnostics<'_> {
             feedback.on_relay_error(error);
         }
     }
+
+    fn on_pending_receive_error(&self, error: &ProxyError) {
+        self.on_relay_error(error);
+        if matches!(error, ProxyError::XudpPeerError)
+            && let Some(session) = &self.meta.fallback
+        {
+            session.report(quic_fallback::Failure::XudpPeerError);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -300,6 +309,8 @@ pub(super) struct Client {
     pub(super) first_packet: Option<Vec<u8>>,
     /// Only successful traffic on a new session can restart the idle timer.
     pub(super) retry_deadline: Option<Instant>,
+    /// Real client source used for sniffer address exclusions.
+    pub(super) source: IpAddr,
 }
 
 type NewHost = Box<(domain::Lookup, sniff::Sniffed)>;
@@ -519,7 +530,7 @@ impl Client {
                 continue;
             }
             if id != original
-                && let Some(host) = state.new_quic_host(target, session.host(), packet)
+                && let Some(host) = state.new_quic_host(target, session.host(), packet, self.source)
             {
                 guard.handoff(id);
                 return Ok(Some(Admission::NewHost(Box::new(host))));
@@ -760,6 +771,7 @@ rules: ['MATCH,manual']",
                 max_remaining_ms: 60_000,
                 quic_stalls: 1,
                 unanswered_initials: 1,
+                xudp_peer_errors: 0,
                 suppressed_initials: 1,
             }
         );
@@ -835,6 +847,7 @@ rules: ['MATCH,manual']",
             first_packet: Some(INITIAL.to_vec()),
             retry_deadline: None,
             suppressed: None,
+            source: "192.0.2.2".parse().unwrap(),
         };
         tx.try_send(vec![1]).unwrap();
         assert_eq!(
@@ -925,6 +938,101 @@ rules: ['MATCH,hy']",
             assert!(!event.contains_key("connection_id"));
             assert!(event.values().all(|value| !value.contains("private")));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_xudp_peer_error_counts_once_and_pairs_with_another_reason() {
+        let config = xudao_config::parse_mihomo(
+            "mixed-port: 7890
+adaptive-quic: true
+proxies:
+  - {name: silent, type: vless, server: 127.0.0.1, port: 9, uuid: 00000000-0000-0000-0000-000000000000, udp: true}
+  - {name: backup, type: hysteria2, server: 127.0.0.1, port: 1, password: test}
+proxy-groups:
+  - {name: auto, type: fallback, proxies: [silent, backup]}
+rules: ['MATCH,auto']",
+        )
+        .unwrap()
+        .config;
+        let engine = Engine::new(config).unwrap();
+        let state = engine.current();
+        let flow = state.lookup_target(video_flow().target).unwrap().flow;
+        let route = state.resolve_udp_route("auto", None, 443).unwrap();
+        assert_eq!(route.outbound_name, "silent");
+        let target = Target::parse_authority("video.test:443").unwrap();
+        let meta = || RelayMeta {
+            fallback: state.quic_session(&route, &flow),
+            ..RelayMeta::default()
+        };
+        let first_meta = meta();
+        let observer = QuicDiagnostics::new(&route, &target, &first_meta).unwrap();
+        // The regular path keeps one ordinary health event and no cache entry.
+        observer.on_relay_error(&ProxyError::XudpPeerError);
+        assert_eq!(engine.quic_fallback_snapshot().xudp_peer_errors, 0);
+        assert_eq!(engine.tracker().udp_quality_snapshot().relay_failures, 1);
+        // An ordinary pending error keeps one health event and no cache entry.
+        observer.on_pending_receive_error(&ProxyError::Io(io::ErrorKind::ConnectionReset.into()));
+        assert_eq!(engine.quic_fallback_snapshot().xudp_peer_errors, 0);
+        assert_eq!(engine.tracker().udp_quality_snapshot().relay_failures, 2);
+        // A pending typed receive error counts once for this session.
+        observer.on_pending_receive_error(&ProxyError::XudpPeerError);
+        assert_eq!(engine.quic_fallback_snapshot().xudp_peer_errors, 1);
+        assert_eq!(engine.tracker().udp_quality_snapshot().relay_failures, 3);
+        // A distinct session for the same host and leaf pairs the reasons.
+        let second_meta = meta();
+        let second = QuicDiagnostics::new(&route, &target, &second_meta).unwrap();
+        second.on_unanswered_initials();
+        let snapshot = engine.quic_fallback_snapshot();
+        assert_eq!(snapshot.active_cooldowns, 1);
+        assert_eq!(snapshot.max_remaining_ms, 60_000);
+        assert_eq!(
+            (snapshot.xudp_peer_errors, snapshot.unanswered_initials),
+            (1, 1)
+        );
+    }
+
+    #[test]
+    fn plain_and_disabled_vless_do_not_qualify_a_pending_session() {
+        // Plain is the native default without udp or packet_encoding; it keeps
+        // the explicit transport failure. Disabled is mihomo `udp: false`.
+        let plain = xudao_config::parse_native(
+            r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[general]
+adaptive_quic = true
+[outbounds.silent]
+type = "vless"
+server = "127.0.0.1"
+port = 9
+uuid = "00000000-0000-0000-0000-000000000000"
+[[rules]]
+type = "match"
+target = "silent"
+"#,
+        )
+        .unwrap()
+        .config;
+        let state = Engine::new(plain).unwrap().current();
+        let flow = state.lookup_target(video_flow().target).unwrap().flow;
+        let route = state.resolve_udp_route("silent", None, 443).unwrap();
+        assert!(state.quic_session(&route, &flow).is_none());
+
+        let disabled = xudao_config::parse_mihomo(
+            "mixed-port: 7890
+adaptive-quic: true
+proxies:
+  - {name: silent, type: vless, server: 127.0.0.1, port: 9, uuid: 00000000-0000-0000-0000-000000000000, udp: false}
+rules: ['MATCH,silent']",
+        )
+        .unwrap()
+        .config;
+        let state = Engine::new(disabled).unwrap().current();
+        assert!(
+            state.resolve_udp_route("silent", None, 443).is_none(),
+            "explicit udp:false must be rejected before handoff"
+        );
     }
 
     #[test]
@@ -1036,6 +1144,7 @@ rules: ['MATCH,DIRECT']",
                 first_packet: None,
                 retry_deadline: None,
                 suppressed: None,
+                source: "192.0.2.2".parse().unwrap(),
             }
             .wait_for_retry(started + Duration::from_secs(5))
             .await;
@@ -1213,6 +1322,7 @@ rules: ['MATCH,DIRECT']",
                 first_packet: Some(INITIAL.to_vec()),
                 retry_deadline: None,
                 suppressed: None,
+                source: "192.0.2.2".parse().unwrap(),
             };
             let deadline = Instant::now() + udp::UDP_IDLE_TIMEOUT;
             let session = state.quic_session(&route, &flow).unwrap();
@@ -1278,6 +1388,47 @@ rules: ['MATCH,DIRECT']",
         assert!(sniff::parse_quic_initial(&initial).is_none());
         assert!(sniff::quic_initial_connection(&initial) == Some(id));
         initial
+    }
+
+    #[test]
+    fn skipped_destination_rejects_a_guarded_quic_host_change() {
+        let config = |skip: &str| {
+            xudao_config::parse_mihomo(&format!(
+                "mixed-port: 7890
+sniffer:
+  enable: true
+  parse-pure-ip: true
+{skip}  sniff:
+    QUIC: {{ports: [443]}}
+rules: ['MATCH,DIRECT']"
+            ))
+            .unwrap()
+            .config
+        };
+        let target = Target::parse_authority("127.0.0.1:443").unwrap();
+        let source = "198.51.100.7".parse().unwrap();
+        let excluded = Engine::new(config("  skip-dst-address: [127.0.0.1/32]\n"))
+            .unwrap()
+            .current();
+        assert!(
+            excluded
+                .new_quic_host(&target, "old.test", INITIAL, source)
+                .is_none()
+        );
+        let source_excluded = Engine::new(config("  skip-src-address: [198.51.100.0/24]\n"))
+            .unwrap()
+            .current();
+        assert!(
+            source_excluded
+                .new_quic_host(&target, "old.test", INITIAL, source)
+                .is_none()
+        );
+        let admitted = Engine::new(config("")).unwrap().current();
+        let (lookup, found) = admitted
+            .new_quic_host(&target, "old.test", INITIAL, source)
+            .expect("accepted new host");
+        assert_eq!(found.domain, "example.com");
+        assert_eq!(lookup.flow.target, target);
     }
 
     #[tokio::test]
@@ -1491,6 +1642,7 @@ rules: ['DOMAIN,other.test,backup', 'DOMAIN,example.com,auto', 'MATCH,DIRECT']",
             first_packet: Some(suppressed),
             retry_deadline: None,
             suppressed: None,
+            source: "192.0.2.2".parse().unwrap(),
         };
         state.shared.domain_map.insert(ip, "example.com", 60);
         let mut another = retry.clone();
@@ -1582,6 +1734,7 @@ rules: ['DOMAIN,other.test,backup', 'DOMAIN,example.com,auto', 'MATCH,DIRECT']",
             first_packet: Some(INITIAL.to_vec()),
             retry_deadline: None,
             suppressed: Some(Box::new(guard)),
+            source: "192.0.2.2".parse().unwrap(),
         };
         let drive = async {
             let mut buf = [0; 1500];
@@ -1669,6 +1822,7 @@ rules: ['DOMAIN,other.test,backup', 'DOMAIN,example.com,auto', 'MATCH,DIRECT']",
             first_packet: Some(INITIAL.to_vec()),
             retry_deadline: Some(deadline),
             suppressed: None,
+            source: "192.0.2.2".parse().unwrap(),
         };
         let mut retry = INITIAL.to_vec();
         retry[600] ^= 1;
@@ -1707,6 +1861,7 @@ rules: ['DOMAIN,other.test,backup', 'DOMAIN,example.com,auto', 'MATCH,DIRECT']",
                 first_packet: Some(vec![1]),
                 retry_deadline: replacement.then_some(deadline),
                 suppressed: None,
+                source: "192.0.2.2".parse().unwrap(),
             };
             tx.try_send(vec![2]).unwrap();
             let result = client.relay(&route, &target, &state, None).await;
