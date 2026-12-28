@@ -971,6 +971,7 @@ pub(crate) fn convert_rule_providers(
                 format: provider.format,
                 header: provider.header,
                 proxy: provider.proxy,
+                payload: None,
                 extra: BTreeMap::new(),
             },
         );

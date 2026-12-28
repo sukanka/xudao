@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use indexmap::{IndexMap, IndexSet};
 use ipnet::IpNet;
@@ -39,6 +39,7 @@ use crate::vless;
 use crate::{BuildResult, MAX_CONFIG_BYTES, warn_extra};
 
 const MAX_PROVIDER_PROXIES: usize = 100_000;
+const MAX_PROVIDER_OVERRIDE_BYTES: usize = 1024;
 
 /// Upper bound on rules compiled from `SUB-RULE` blocks. Every guarded entry
 /// repeats its parent condition, so the expansion is bounded before it is built.
@@ -195,7 +196,7 @@ pub(crate) struct MihomoGroup {
     extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct MihomoProxyProvider {
     #[serde(rename = "type")]
@@ -218,6 +219,8 @@ struct MihomoProxyProvider {
     health_check: Option<MihomoHealthCheck>,
     #[serde(default)]
     proxy: Option<String>,
+    #[serde(default)]
+    payload: Option<Vec<MihomoProxy>>,
     #[serde(default, rename = "override")]
     override_config: Option<MihomoProviderOverride>,
     #[serde(flatten)]
@@ -229,6 +232,8 @@ struct MihomoProxyProvider {
 struct MihomoProviderOverride {
     #[serde(default)]
     additional_prefix: Option<String>,
+    #[serde(default)]
+    additional_suffix: Option<String>,
     #[serde(default)]
     udp: Option<bool>,
     #[serde(flatten)]
@@ -2442,18 +2447,38 @@ fn convert_proxy_providers(
             ProxyProviderKind::Http
         } else if provider.kind.eq_ignore_ascii_case("file") {
             ProxyProviderKind::File
+        } else if provider.kind.eq_ignore_ascii_case("inline") {
+            ProxyProviderKind::Inline
         } else {
             return Err(ConfigError::Unsupported(format!(
-                "proxy provider `{name}` uses unsupported type `{}`; expected http or file",
+                "proxy provider `{name}` uses unsupported type `{}`; expected http, file or inline",
                 provider.kind
             )));
         };
-        crate::provider_routes::validate_selector(
-            "proxy provider",
-            &name,
-            kind,
-            provider.proxy.as_deref(),
-        )?;
+        if kind == ProxyProviderKind::Inline {
+            if provider.url.is_some() || provider.path.is_some() {
+                warnings.push(format!(
+                    "proxy provider `{name}` is inline; url and path are ignored"
+                ));
+            }
+            if provider.proxy.is_some() {
+                warnings.push(format!(
+                    "proxy provider `{name}` is inline; proxy download selection is ignored"
+                ));
+            }
+        } else {
+            if provider.payload.is_some() {
+                warnings.push(format!(
+                    "proxy provider `{name}` is not inline; payload is ignored"
+                ));
+            }
+            crate::provider_routes::validate_selector(
+                "proxy provider",
+                &name,
+                kind,
+                provider.proxy.as_deref(),
+            )?;
+        }
         let resolved = match kind {
             ProxyProviderKind::Http => http_provider_cache_path(
                 base,
@@ -2473,6 +2498,8 @@ fn convert_proxy_providers(
                 }
                 resolve_path(base, Path::new(path))
             }
+            // Payload providers never resolve or read a filesystem origin.
+            ProxyProviderKind::Inline => PathBuf::new(),
         };
         let headers = normalize_headers(provider.header);
 
@@ -2508,23 +2535,33 @@ fn convert_proxy_providers(
             None => HealthCheckConfig::default(),
         };
 
-        let (additional_prefix, override_udp, override_warnings) = match provider.override_config {
-            Some(override_config) => {
-                let mut nested = Vec::new();
-                warn_extra(
-                    &mut nested,
-                    &format!("proxy provider `{name}` override"),
-                    &override_config.extra,
-                );
-                (
-                    override_config.additional_prefix,
-                    override_config.udp,
-                    nested,
-                )
-            }
-            None => (None, None, Vec::new()),
-        };
+        let (additional_prefix, additional_suffix, override_udp, override_warnings) =
+            match provider.override_config {
+                Some(override_config) => {
+                    let mut nested = Vec::new();
+                    warn_extra(
+                        &mut nested,
+                        &format!("proxy provider `{name}` override"),
+                        &override_config.extra,
+                    );
+                    (
+                        override_config.additional_prefix,
+                        override_config.additional_suffix,
+                        override_config.udp,
+                        nested,
+                    )
+                }
+                None => (None, None, None, Vec::new()),
+            };
         warnings.extend(override_warnings);
+        let override_bytes = additional_prefix.as_deref().map_or(0, str::len)
+            + additional_suffix.as_deref().map_or(0, str::len);
+        if override_bytes > MAX_PROVIDER_OVERRIDE_BYTES {
+            return Err(ConfigError::Invalid(format!(
+                "proxy provider `{name}` override prefix and suffix exceed \
+                 {MAX_PROVIDER_OVERRIDE_BYTES} bytes"
+            )));
+        }
 
         let text = match kind {
             ProxyProviderKind::Http => {
@@ -2549,13 +2586,22 @@ fn convert_proxy_providers(
                 }
                 files.read_text("proxy provider", &name, &resolved)?
             }
+            ProxyProviderKind::Inline => String::new(),
         };
 
-        let document: MihomoProviderDocument = crate::yaml::load(&text).map_err(|error| {
-            ConfigError::Invalid(format!(
-                "proxy provider `{name}` failed to parse provider document: {error}"
-            ))
-        })?;
+        let document: MihomoProviderDocument = if kind == ProxyProviderKind::Inline {
+            MihomoProviderDocument {
+                proxies: provider.payload.ok_or_else(|| {
+                    ConfigError::Invalid(format!("proxy provider `{name}` is missing payload"))
+                })?,
+            }
+        } else {
+            crate::yaml::load(&text).map_err(|error| {
+                ConfigError::Invalid(format!(
+                    "proxy provider `{name}` failed to parse provider document: {error}"
+                ))
+            })?
+        };
         if document.proxies.len() > MAX_PROVIDER_PROXIES {
             return Err(ConfigError::Invalid(format!(
                 "proxy provider `{name}` has {} proxies, limit is {MAX_PROVIDER_PROXIES}",
@@ -2563,9 +2609,18 @@ fn convert_proxy_providers(
             )));
         }
 
-        warn_provider_interval("proxy provider", &name, provider.interval, warnings);
+        if kind == ProxyProviderKind::Inline {
+            if provider.interval.is_some() {
+                warnings.push(format!(
+                    "proxy provider `{name}` is inline; interval is ignored"
+                ));
+            }
+        } else {
+            warn_provider_interval("proxy provider", &name, provider.interval, warnings);
+        }
 
         let mut nodes = Vec::new();
+        let mut name_bytes = 0usize;
         for mut proxy in document.proxies {
             // Provider `exclude-type` matches the declared type token, and it
             // applies before validation so excluded nodes stay inert.
@@ -2585,10 +2640,26 @@ fn convert_proxy_providers(
                 continue;
             }
 
-            let final_name = match additional_prefix.as_deref() {
-                Some(prefix) if !prefix.is_empty() => format!("{prefix}{source_name}"),
-                _ => source_name,
+            let prefix = additional_prefix
+                .as_deref()
+                .filter(|prefix| !prefix.is_empty())
+                .unwrap_or_default();
+            let suffix = additional_suffix
+                .as_deref()
+                .filter(|suffix| !suffix.is_empty())
+                .unwrap_or_default();
+            let final_name = if prefix.is_empty() && suffix.is_empty() {
+                source_name
+            } else {
+                format!("{prefix}{source_name}{suffix}")
             };
+            name_bytes += final_name.len();
+            if name_bytes as u64 > crate::MAX_PROVIDER_BYTES {
+                return Err(ConfigError::Invalid(format!(
+                    "proxy provider `{name}` emitted proxy names exceed {} bytes",
+                    crate::MAX_PROVIDER_BYTES
+                )));
+            }
             if is_reserved(&final_name) {
                 return Err(ConfigError::Invalid(format!(
                     "proxy provider `{name}` produces reserved proxy name `{final_name}`"
@@ -2618,19 +2689,24 @@ fn convert_proxy_providers(
             }
         }
 
+        let (url, interval_secs, headers, proxy) = match kind {
+            ProxyProviderKind::Inline => (None, None, BTreeMap::new(), None),
+            _ => (provider.url, provider.interval, headers, provider.proxy),
+        };
         providers.insert(
             name.clone(),
             ProxyProvider {
                 kind,
-                url: provider.url,
+                url,
                 path: resolved,
-                interval_secs: provider.interval,
+                interval_secs,
                 headers,
                 filter: provider.filter,
                 exclude_filter: provider.exclude_filter,
                 additional_prefix,
+                additional_suffix,
                 health_check,
-                proxy: provider.proxy,
+                proxy,
                 nodes,
             },
         );
@@ -4312,6 +4388,155 @@ rules:
         };
         assert!(error.to_string().contains("classical behavior"), "{error}");
         assert!(error.to_string().contains("rule-set-no-resolve"), "{error}");
+    }
+
+    #[test]
+    fn inline_providers_register_typed_payloads_without_origins() {
+        use xudao_rules::RuleSetMatcher;
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let config = r#"
+mixed-port: 7890
+proxy-providers:
+  nodes:
+    type: inline
+    url: 'https://ignored.invalid/list'
+    path: ignored.yaml
+    interval: 60
+    filter: '^keep'
+    override: {additional-prefix: '[p] ', additional-suffix: ' [i]', udp: true}
+    payload:
+      - {name: keep node, type: socks5, server: 127.0.0.1, port: 1}
+      - {name: drop node, type: socks5, server: 127.0.0.1, port: 2}
+proxy-groups:
+  - {name: auto, type: select, use: [nodes], filter: '\[i\]$'}
+rule-providers:
+  domain_rules: {type: inline, behavior: domain, format: mrs, payload: ['exact.example', '+.suffix.example', '*.wild.example']}
+rules:
+  - RULE-SET,domain_rules,REJECT
+  - MATCH,auto
+"#;
+        let result = parse_with_base(config, directory.path());
+        let provider = &result.config.proxy_providers["nodes"];
+        assert_eq!(provider.kind, ProxyProviderKind::Inline);
+        assert_eq!(provider.nodes, ["[p] keep node [i]"]);
+        assert!(provider.url.is_none() && provider.path.as_os_str().is_empty());
+        assert_eq!(provider.interval_secs, None);
+        assert_eq!(provider.additional_suffix.as_deref(), Some(" [i]"));
+        assert_eq!(result.config.groups["auto"].members, ["[p] keep node [i]"]);
+        assert!(result.config.rule_provider_caches.is_empty());
+
+        let rule = &result.config.rule_providers["domain_rules"];
+        assert_eq!(rule.kind, ProxyProviderKind::Inline);
+        assert_eq!(
+            (
+                rule.behavior.as_str(),
+                rule.format.as_str(),
+                rule.rule_count
+            ),
+            ("domain", "mrs", 3)
+        );
+        let Rule::RuleSet {
+            matcher: RuleSetMatcher::Domain(matcher),
+            ..
+        } = &result.config.rules[0]
+        else {
+            panic!("expected an inline domain rule set");
+        };
+        assert!(matcher.matches("exact.example"));
+        assert!(!matcher.matches("sub.exact.example"));
+        assert!(matcher.matches("suffix.example"));
+        assert!(matcher.matches("a.suffix.example"));
+        assert!(matcher.matches("one.wild.example"));
+        assert!(!matcher.matches("wild.example"));
+        assert!(!matcher.matches("two.one.wild.example"));
+
+        for (kind, provider) in [
+            ("proxy", "proxy-providers:\n  missing: {type: inline}"),
+            (
+                "rule",
+                "rule-providers:\n  missing: {type: inline, behavior: domain}",
+            ),
+        ] {
+            let error = parse_at(
+                &format!("mixed-port: 7890\n{provider}\nrules: ['MATCH,DIRECT']\n"),
+                Some(directory.path()),
+            )
+            .expect_err("missing inline payload");
+            assert!(
+                error.to_string().contains("missing payload"),
+                "{kind}: {error}"
+            );
+        }
+
+        let empty = parse_at(
+            "mixed-port: 7890\n\
+             proxy-providers:\n  empty: {type: inline, payload: []}\n\
+             rule-providers:\n  empty: {type: inline, behavior: domain, payload: []}\n\
+             rules: ['MATCH,DIRECT']\n",
+            Some(directory.path()),
+        )
+        .expect("empty inline payloads");
+        assert!(empty.config.proxy_providers["empty"].nodes.is_empty());
+        assert!(empty.config.rule_provider_caches.is_empty());
+    }
+
+    #[test]
+    fn provider_update_reapplies_additional_suffix_to_effective_names() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let nodes = directory.path().join("nodes.yaml");
+        std::fs::write(
+            &nodes,
+            "proxies:\n  - {name: old, type: socks5, server: 127.0.0.1, port: 1}\n",
+        )
+        .expect("nodes");
+        let path = directory.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            r#"
+mixed-port: 7890
+proxy-providers:
+  p: {type: file, path: nodes.yaml, override: {additional-prefix: '[p] ', additional-suffix: ' [s]'}}
+proxy-groups:
+  - {name: g, type: select, use: [p], filter: '^\[p\] '}
+rules: ['MATCH,g']
+"#,
+        )
+        .expect("configuration");
+        let fetch = |_: &crate::Config, _: &str, _: url::Url, _: http::HeaderMap| {
+            Err::<Vec<u8>, _>(crate::ProviderRefreshError::new(
+                "fetch-transport",
+                "synthetic failure",
+            ))
+        };
+        let config = crate::prepare_from_path_with_routes(
+            &path,
+            directory.path(),
+            &fetch as &crate::ProviderSeedFetcher,
+        )
+        .expect("prepare")
+        .publish()
+        .expect("publish")
+        .config;
+        assert_eq!(config.proxy_providers["p"].nodes, ["[p] old [s]"]);
+        assert_eq!(config.groups["g"].members, ["[p] old [s]"]);
+
+        std::fs::write(
+            &nodes,
+            "proxies:\n  - {name: new, type: socks5, server: 127.0.0.1, port: 3}\n",
+        )
+        .expect("updated nodes");
+        let next = config
+            .prepare_provider_update(&config.rules, crate::ProviderSource::Proxy, "p", None)
+            .expect("provider update")
+            .config
+            .expect("changed provider body");
+        assert_eq!(next.proxy_providers["p"].nodes, ["[p] new [s]"]);
+        assert_eq!(next.groups["g"].members, ["[p] new [s]"]);
+        assert_eq!(
+            next.proxy_providers["p"].additional_suffix.as_deref(),
+            Some(" [s]")
+        );
     }
 
     #[test]

@@ -114,26 +114,35 @@ struct Spec<'a> {
 }
 
 fn specs(config: &Config) -> impl Iterator<Item = Spec<'_>> {
-    let proxies = config.proxy_providers.iter().map(|(name, p)| Spec {
-        source: ProviderSource::Proxy,
-        name,
-        kind: p.kind,
-        url: p.url.as_deref(),
-        headers: &p.headers,
-        selector: p.proxy.as_deref(),
-        path: &p.path,
-        interval: p.interval_secs,
-    });
-    let rules = config.rule_provider_caches.iter().map(|(name, p)| Spec {
-        source: ProviderSource::Rule,
-        name,
-        kind: p.kind,
-        url: p.url.as_deref(),
-        headers: &p.headers,
-        selector: p.proxy.as_deref(),
-        path: &p.path,
-        interval: p.interval_secs,
-    });
+    // Inline payloads have no origin, cache path or refresh schedule.
+    let proxies = config
+        .proxy_providers
+        .iter()
+        .filter(|(_, p)| p.kind != ProxyProviderKind::Inline)
+        .map(|(name, p)| Spec {
+            source: ProviderSource::Proxy,
+            name,
+            kind: p.kind,
+            url: p.url.as_deref(),
+            headers: &p.headers,
+            selector: p.proxy.as_deref(),
+            path: &p.path,
+            interval: p.interval_secs,
+        });
+    let rules = config
+        .rule_provider_caches
+        .iter()
+        .filter(|(_, p)| p.kind != ProxyProviderKind::Inline)
+        .map(|(name, p)| Spec {
+            source: ProviderSource::Rule,
+            name,
+            kind: p.kind,
+            url: p.url.as_deref(),
+            headers: &p.headers,
+            selector: p.proxy.as_deref(),
+            path: &p.path,
+            interval: p.interval_secs,
+        });
     proxies.chain(rules)
 }
 

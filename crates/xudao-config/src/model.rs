@@ -655,6 +655,8 @@ impl ProxyGroup {
 pub enum ProxyProviderKind {
     Http,
     File,
+    /// Payload declared in the configuration instead of a file or URL.
+    Inline,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -668,6 +670,7 @@ pub struct ProxyProvider {
     pub filter: Option<String>,
     pub exclude_filter: Option<String>,
     pub additional_prefix: Option<String>,
+    pub additional_suffix: Option<String>,
     pub health_check: HealthCheckConfig,
     /// Outbound or group selected for HTTP downloads.
     pub proxy: Option<String>,

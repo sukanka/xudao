@@ -747,6 +747,10 @@ impl ProviderConfigSource {
             }
             source.inputs = inputs;
             source.geo = geo;
+        } else {
+            // Inline-only configurations retain no refresh source, but their
+            // rule-set bindings still need the same target validation.
+            files.inputs.take().validate(&result.config)?;
         }
         source.finish(result, track_provider_source)
     }
@@ -3384,6 +3388,49 @@ rules:
                 .warnings
                 .iter()
                 .any(|warning| warning.contains("geosite.dat was not found"))
+        );
+    }
+
+    #[test]
+    fn inline_only_empty_rule_sets_still_validate_bindings() {
+        let base = "mixed-port: 7890\nrule-providers:\n  set: {type: inline, behavior: classical, payload: []}\nrules: ";
+        let error = parse_mihomo(&format!("{base}['RULE-SET,set,MISSING', 'MATCH,DIRECT']\n"))
+            .expect_err("unknown target");
+        assert!(
+            error
+                .to_string()
+                .contains("targets unknown outbound or group `MISSING`"),
+            "{error}"
+        );
+        parse_mihomo(&format!("{base}['RULE-SET,set,DIRECT', 'MATCH,DIRECT']\n"))
+            .expect("DIRECT target with an empty rule set");
+
+        // A tracked inline proxy provider must not change the outcome.
+        let error = parse_mihomo(&format!(
+            "{base}['RULE-SET,set,MISSING', 'MATCH,DIRECT']\nproxy-providers:\n  feed: {{type: inline, payload: []}}\n"
+        ))
+        .expect_err("unknown target with a tracked provider");
+        assert!(
+            error
+                .to_string()
+                .contains("targets unknown outbound or group `MISSING`"),
+            "{error}"
+        );
+
+        // A file rule provider keeps the pre-existing tracked path behavior.
+        let directory = tempfile::tempdir().expect("temp dir");
+        let file = directory.path().join("rules.yaml");
+        std::fs::write(&file, "payload:\n  - DOMAIN,example.com\n").expect("rules");
+        let error = parse_mihomo(&format!(
+            "mixed-port: 7890\nrule-providers:\n  file: {{type: file, behavior: classical, path: '{}'}}\nrules: ['RULE-SET,file,MISSING', 'MATCH,DIRECT']\n",
+            file.display()
+        ))
+        .expect_err("file target");
+        assert!(
+            error
+                .to_string()
+                .contains("targets unknown outbound or group `MISSING`"),
+            "{error}"
         );
     }
 

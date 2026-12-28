@@ -172,6 +172,7 @@ mod tests {
             filter: None,
             exclude_filter: None,
             additional_prefix: None,
+            additional_suffix: None,
             health_check: HealthCheckConfig::default(),
             proxy: None,
             nodes: Vec::new(),

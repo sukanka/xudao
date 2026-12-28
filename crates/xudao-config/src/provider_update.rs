@@ -147,8 +147,16 @@ impl ProviderInputs {
         let paths = config
             .proxy_providers
             .values()
+            // Inline payloads have no origin and never join a shared-path check.
+            .filter(|p| p.kind != ProxyProviderKind::Inline)
             .map(|p| &p.path)
-            .chain(config.rule_provider_caches.values().map(|p| &p.path));
+            .chain(
+                config
+                    .rule_provider_caches
+                    .values()
+                    .filter(|p| p.kind != ProxyProviderKind::Inline)
+                    .map(|p| &p.path),
+            );
         let mut seen = BTreeMap::new();
         for path in paths {
             // Private paths are absolute, component-checked and symlink-free.
@@ -359,6 +367,12 @@ impl Config {
                 .map(|p| (p.kind, &p.path)),
         }
         .ok_or_else(|| ProviderRefreshError::new("provider-not-found", "unknown provider"))?;
+        if kind == ProxyProviderKind::Inline {
+            return Err(ProviderRefreshError::new(
+                "provider-not-refreshable",
+                "inline providers have no refresh source",
+            ));
+        }
         let original = self.provider_source.as_deref().ok_or_else(|| {
             ProviderRefreshError::new(
                 "provider-validation-source-required",

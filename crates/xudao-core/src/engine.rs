@@ -1629,19 +1629,30 @@ fn validate_embedded_config(config: &Config) -> Result<(), CoreError> {
     if embedded_dns_listen_addr(&config.dns) != EMBEDDED_DNS_LISTEN {
         return Err(unsupported("DNS listen address other than 127.0.0.1:0"));
     }
-    if config
+    let remote_proxy = config
         .proxy_providers
         .values()
+        .any(|provider| match provider.kind {
+            ProxyProviderKind::File => provider.url.is_some(),
+            // A pure inline payload carries no URL, download selector or file origin.
+            ProxyProviderKind::Inline => {
+                provider.url.is_some()
+                    || provider.proxy.is_some()
+                    || !provider.path.as_os_str().is_empty()
+            }
+            ProxyProviderKind::Http => true,
+        });
+    let remote_rule = config
+        .rule_provider_caches
+        .values()
         .any(|provider| provider.kind != ProxyProviderKind::File || provider.url.is_some())
-        || config
-            .rule_provider_caches
-            .values()
-            .any(|provider| provider.kind != ProxyProviderKind::File || provider.url.is_some())
-        || config
-            .rule_providers
-            .values()
-            .any(|provider| provider.kind != ProxyProviderKind::File)
-    {
+        || config.rule_providers.values().any(|provider| {
+            !matches!(
+                provider.kind,
+                ProxyProviderKind::File | ProxyProviderKind::Inline
+            )
+        });
+    if remote_proxy || remote_rule {
         return Err(unsupported("remote providers"));
     }
     Ok(())
@@ -4624,6 +4635,23 @@ impl ProxyView {
     }
 }
 
+/// Resolve a provider name like the control API: exact first, then the first
+/// case-insensitive match in BTree order. Manual updates must target the same
+/// provider the caller observed through GET.
+fn find_provider<'a, T>(
+    providers: &'a BTreeMap<String, T>,
+    name: &str,
+) -> Option<(&'a str, &'a T)> {
+    providers
+        .get_key_value(name)
+        .or_else(|| {
+            providers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        })
+        .map(|(key, provider)| (key.as_str(), provider))
+}
+
 impl Engine {
     fn running(&self) -> Option<Arc<Mutex<RunningGeneration>>> {
         self.running
@@ -4639,6 +4667,20 @@ impl Engine {
         source: ProviderSource,
         name: &str,
     ) -> Result<(), ProviderRefreshError> {
+        // Resolve the same canonical provider GET exposes, then make an
+        // inline refresh a verified no-op instead of a file or cache read.
+        let config = Arc::clone(&self.current().config);
+        let resolved = match source {
+            ProviderSource::Proxy => find_provider(&config.proxy_providers, name)
+                .map(|(canonical, provider)| (canonical, provider.kind)),
+            ProviderSource::Rule => find_provider(&config.rule_providers, name)
+                .map(|(canonical, provider)| (canonical, provider.kind)),
+        };
+        let name = match resolved {
+            Some((_, ProxyProviderKind::Inline)) => return Ok(()),
+            Some((canonical, _)) => canonical,
+            None => name,
+        };
         let updates = self
             .running
             .read()
@@ -7248,6 +7290,7 @@ mod tests {
             filter: None,
             exclude_filter: None,
             additional_prefix: None,
+            additional_suffix: None,
             health_check,
             proxy: None,
             nodes,

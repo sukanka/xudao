@@ -94,6 +94,8 @@ pub(crate) struct RuleProviderInput {
     pub(crate) header: BTreeMap<String, StringOrList>,
     #[serde(default)]
     pub(crate) proxy: Option<String>,
+    #[serde(default)]
+    pub(crate) payload: Option<Vec<serde_yaml_ng::Value>>,
     #[serde(flatten)]
     pub(crate) extra: BTreeMap<String, serde::de::IgnoredAny>,
 }
@@ -105,6 +107,18 @@ pub(crate) fn normalize_headers(
         .into_iter()
         .map(|(name, values)| (name, values.into_vec()))
         .collect()
+}
+
+fn yaml_value_kind(value: &serde_yaml_ng::Value) -> &'static str {
+    match value {
+        serde_yaml_ng::Value::Null => "null",
+        serde_yaml_ng::Value::Bool(_) => "boolean",
+        serde_yaml_ng::Value::Number(_) => "number",
+        serde_yaml_ng::Value::String(_) => "string",
+        serde_yaml_ng::Value::Sequence(_) => "sequence",
+        serde_yaml_ng::Value::Mapping(_) => "mapping",
+        serde_yaml_ng::Value::Tagged(_) => "tagged value",
+    }
 }
 
 pub(crate) fn warn_provider_interval(
@@ -137,6 +151,8 @@ pub(crate) struct ProviderSpec {
     pub proxy: Option<String>,
     /// Resolved local file or HTTP cache path.
     pub path: PathBuf,
+    /// Declared entries for an inline provider.
+    pub payload: Option<Arc<[String]>>,
 }
 
 #[derive(Debug)]
@@ -183,6 +199,7 @@ impl ProviderSet {
                 &format!("rule provider `{name}`"),
                 &provider.extra,
             );
+            let inline = provider.kind.eq_ignore_ascii_case("inline");
             let behavior = ProviderBehavior::parse(&provider.behavior).ok_or_else(|| {
                 ConfigError::Unsupported(format!(
                     "rule provider `{name}` uses unsupported behavior `{}`",
@@ -197,7 +214,7 @@ impl ProviderSet {
                     ))
                 })?,
             };
-            if format == ProviderFormat::Mrs && behavior == ProviderBehavior::Classical {
+            if !inline && format == ProviderFormat::Mrs && behavior == ProviderBehavior::Classical {
                 return Err(ConfigError::Unsupported(format!(
                     "rule provider `{name}` uses mrs with classical behavior; \
                      mrs supports domain or ipcidr [rule-provider-format]"
@@ -245,17 +262,69 @@ impl ProviderSet {
                     ));
                 }
                 (ProxyProviderKind::File, resolve_path(base, Path::new(path)))
+            } else if inline {
+                if provider.path.is_some() || provider.url.is_some() {
+                    warnings.push(format!(
+                        "rule provider `{name}` is inline; path and url are ignored"
+                    ));
+                }
+                if provider.proxy.is_some() || provider.interval.is_some() {
+                    warnings.push(format!(
+                        "rule provider `{name}` is inline; refresh and download settings are ignored"
+                    ));
+                }
+                // Inline payloads are typed entries, so format is ignored here
+                // and never selects a decoder or a filesystem read.
+                (ProxyProviderKind::Inline, PathBuf::new())
             } else {
                 return Err(ConfigError::Unsupported(format!(
-                    "rule provider `{name}` uses unsupported type `{}`; expected http or file",
+                    "rule provider `{name}` uses unsupported type `{}`; expected http, file or inline",
                     provider.kind
                 )));
             };
 
-            warn_provider_interval("rule provider", &name, provider.interval, warnings);
+            let payload = if kind == ProxyProviderKind::Inline {
+                let entries = provider.payload.ok_or_else(|| {
+                    ConfigError::Invalid(format!("rule provider `{name}` is missing payload"))
+                })?;
+                let mut entries_text = Vec::with_capacity(entries.len());
+                for (index, entry) in entries.into_iter().enumerate() {
+                    let text = match entry {
+                        serde_yaml_ng::Value::String(value) => value,
+                        // The reference accepts numeric scalars and rejects
+                        // booleans, null and structured values.
+                        serde_yaml_ng::Value::Number(value) => value.to_string(),
+                        other => {
+                            return Err(ConfigError::Invalid(format!(
+                                "rule provider `{name}` payload entry {} must be a string \
+                                 or number, found {}",
+                                index + 1,
+                                yaml_value_kind(&other)
+                            )));
+                        }
+                    };
+                    entries_text.push(text);
+                }
+                Some(Arc::from(entries_text))
+            } else {
+                if provider.payload.is_some() {
+                    return Err(ConfigError::Invalid(format!(
+                        "rule provider `{name}` sets payload without inline type"
+                    )));
+                }
+                None
+            };
+            if kind != ProxyProviderKind::Inline {
+                warn_provider_interval("rule provider", &name, provider.interval, warnings);
+            }
             let (url, interval_secs, headers) = match kind {
                 ProxyProviderKind::Http => (provider.url, provider.interval, headers),
                 ProxyProviderKind::File => (None, provider.interval, BTreeMap::new()),
+                ProxyProviderKind::Inline => (None, None, BTreeMap::new()),
+            };
+            let proxy = match kind {
+                ProxyProviderKind::Inline => None,
+                _ => provider.proxy,
             };
 
             providers.insert(
@@ -267,8 +336,9 @@ impl ProviderSet {
                     url,
                     interval_secs,
                     headers,
-                    proxy: provider.proxy,
+                    proxy,
                     path: resolved,
+                    payload,
                 },
             )?;
         }
@@ -313,6 +383,8 @@ impl ProviderSet {
     pub fn refresh_specs(&self) -> BTreeMap<String, RuleProviderCache> {
         self.specs
             .iter()
+            // Inline payloads have no origin to watch or download.
+            .filter(|(_, spec)| spec.kind != ProxyProviderKind::Inline)
             .map(|(name, spec)| {
                 (
                     name.clone(),
@@ -336,7 +408,10 @@ impl ProviderSet {
 
     pub(crate) fn validate_unused(&self, files: &ProviderFiles<'_>) -> Result<(), ConfigError> {
         for (name, spec) in &self.specs {
-            if (spec.kind == ProxyProviderKind::Http || files.embedded())
+            if (matches!(
+                spec.kind,
+                ProxyProviderKind::Http | ProxyProviderKind::Inline
+            ) || files.embedded())
                 && !self.loaded.contains_key(name)
             {
                 load_provider(files, name, spec)?.validate_unused(name)?;
@@ -476,6 +551,16 @@ fn load_provider(
     name: &str,
     spec: &ProviderSpec,
 ) -> Result<ProviderRules, ConfigError> {
+    if spec.kind == ProxyProviderKind::Inline {
+        let entries = spec.payload.as_deref().unwrap_or_default();
+        let count = validate_entries(name, entries.iter().map(String::as_str))?;
+        return compile_entries(
+            name,
+            spec.behavior,
+            count,
+            entries.iter().map(String::as_str),
+        );
+    }
     if spec.kind == ProxyProviderKind::Http
         && files.is_deferred(crate::ProviderSource::Rule, name, &spec.path)
     {
@@ -697,6 +782,7 @@ mod tests {
             headers: BTreeMap::new(),
             proxy: None,
             path,
+            payload: None,
         }
     }
 
@@ -874,6 +960,7 @@ mod tests {
                     headers,
                     proxy: Some("DIRECT".to_string()),
                     path: PathBuf::from("rules.txt"),
+                    payload: None,
                 },
             )
             .expect("insert");
@@ -1154,6 +1241,7 @@ mod tests {
                 format: Some("mrs".to_string()),
                 header: BTreeMap::new(),
                 proxy: None,
+                payload: None,
                 extra: BTreeMap::new(),
             },
         );
@@ -1167,5 +1255,61 @@ mod tests {
             error.to_string().contains("[rule-provider-format]"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn inline_payload_accepts_only_strings_and_numbers() {
+        fn inline(payload: &str) -> RuleProviderInput {
+            RuleProviderInput {
+                kind: "inline".to_string(),
+                behavior: "domain".to_string(),
+                path: None,
+                url: None,
+                interval: None,
+                format: None,
+                header: BTreeMap::new(),
+                proxy: None,
+                payload: Some(serde_yaml_ng::from_str(payload).expect("yaml payload")),
+                extra: BTreeMap::new(),
+            }
+        }
+
+        let mut files = ProviderFiles::load(None);
+        let mut providers = ProviderSet::load(
+            BTreeMap::from([("set".to_string(), inline("['example.com', 123, !!int 42]"))]),
+            None,
+            &mut files,
+            &mut Vec::new(),
+        )
+        .expect("string and numeric payload");
+        assert_eq!(
+            providers
+                .expand_with_files(&files, "set", "DIRECT")
+                .expect("expand")
+                .len(),
+            1
+        );
+
+        for (payload, kind) in [
+            ("[true]", "boolean"),
+            ("[null]", "null"),
+            ("[{a: b}]", "mapping"),
+        ] {
+            let mut files = ProviderFiles::load(None);
+            let error = match ProviderSet::load(
+                BTreeMap::from([("set".to_string(), inline(payload))]),
+                None,
+                &mut files,
+                &mut Vec::new(),
+            ) {
+                Ok(_) => panic!("invalid scalar was accepted"),
+                Err(error) => error,
+            };
+            assert!(
+                error.to_string().contains("must be a string or number"),
+                "{error}"
+            );
+            assert!(error.to_string().contains(kind), "{error}");
+        }
     }
 }

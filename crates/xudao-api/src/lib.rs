@@ -777,6 +777,7 @@ fn provider_vehicle_type(kind: ProxyProviderKind) -> &'static str {
     match kind {
         ProxyProviderKind::Http => "HTTP",
         ProxyProviderKind::File => "File",
+        ProxyProviderKind::Inline => "Inline",
     }
 }
 
@@ -1885,6 +1886,7 @@ mod tests {
                 filter: None,
                 exclude_filter: None,
                 additional_prefix: None,
+                additional_suffix: None,
                 health_check: HealthCheckConfig {
                     enabled: true,
                     url: Some(format!("http://{health}/generate_204")),
@@ -2100,6 +2102,7 @@ mod tests {
                 filter: None,
                 exclude_filter: None,
                 additional_prefix: None,
+                additional_suffix: None,
                 health_check: HealthCheckConfig::default(),
                 proxy: None,
                 nodes: Vec::new(),
@@ -2165,6 +2168,7 @@ mod tests {
                 filter: None,
                 exclude_filter: None,
                 additional_prefix: None,
+                additional_suffix: None,
                 health_check: HealthCheckConfig::default(),
                 proxy: None,
                 nodes: vec!["node".to_string()],
@@ -2177,6 +2181,35 @@ mod tests {
                 behavior: "domain".to_string(),
                 format: "yaml".to_string(),
                 rule_count: 2,
+            },
+        );
+        config
+            .outbounds
+            .insert("inline-node".to_string(), Outbound::Direct);
+        config.proxy_providers.insert(
+            "inline_sub".to_string(),
+            ProxyProvider {
+                kind: ProxyProviderKind::Inline,
+                url: None,
+                path: PathBuf::new(),
+                interval_secs: None,
+                headers: BTreeMap::new(),
+                filter: None,
+                exclude_filter: None,
+                additional_prefix: None,
+                additional_suffix: None,
+                health_check: HealthCheckConfig::default(),
+                proxy: None,
+                nodes: vec!["inline-node".to_string()],
+            },
+        );
+        config.rule_providers.insert(
+            "inline_ads".to_string(),
+            RuleProvider {
+                kind: ProxyProviderKind::Inline,
+                behavior: "domain".to_string(),
+                format: "mrs".to_string(),
+                rule_count: 3,
             },
         );
         let engine = Arc::new(Engine::new(config).expect("engine"));
@@ -2218,6 +2251,11 @@ mod tests {
         assert_eq!(node["alive"], true);
         assert_eq!(node["delay"], 0);
         assert_eq!(node["history"], json!([]));
+        let inline = &value["providers"]["inline_sub"];
+        assert_eq!(inline["type"], "Proxy");
+        assert_eq!(inline["vehicleType"], "Inline");
+        assert_eq!(inline["proxies"][0]["name"], "inline-node");
+        assert!(inline.get("subscriptionInfo").is_none());
 
         let rules = request(
             server.address(),
@@ -2231,6 +2269,11 @@ mod tests {
         assert_eq!(provider["vehicleType"], "File");
         assert_eq!(provider["behavior"], "domain");
         assert_eq!(provider["ruleCount"], 2);
+        let inline = &value["providers"]["inline_ads"];
+        assert_eq!(inline["type"], "Rule");
+        assert_eq!(inline["vehicleType"], "Inline");
+        assert_eq!(inline["behavior"], "domain");
+        assert_eq!(inline["ruleCount"], 3);
 
         let provider_detail = request(
             server.address(),
@@ -2277,6 +2320,110 @@ mod tests {
         )
         .await;
         assert!(missing_rule.starts_with("HTTP/1.1 404"), "{missing_rule}");
+
+        for path in [
+            "/providers/proxies/inline_sub",
+            "/providers/rules/inline_ads",
+        ] {
+            let response = request(
+                server.address(),
+                &format!("PUT {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
+            assert!(response.starts_with("HTTP/1.1 204"), "{path}: {response}");
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_puts_resolve_the_same_canonical_provider_as_get() {
+        fn provider(kind: ProxyProviderKind, node: &str) -> ProxyProvider {
+            ProxyProvider {
+                kind,
+                url: None,
+                path: PathBuf::new(),
+                interval_secs: None,
+                headers: BTreeMap::new(),
+                filter: None,
+                exclude_filter: None,
+                additional_prefix: None,
+                additional_suffix: None,
+                health_check: HealthCheckConfig::default(),
+                proxy: None,
+                nodes: vec![node.to_string()],
+            }
+        }
+
+        let mut config = Config::default();
+        for node in ["one-node", "local-inline", "file-node"] {
+            config.outbounds.insert(node.to_string(), Outbound::Direct);
+        }
+        config.proxy_providers.insert(
+            "One".into(),
+            provider(ProxyProviderKind::Inline, "one-node"),
+        );
+        config.proxy_providers.insert(
+            "Local".into(),
+            provider(ProxyProviderKind::Inline, "local-inline"),
+        );
+        let mut file = provider(ProxyProviderKind::File, "file-node");
+        file.path = PathBuf::from("local.yaml");
+        config.proxy_providers.insert("local".into(), file);
+        for (name, kind) in [
+            ("Rules", ProxyProviderKind::Inline),
+            ("rules", ProxyProviderKind::File),
+        ] {
+            config.rule_providers.insert(
+                name.into(),
+                RuleProvider {
+                    kind,
+                    behavior: "domain".into(),
+                    format: "yaml".into(),
+                    rule_count: 0,
+                },
+            );
+        }
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        let server = start(
+            engine,
+            ApiConfig {
+                listen: "127.0.0.1:0".parse().expect("listen"),
+                secret: None,
+            },
+        )
+        .await
+        .expect("API server");
+
+        for path in [
+            "/providers/proxies/ONE",
+            "/providers/proxies/LOCAL",
+            "/providers/rules/RULES",
+        ] {
+            let get = request(
+                server.address(),
+                &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
+            assert!(get.starts_with("HTTP/1.1 200"), "{path}: {get}");
+            let value: Value = serde_json::from_str(response_body(&get)).expect("provider JSON");
+            assert_eq!(value["vehicleType"], "Inline");
+
+            let put = request(
+                server.address(),
+                &format!("PUT {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
+            assert!(put.starts_with("HTTP/1.1 204"), "{path}: {put}");
+        }
+
+        let missing = request(
+            server.address(),
+            "PUT /providers/proxies/missing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            !missing.starts_with("HTTP/1.1 204"),
+            "unknown provider must fail: {missing}"
+        );
     }
 
     #[tokio::test]
@@ -2307,6 +2454,7 @@ mod tests {
                 filter: None,
                 exclude_filter: None,
                 additional_prefix: None,
+                additional_suffix: None,
                 health_check: HealthCheckConfig {
                     enabled: true,
                     url: Some(format!("http://{health}/generate_204")),
