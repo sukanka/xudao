@@ -4,6 +4,7 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use hickory_proto::op::ResponseCode;
 use rustls::pki_types::ServerName;
 use url::Url;
 
@@ -15,6 +16,9 @@ pub struct Nameserver {
     pub kind: NameserverKind,
     /// Explicit selector from `url#proxy`; untagged endpoints may follow routing rules.
     pub proxy: Option<String>,
+    /// `#RULES` written in configuration, which asks the routing rules to pick
+    /// the outbound. It is a policy mode, never a resolved proxy identity.
+    pub rules: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +41,8 @@ pub enum NameserverKind {
     },
     /// DNS over QUIC (RFC 9250), default port 853.
     Quic { host: String, port: u16 },
+    /// Answer locally with a fixed response code, without any upstream traffic.
+    Rcode(ResponseCode),
 }
 
 impl NameserverKind {
@@ -47,7 +53,8 @@ impl NameserverKind {
             Self::Udp(_) | Self::UdpHost { .. } | Self::Quic { .. }
         );
         match self {
-            Self::System => None,
+            // Local answers and system expansion need no outbound endpoint.
+            Self::System | Self::Rcode(_) => None,
             Self::Udp(addr) | Self::Tcp(addr) => {
                 Some((addr.ip().to_string().into(), addr.port(), udp))
             }
@@ -71,28 +78,46 @@ impl Nameserver {
         }
 
         // mihomo selects the proxy with the last `#`, so that URL fragments
-        // remain part of the URL.
-        let (value, proxy) = match raw.rsplit_once('#') {
-            Some((value, proxy)) => {
-                let proxy = proxy.trim();
-                (value.trim(), (!proxy.is_empty()).then(|| proxy.to_string()))
-            }
+        // remain part of the URL. A fragment may carry `&`-separated
+        // parameters too, and those are never proxy selectors.
+        let (value, fragment) = match raw.rsplit_once('#') {
+            Some((value, fragment)) => (value.trim(), Some(fragment)),
             None => (raw, None),
         };
+        let scan = scan_fragment(fragment)?;
+        let proxy = scan.proxy;
+        let rules = scan.rules;
         if value.is_empty() {
-            return Err(DnsError::Config(format!(
-                "DNS server `{raw}` has no value before its proxy selector"
-            )));
+            return Err(DnsError::Config(
+                "DNS server has no value before its proxy selector".to_string(),
+            ));
         }
 
         let kind = if value.eq_ignore_ascii_case("system") {
             NameserverKind::System
+        } else if value.eq_ignore_ascii_case("system://") {
+            // The reference accepts the URL-shaped alias for the same upstream.
+            NameserverKind::System
+        } else if value.eq_ignore_ascii_case("dhcp://system") {
+            // The reference keeps this older DHCP spelling for the system resolver.
+            NameserverKind::System
+        } else if value
+            .get(..7)
+            .is_some_and(|head| head.eq_ignore_ascii_case("dhcp://"))
+        {
+            return Err(DnsError::Config(
+                "DNS server dhcp:// address is unsupported; only dhcp://system is accepted"
+                    .to_string(),
+            ));
+        } else if let Some(rest) = value.strip_prefix("rcode://") {
+            parse_rcode(rest)?
         } else if let Some(rest) = value.strip_prefix("udp://") {
             match parse_ip_socket(rest, 53, value) {
                 Ok(address) => NameserverKind::Udp(address),
                 Err(DnsError::Unsupported(_))
                     if effective_proxy(proxy.as_deref()).is_some()
-                        || (respect_rules && proxy.is_none()) =>
+                        || (respect_rules && proxy.is_none())
+                        || rules =>
                 {
                     let (host, port) = parse_host_port(rest, 53, value)?;
                     if rest.trim_start().starts_with('[')
@@ -127,15 +152,20 @@ impl Nameserver {
             NameserverKind::Udp(SocketAddr::new(ip, 53))
         } else {
             return Err(DnsError::Config(format!(
-                "DNS server `{value}` must be `system`, an IP address, or a udp://, tcp://, tls://, https://, or quic:// URL"
+                "DNS server `{value}` must be `system`, `system://`, `rcode://<code>`, an IP address, or a udp://, tcp://, tls://, https://, or quic:// URL"
             )));
         };
 
-        Ok(Self { kind, proxy })
+        Ok(Self { kind, proxy, rules })
     }
 
     pub fn is_proxied(&self) -> bool {
-        self.proxy.is_some()
+        self.proxy.is_some() || self.rules
+    }
+
+    /// Explicit `#RULES` asks the routing rules to choose the outbound.
+    pub(crate) fn explicit_rules(&self) -> bool {
+        self.rules
     }
 
     pub(crate) fn effective_proxy(&self) -> Option<&str> {
@@ -148,7 +178,10 @@ impl Nameserver {
             | NameserverKind::Tls { host, .. }
             | NameserverKind::Https { host, .. }
             | NameserverKind::Quic { host, .. } => Some(host),
-            NameserverKind::System | NameserverKind::Udp(_) | NameserverKind::Tcp(_) => None,
+            NameserverKind::System
+            | NameserverKind::Rcode(_)
+            | NameserverKind::Udp(_)
+            | NameserverKind::Tcp(_) => None,
         }
     }
 }
@@ -169,15 +202,138 @@ impl fmt::Display for Nameserver {
                 Ok(ip) => write!(formatter, "quic://{}", SocketAddr::new(ip, *port)),
                 Err(_) => write!(formatter, "quic://{host}:{port}"),
             },
+            NameserverKind::Rcode(code) => write!(formatter, "rcode://{}", rcode_name(*code)),
         }?;
-        if let Some(proxy) = &self.proxy {
+        if self.rules {
+            write!(formatter, "#{RULES_SELECTOR}")?;
+        } else if let Some(proxy) = &self.proxy {
             write!(formatter, "#{proxy}")?;
         }
         Ok(())
     }
 }
 
+/// Response-code names accepted after `rcode://`, in both directions.
+const RCODE_NAMES: &[(&str, ResponseCode)] = &[
+    ("success", ResponseCode::NoError),
+    ("format_error", ResponseCode::FormErr),
+    ("server_failure", ResponseCode::ServFail),
+    ("name_error", ResponseCode::NXDomain),
+    ("not_implemented", ResponseCode::NotImp),
+    ("refused", ResponseCode::Refused),
+    // Accepted spellings from earlier releases and common profile idioms.
+    ("noerror", ResponseCode::NoError),
+    ("nxdomain", ResponseCode::NXDomain),
+    ("servfail", ResponseCode::ServFail),
+    ("notimp", ResponseCode::NotImp),
+    ("formerr", ResponseCode::FormErr),
+];
+
+fn parse_rcode(rest: &str) -> Result<NameserverKind, DnsError> {
+    let name = rest.trim();
+    RCODE_NAMES
+        .iter()
+        .find(|(alias, _)| alias.eq_ignore_ascii_case(name))
+        .map(|(_, code)| NameserverKind::Rcode(*code))
+        .ok_or_else(|| {
+            DnsError::Config(
+                "DNS server has an unsupported response code; expected success, format_error, server_failure, name_error, not_implemented, or refused"
+                    .to_string(),
+            )
+        })
+}
+
+fn rcode_name(code: ResponseCode) -> &'static str {
+    RCODE_NAMES
+        .iter()
+        .find(|(_, candidate)| *candidate == code)
+        .map_or("unknown", |(name, _)| name)
+}
+
+/// One classified `#` fragment of a DNS server entry.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct FragmentScan {
+    /// Explicit proxy selector.
+    pub proxy: Option<String>,
+    /// `#RULES` policy mode; it is not a proxy identity.
+    pub rules: bool,
+    /// Number of unsupported `name=value` parameters, capped and name-free.
+    pub hints: usize,
+    /// An `h3` parameter is present. Reported explicitly as HTTP/3.
+    pub h3: bool,
+    /// A parameter other than `h3` is present, tracked independently so
+    /// repeated H3 hints never produce the generic category.
+    pub other: bool,
+}
+
+/// Most distinct unsupported fragment parameters tracked per entry.
+const MAX_FRAGMENT_HINTS: usize = 4;
+/// Explicit selector that asks the routing rules to choose the outbound.
+pub(crate) const RULES_SELECTOR: &str = "RULES";
+
+/// Fragment parameters that would weaken or disable transport authentication.
+const SECURE_FRAGMENT_KEYS: &[&str] = &[
+    "skip-cert-verify",
+    "insecure",
+    "allow-insecure",
+    "no-verify",
+];
+
+/// Classify the `#` fragment of a DNS server entry.
+///
+/// The reference separates the proxy selector from `&`-joined parameters, as in
+/// `https://host/dns-query#DNS&h3=true`. A parameter key is never a proxy
+/// selector, and a security-weakening parameter is rejected instead of ignored.
+pub(crate) fn scan_fragment(fragment: Option<&str>) -> Result<FragmentScan, DnsError> {
+    let Some(fragment) = fragment else {
+        return Ok(FragmentScan::default());
+    };
+    let mut scan = FragmentScan::default();
+    for token in fragment.split('&') {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let (name, is_parameter) = match token.split_once('=') {
+            Some((name, _value)) => (name.trim(), true),
+            None => (token, false),
+        };
+        if SECURE_FRAGMENT_KEYS
+            .iter()
+            .any(|key| name.eq_ignore_ascii_case(key))
+        {
+            return Err(DnsError::Config(format!(
+                "DNS server fragment `{name}` disables TLS certificate verification, which is unsupported"
+            )));
+        }
+        if is_parameter {
+            // Bounded, name-free: a hostile or private key is never retained or
+            // printed, and counting stays linear.
+            scan.hints = scan.hints.saturating_add(1).min(MAX_FRAGMENT_HINTS);
+            if name.eq_ignore_ascii_case("h3") {
+                scan.h3 = true;
+            } else {
+                scan.other = true;
+            }
+            continue;
+        }
+        if scan.proxy.is_some() || scan.rules {
+            return Err(DnsError::Config(
+                "DNS server fragment has more than one proxy selector".to_string(),
+            ));
+        }
+        if token.eq_ignore_ascii_case(RULES_SELECTOR) {
+            scan.rules = true;
+        } else {
+            scan.proxy = Some(token.to_string());
+        }
+    }
+    Ok(scan)
+}
+
 fn effective_proxy(proxy: Option<&str>) -> Option<&str> {
+    // Only the `DIRECT` mode is not a proxy. A selected leaf may legitimately
+    // be named `RULES`, so it must keep its identity.
     proxy.filter(|proxy| !proxy.eq_ignore_ascii_case("DIRECT"))
 }
 
@@ -604,5 +760,141 @@ mod tests {
             Nameserver::parse("tls://dns.example/path"),
             Err(DnsError::Config(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod rcode_tests {
+    use super::*;
+
+    #[test]
+    fn parses_named_response_codes() {
+        for (raw, expected) in [
+            ("rcode://success", ResponseCode::NoError),
+            ("rcode://format_error", ResponseCode::FormErr),
+            ("rcode://server_failure", ResponseCode::ServFail),
+            ("rcode://name_error", ResponseCode::NXDomain),
+            ("rcode://not_implemented", ResponseCode::NotImp),
+            ("rcode://noerror", ResponseCode::NoError),
+            ("rcode://refused", ResponseCode::Refused),
+            ("rcode://nxdomain", ResponseCode::NXDomain),
+            ("rcode://name_error", ResponseCode::NXDomain),
+            ("rcode://servfail", ResponseCode::ServFail),
+            ("rcode://notimp", ResponseCode::NotImp),
+            ("rcode://formerr", ResponseCode::FormErr),
+        ] {
+            let parsed = Nameserver::parse(raw).expect("parse");
+            assert!(
+                matches!(&parsed.kind, NameserverKind::Rcode(code) if *code == expected),
+                "{raw}"
+            );
+        }
+        assert!(Nameserver::parse("rcode://bogus").is_err());
+        assert_eq!(
+            Nameserver::parse("rcode://nxdomain")
+                .expect("parse")
+                .to_string(),
+            "rcode://name_error"
+        );
+    }
+
+    #[test]
+    fn system_url_alias_matches_plain_system() {
+        assert_eq!(
+            Nameserver::parse("system://").expect("parse"),
+            Nameserver::parse("system").expect("parse")
+        );
+    }
+}
+
+#[cfg(test)]
+mod fragment_tests {
+    use super::*;
+
+    #[test]
+    fn parameters_never_become_proxy_selectors() {
+        let parsed = Nameserver::parse("https://dns.test/dns-query#DNS&h3=true").expect("parse");
+        assert_eq!(parsed.proxy.as_deref(), Some("DNS"));
+        assert_eq!(scan_fragment(Some("DNS&h3=true")).expect("scan").hints, 1);
+
+        let hint_only = Nameserver::parse("https://dns.test/dns-query#h3=true").expect("parse");
+        assert!(
+            hint_only.proxy.is_none(),
+            "a parameter must never become a proxy selector"
+        );
+
+        for raw in [
+            "https://dns.test/dns-query#RULES",
+            "https://dns.test/dns-query#RULES&h3=true",
+        ] {
+            let parsed = Nameserver::parse(raw).expect("parse");
+            assert!(parsed.explicit_rules(), "{raw}");
+            assert!(parsed.effective_proxy().is_none(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn security_weakening_fragments_are_rejected() {
+        for raw in [
+            "tls://1.1.1.1#skip-cert-verify",
+            "https://1.1.1.1/dns-query#insecure=true",
+            "tls://1.1.1.1#DIRECT&no-verify",
+        ] {
+            assert!(Nameserver::parse(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn two_selectors_are_rejected() {
+        for raw in [
+            "https://1.1.1.1/dns-query#first&second",
+            "https://1.1.1.1/dns-query#RULES&DNS",
+            "https://1.1.1.1/dns-query#DNS&RULES",
+        ] {
+            assert!(Nameserver::parse(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn fragment_hint_count_is_bounded_and_name_free() {
+        let scan = scan_fragment(Some("a=1&b=2&c=3&d=4&e=5&f=6")).expect("scan");
+        assert_eq!(scan.hints, 4);
+        assert!(scan.other);
+        assert!(!scan.h3);
+        assert!(scan.proxy.is_none());
+
+        for (fragment, h3, other) in [
+            ("h3=true&h3=true", true, false),
+            ("h3=false&h3=true", true, false),
+            ("x=1&y=2", false, true),
+            ("h3=true&x=1", true, true),
+        ] {
+            let scan = scan_fragment(Some(fragment)).expect("scan");
+            assert_eq!(scan.h3, h3, "{fragment}");
+            assert_eq!(scan.other, other, "{fragment}");
+            assert!(scan.proxy.is_none(), "{fragment}");
+        }
+    }
+
+    #[test]
+    fn malformed_fragments_do_not_echo_input() {
+        let error = Nameserver::parse("#private-key=private-value")
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("private-key"));
+        assert!(error.contains("no value"));
+    }
+
+    #[test]
+    fn rcode_and_dhcp_diagnostics_do_not_echo_input() {
+        let error = Nameserver::parse("rcode://private-internal-name")
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("private-internal-name"));
+        assert_eq!(
+            Nameserver::parse("dhcp://system").expect("parse"),
+            Nameserver::parse("system").expect("parse")
+        );
+        assert!(Nameserver::parse("dhcp://eth0-private").is_err());
     }
 }

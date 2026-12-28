@@ -433,6 +433,7 @@ mod tests {
         NameserverSet::new(vec![Nameserver {
             kind: NameserverKind::Udp(SocketAddr::from((ip, 53))),
             proxy: None,
+            rules: false,
         }])
     }
 

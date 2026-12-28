@@ -7,7 +7,24 @@ use serde::Deserialize;
 use crate::error::ConfigError;
 use crate::model::{DnsConfig, DnsServerSpec, FakeIpFilterMode};
 
-const KNOWN_SCHEMES: &[&str] = &["udp", "tcp", "https", "tls", "quic"];
+const KNOWN_SCHEMES: &[&str] = &["udp", "tcp", "https", "tls", "quic", "rcode", "dhcp"];
+
+/// Response codes `rcode://` can answer locally.
+const RCODE_NAMES: &[&str] = &[
+    "success",
+    "format_error",
+    "server_failure",
+    "name_error",
+    "not_implemented",
+    "refused",
+    // Accepted spellings from earlier releases and common profile idioms.
+    "noerror",
+    "refused",
+    "nxdomain",
+    "servfail",
+    "notimp",
+    "formerr",
+];
 
 /// Upper bound for a configured DNS answer cache. Larger values are rejected
 /// while loading so a typo or hostile profile cannot request unbounded memory.
@@ -229,9 +246,21 @@ pub(crate) fn parse_servers(
 }
 
 pub(crate) fn parse_server(raw: &str, field: &str) -> Result<DnsServerSpec, ConfigError> {
-    let spec = DnsServerSpec::parse(raw);
+    let mut spec = DnsServerSpec::parse(raw);
     validate_value(&spec.value, field)?;
+    // Every frontend and the downstream system-resolver sweep compare the
+    // stored value, so spell the aliases as the canonical `system`.
+    if is_system_alias(&spec.value) {
+        spec.value = "system".to_string();
+    }
     Ok(spec)
+}
+
+/// `system`, `system://` and the reference's `dhcp://system` are one upstream.
+fn is_system_alias(value: &str) -> bool {
+    value.eq_ignore_ascii_case("system")
+        || value.eq_ignore_ascii_case("system://")
+        || value.eq_ignore_ascii_case("dhcp://system")
 }
 
 /// A `hosts` entry: an IP address, a list of IP addresses, or a domain alias.
@@ -354,7 +383,7 @@ fn validate_value(value: &str, field: &str) -> Result<(), ConfigError> {
             "{field}: DNS server must not be empty"
         )));
     }
-    if value.eq_ignore_ascii_case("system") {
+    if is_system_alias(value) {
         return Ok(());
     }
 
@@ -362,8 +391,25 @@ fn validate_value(value: &str, field: &str) -> Result<(), ConfigError> {
         let scheme = scheme.to_ascii_lowercase();
         if !KNOWN_SCHEMES.contains(&scheme.as_str()) {
             return Err(ConfigError::Invalid(format!(
-                "{field}: DNS server uses an unsupported scheme; expected udp, tcp, https, tls, or quic"
+                "{field}: DNS server uses an unsupported scheme; expected udp, tcp, https, tls, quic, rcode, or dhcp://system"
             )));
+        }
+        if scheme == "dhcp" {
+            return Err(ConfigError::Invalid(format!(
+                "{field}: DNS server dhcp:// address is unsupported; only dhcp://system is accepted"
+            )));
+        }
+        if scheme == "rcode" {
+            return if RCODE_NAMES
+                .iter()
+                .any(|known| rest.trim().eq_ignore_ascii_case(known))
+            {
+                Ok(())
+            } else {
+                Err(ConfigError::Invalid(format!(
+                    "{field}: DNS server has an unsupported response code; expected success, refused, nxdomain, name_error, servfail, notimp, or formerr"
+                )))
+            };
         }
         if rest.trim().is_empty() || rest.starts_with('/') {
             return Err(ConfigError::Invalid(format!(
@@ -398,6 +444,12 @@ mod tests {
             "https://1.1.1.1/dns-query",
             "tls://dns.example",
             "quic://dns.example:853",
+            "system://",
+            "rcode://success",
+            "rcode://refused",
+            "rcode://nxdomain",
+            "rcode://name_error",
+            "rcode://servfail",
         ] {
             assert!(parse_server(value, "dns.nameserver").is_ok(), "{value}");
         }
@@ -409,6 +461,26 @@ mod tests {
         assert!(parse_server("dns.example", "dns.nameserver").is_err());
         assert!(parse_server("https://", "dns.nameserver").is_err());
         assert!(parse_server("", "dns.nameserver").is_err());
+        assert!(parse_server("rcode://bogus", "dns.nameserver").is_err());
+    }
+
+    #[test]
+    fn normalizes_system_aliases_and_rcode_names() {
+        for (raw, expected) in [("system://", "system"), ("dhcp://system", "system")] {
+            let spec = parse_server(raw, "dns.nameserver").expect(raw);
+            assert_eq!(spec.value, expected, "{raw}");
+        }
+        for raw in [
+            "rcode://success",
+            "rcode://format_error",
+            "rcode://server_failure",
+            "rcode://name_error",
+            "rcode://not_implemented",
+            "rcode://refused",
+        ] {
+            assert!(parse_server(raw, "dns.nameserver").is_ok(), "{raw}");
+        }
+        assert!(parse_server("dhcp://eth0", "dns.nameserver").is_err());
     }
 
     #[test]

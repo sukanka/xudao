@@ -795,3 +795,188 @@ async fn explicit_direct_selectors_are_eligible_but_proxy_selectors_are_not() {
         )));
     }
 }
+
+#[tokio::test]
+async fn rcode_upstreams_answer_locally_without_traffic() {
+    for (raw, expected) in [
+        ("rcode://success", ResponseCode::NoError),
+        ("rcode://nxdomain", ResponseCode::NXDomain),
+        ("rcode://name_error", ResponseCode::NXDomain),
+        ("rcode://refused", ResponseCode::Refused),
+        ("rcode://servfail", ResponseCode::ServFail),
+        ("rcode://notimp", ResponseCode::NotImp),
+        ("rcode://formerr", ResponseCode::FormErr),
+    ] {
+        let resolver = Resolver::new(ResolverOptions::new([raw])).unwrap();
+        assert!(matches!(
+            resolver.normal.servers()[0].kind,
+            NameserverKind::Rcode(_)
+        ));
+        let message = resolver
+            .exchange(Name::from_ascii("blocked.test").unwrap(), RecordType::A)
+            .await
+            .unwrap_or_else(|error| panic!("{raw}: {error}"));
+        assert_eq!(message.metadata.response_code, expected, "{raw}");
+        assert!(message.answers.is_empty(), "{raw}");
+        assert_eq!(message.queries.len(), 1, "{raw}");
+    }
+}
+
+#[tokio::test]
+async fn repeated_h3_hints_emit_only_the_h3_warning() {
+    for order in [
+        [
+            "rcode://success#h3=true&h3=true",
+            "rcode://refused#h3=false&h3=true",
+        ],
+        [
+            "rcode://refused#h3=false&h3=true",
+            "rcode://success#h3=true&h3=true",
+        ],
+    ] {
+        let mut options = ResolverOptions::new(order);
+        options.respect_rules = true;
+        let resolver = Resolver::new(options).unwrap();
+        let warnings = resolver.warnings();
+        assert_eq!(
+            warnings.iter().filter(|w| w.contains("HTTP/3")).count(),
+            1,
+            "one HTTP/3 warning: {warnings:?}"
+        );
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|w| w.contains("unsupported parameters"))
+                .count(),
+            0,
+            "repeated H3 hints must not add the generic warning: {warnings:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn fragment_warning_categories_are_independent_of_order() {
+    for order in [
+        ["rcode://success#other=1", "rcode://refused#h3=true&h3=true"],
+        ["rcode://refused#h3=true&h3=true", "rcode://success#other=1"],
+    ] {
+        let mut options = ResolverOptions::new(order);
+        options.respect_rules = true;
+        let resolver = Resolver::new(options).unwrap();
+        let warnings = resolver.warnings();
+        let h3 = warnings.iter().filter(|w| w.contains("HTTP/3")).count();
+        let other = warnings
+            .iter()
+            .filter(|w| w.contains("unsupported parameters"))
+            .count();
+        assert_eq!(h3, 1, "HTTP/3 category must appear once: {warnings:?}");
+        assert_eq!(other, 1, "other category must appear once: {warnings:?}");
+    }
+}
+
+#[tokio::test]
+async fn fragment_hints_warn_once_without_echoing_private_text() {
+    let mut h3 = ResolverOptions::new(["rcode://success#h3=true"]);
+    h3.respect_rules = true;
+    let warnings = Resolver::new(h3).unwrap().warnings().to_vec();
+    let h3_warning: Vec<_> = warnings
+        .iter()
+        .filter(|warning| warning.contains("HTTP/3"))
+        .collect();
+    assert_eq!(h3_warning.len(), 1);
+    assert!(h3_warning[0].contains("h3"));
+
+    let mut other = ResolverOptions::new(["rcode://success#secret-internal=1"]);
+    other.respect_rules = true;
+    let warnings = Resolver::new(other).unwrap().warnings().to_vec();
+    let generic: Vec<_> = warnings
+        .iter()
+        .filter(|warning| warning.contains("unsupported parameters"))
+        .collect();
+    assert_eq!(generic.len(), 1);
+    assert!(!generic[0].contains("secret-internal"));
+}
+
+#[tokio::test]
+async fn selected_leaf_named_rules_keeps_its_identity() {
+    for strict in [false, true] {
+        let dialer = RecordingDialer::new("RULES");
+        let mut options = if strict {
+            let mut options = strict_options(&dialer);
+            options.nameservers = vec!["udp://dns.test:53#RULES".into()];
+            options
+        } else {
+            let mut options = ResolverOptions::new(["udp://dns.test:53#RULES"]);
+            options.respect_rules = false;
+            options
+        };
+        options.dialer = Some(dialer.clone());
+        let resolver = Resolver::new(options).unwrap();
+        let resolved = if strict {
+            resolver.resolve_proxy_target("client.test").await
+        } else {
+            resolver.resolve("client.test", RecordType::A).await
+        };
+        assert_eq!(resolved.unwrap(), [IpAddr::from(ANSWER)], "strict={strict}");
+        assert_eq!(
+            dialer.calls(),
+            [
+                Call::Select(None, "dns.test".into(), 53, true),
+                Call::Udp("RULES".into(), "dns.test".into(), 53)
+            ],
+            "a leaf named RULES must stay proxied (strict={strict})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn doq_route_keeps_a_leaf_named_rules() {
+    for strict in [false, true] {
+        let dialer = RecordingDialer::new("RULES");
+        let mut options = if strict {
+            let mut options = strict_options(&dialer);
+            options.nameservers = vec!["quic://127.0.0.1:853#RULES".into()];
+            options
+        } else {
+            ResolverOptions::new(["quic://127.0.0.1:853#RULES"])
+        };
+        options.dialer = Some(dialer.clone());
+        let resolver = Resolver::new(options).unwrap();
+        let server = Nameserver::parse("quic://127.0.0.1:853#RULES").unwrap();
+
+        // This is the route `query_doq` receives; it must keep the selected
+        // leaf named RULES instead of turning it into a direct dial.
+        let route = resolver
+            .upstream_route(&server, &server.kind, false)
+            .unwrap();
+        assert!(route.pinned, "strict={strict}");
+        assert_eq!(
+            route.server.proxy.as_deref(),
+            Some("RULES"),
+            "strict={strict}"
+        );
+        assert_eq!(
+            route.server.effective_proxy(),
+            Some("RULES"),
+            "a DoQ leaf named RULES must stay proxied (strict={strict})"
+        );
+        assert!(matches!(
+            dialer.calls().as_slice(),
+            [Call::Select(None, _, 853, true)]
+        ));
+    }
+}
+
+#[test]
+fn rcode_is_rejected_for_infrastructure_nameservers() {
+    // Positive control: this literal endpoint is valid on its own.
+    assert!(Resolver::new(ResolverOptions::new(["udp://127.0.0.1:53#DIRECT"])).is_ok());
+
+    let mut default = ResolverOptions::new(["udp://127.0.0.1:53#DIRECT"]);
+    default.default_nameservers = vec!["rcode://refused".into()];
+    assert!(Resolver::new(default).is_err(), "default-nameserver");
+
+    let mut proxy = ResolverOptions::new(["udp://127.0.0.1:53#DIRECT"]);
+    proxy.proxy_server_nameservers = vec!["rcode://nxdomain".into()];
+    assert!(Resolver::new(proxy).is_err(), "proxy-server-nameserver");
+}
