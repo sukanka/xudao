@@ -2606,13 +2606,27 @@ rules: ['MATCH,DIRECT']
             let loaded = load(path, false, false).expect("Android removes desktop listeners");
             assert!(loaded.config.inbounds.is_empty());
             assert!(loaded.config.api.is_none());
-            assert!(loaded.warnings.is_empty());
+            assert!(
+                loaded
+                    .warnings
+                    .iter()
+                    .all(|warning| warning.contains("Android ignores"))
+            );
 
             let loaded = load(path, false, true).expect("retained controller");
             assert!(loaded.config.api.is_some());
-            assert_eq!(loaded.warnings.len(), 1);
-            assert!(loaded.warnings[0].contains("[api-secret-blank]"));
-            assert!(!loaded.warnings[0].contains("user:pass"));
+            assert!(
+                loaded
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("[api-secret-blank]"))
+            );
+            assert!(
+                loaded
+                    .warnings
+                    .iter()
+                    .all(|warning| !warning.contains("user:pass"))
+            );
         }
         for keep_api in [false, true] {
             let error = load(&yaml, true, keep_api).expect_err("retained proxy");
@@ -2918,7 +2932,7 @@ rules: ['MATCH,auto']
             std::fs::File::open(path)
         });
         let error = load_private_config(&path, open.clone(), |_, _| Ok(()))
-            .expect_err("active access control");
+            .expect_err("retained access control");
         assert!(error.to_string().contains("[mihomo-inbound-access]"));
         load_private_config(&path, open, |config, _| {
             assert_eq!(

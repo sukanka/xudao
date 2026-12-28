@@ -548,3 +548,164 @@ fn loads_real_mihomo_config_when_configured() {
         );
     }
 }
+
+#[test]
+fn maps_conventional_and_custom_listeners_with_udp_and_users() {
+    let yaml = r#"
+mixed-port: 7890
+authentication: ['global:pass']
+listeners:
+  - name: socks-in
+    type: socks
+    port: 10808
+    udp: false
+    users:
+      - username: local
+        password: secret
+  - name: mixed-in
+    type: mixed
+    port: 10809
+rules: ['MATCH,DIRECT']
+"#;
+    let loaded = parse_mihomo(yaml).expect("mapped listeners");
+    let config = loaded.config;
+    assert!(config.inbound_access.contains_key("mixed"));
+    assert!(config.inbound_access.contains_key("socks-in"));
+    assert!(config.inbound_access.contains_key("mixed-in"));
+    assert!(!config.inbound_udp_enabled("socks-in"));
+    assert!(config.inbound_udp_enabled("mixed-in"));
+
+    let xudao_common::inbound::InboundAccess::Authenticate(verifier) =
+        config.resolve_inbound_access("socks-in", "127.0.0.1".parse().expect("ip"))
+    else {
+        panic!("local users should authenticate");
+    };
+    assert!(verifier.verify(b"local", b"secret"));
+    assert!(!verifier.verify(b"global", b"pass"));
+
+    let xudao_common::inbound::InboundAccess::Authenticate(verifier) =
+        config.resolve_inbound_access("mixed-in", "127.0.0.1".parse().expect("ip"))
+    else {
+        panic!("inherited global users should authenticate");
+    };
+    assert!(verifier.verify(b"global", b"pass"));
+
+    let loaded = parse_mihomo("mixed-port: 7890\nlan-allowed-ips: []\nrules: ['MATCH,DIRECT']\n")
+        .expect("explicit empty allow list");
+    assert!(matches!(
+        loaded
+            .config
+            .resolve_inbound_access("mixed", "192.0.2.1".parse().expect("ip")),
+        xudao_common::inbound::InboundAccess::Deny
+    ));
+}
+
+#[test]
+fn duplicate_listeners_and_field_free_configs_stay_safe() {
+    let duplicate = r#"
+listeners:
+  - {name: same, type: socks, port: 10808}
+  - {name: same, type: http, port: 10809}
+rules: ['MATCH,DIRECT']
+"#;
+    let error = parse_mihomo(duplicate).expect_err("duplicate listener name");
+    assert!(error.to_string().contains("[mihomo-inbound-access]"));
+
+    let loaded =
+        parse_mihomo("mixed-port: 7890\nrules: ['MATCH,DIRECT']\n").expect("no access fields");
+    assert!(loaded.config.inbound_access.is_empty());
+    assert!(loaded.config.inbound_udp_enabled("mixed"));
+}
+
+#[test]
+fn anonymous_udp_false_listeners_disable_udp() {
+    let yaml = r#"
+listeners:
+  - {name: anon-socks, type: socks, port: 10808, udp: false}
+  - {name: anon-mixed, type: mixed, port: 10809, udp: false, users: []}
+rules: ['MATCH,DIRECT']
+"#;
+    let loaded = parse_mihomo(yaml).expect("anonymous udp-disabled listeners");
+    let config = loaded.config;
+    for name in ["anon-socks", "anon-mixed"] {
+        assert!(config.inbound_access.contains_key(name));
+        assert!(!config.inbound_udp_enabled(name));
+        assert!(matches!(
+            config.resolve_inbound_access(name, "127.0.0.1".parse().expect("ip")),
+            xudao_common::inbound::InboundAccess::Exempt
+        ));
+    }
+}
+
+#[test]
+fn malformed_listener_exposure_fields_fail_closed() {
+    for listener in [
+        "{name: bad-udp, type: socks, port: 10808, udp: 'false'}",
+        "{name: bad-listen, type: socks, port: 10808, listen: 123}",
+        "{name: zero-port, type: socks, port: 0}",
+        "{name: http-udp, type: http, port: 10808, udp: false}",
+        "{name: \"bad\\nname\", type: socks, port: 10808}",
+    ] {
+        let yaml = format!("listeners:\n  - {listener}\nrules: ['MATCH,DIRECT']\n");
+        let error = parse_mihomo(&yaml).expect_err("malformed listener");
+        let message = error.to_string();
+        assert!(message.contains("[mihomo-inbound-access]"), "{message}");
+        assert!(!message.contains("bad-udp"), "{message}");
+        assert!(!message.contains("bad\\nname"), "{message}");
+    }
+
+    let duplicate = r#"
+listeners:
+  - {name: Case, type: socks, port: 10808}
+  - {name: case, type: http, port: 10809}
+rules: ['MATCH,DIRECT']
+"#;
+    let error = parse_mihomo(duplicate).expect_err("case-only duplicate name");
+    assert!(error.to_string().contains("[mihomo-inbound-access]"));
+    assert!(!error.to_string().contains("Case"));
+}
+
+#[test]
+fn global_credentials_are_validated_even_when_overridden() {
+    let yaml = r#"
+mixed-port: 7890
+authentication: ['user:']
+listeners:
+  - name: local
+    type: socks
+    port: 10808
+    users:
+      - username: local
+        password: pass
+rules: ['MATCH,DIRECT']
+"#;
+    let error = parse_mihomo(yaml).expect_err("invalid global credential");
+    assert!(error.to_string().contains("[mihomo-inbound-access]"));
+    assert!(!error.to_string().contains("user:"));
+}
+
+#[test]
+fn invalid_cidrs_and_explicit_empty_lists_are_classified() {
+    let error = parse_mihomo(
+        "mixed-port: 7890\nlan-allowed-ips: ['not-a-cidr']\nrules: ['MATCH,DIRECT']\n",
+    )
+    .expect_err("invalid CIDR");
+    assert!(error.to_string().contains("[mihomo-inbound-access]"));
+    assert!(!error.to_string().contains("not-a-cidr"));
+
+    let loaded = parse_mihomo(
+        "mixed-port: 7890\nauthentication: []\nlan-disallowed-ips: []\nskip-auth-prefixes: []\nrules: ['MATCH,DIRECT']\n",
+    )
+    .expect("explicit empty non-restricting lists");
+    assert!(loaded.config.inbound_access.is_empty());
+    assert!(loaded.config.inbound_udp_enabled("mixed"));
+
+    let loaded = parse_mihomo("mixed-port: 7890\nlan-allowed-ips: []\nrules: ['MATCH,DIRECT']\n")
+        .expect("explicit empty allow list");
+    assert!(matches!(
+        loaded
+            .config
+            .resolve_inbound_access("mixed", "192.0.2.1".parse().expect("ip")),
+        xudao_common::inbound::InboundAccess::Deny
+    ));
+}

@@ -44,6 +44,12 @@ const MAX_PROVIDER_OVERRIDE_BYTES: usize = 1024;
 /// Upper bound on rules compiled from `SUB-RULE` blocks. Every guarded entry
 /// repeats its parent condition, so the expansion is bounded before it is built.
 const MAX_SUB_RULE_RULES: usize = 100_000;
+/// Bounds for mapped access policy inputs.
+const MAX_ACCESS_USERS: usize = 256;
+const MAX_ACCESS_CIDRS: usize = 1024;
+const MAX_CUSTOM_LISTENERS: usize = 64;
+const MAX_MAPPED_INBOUNDS: usize = 64;
+const MAX_ACCESS_TEXT: usize = 4096;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -64,6 +70,8 @@ struct MihomoConfig {
     lan_allowed_ips: serde_yaml_ng::Value,
     #[serde(default)]
     lan_disallowed_ips: serde_yaml_ng::Value,
+    #[serde(default)]
+    skip_auth_prefixes: serde_yaml_ng::Value,
     #[serde(default)]
     mode: Option<String>,
     #[serde(default)]
@@ -882,14 +890,6 @@ pub(crate) fn parse_with_files(
         ));
     }
     warn_extra(&mut warnings, "top-level mihomo config", &raw.extra);
-    if !raw.listeners.is_empty() {
-        if !files.embedded() {
-            return Err(ConfigError::Unsupported(
-                "custom listeners are not implemented yet".into(),
-            ));
-        }
-        warnings.push("Android ignores configured custom listeners".into());
-    }
 
     let mode = match raw.mode.as_deref() {
         Some(value) => Mode::parse(value)
@@ -931,17 +931,6 @@ pub(crate) fn parse_with_files(
         warnings.push("geox-url contains an unknown key".to_owned());
     }
 
-    let unsupported_inbound_access = [
-        ("authentication", raw.authentication),
-        ("lan-allowed-ips", raw.lan_allowed_ips),
-        ("lan-disallowed-ips", raw.lan_disallowed_ips),
-    ]
-    .into_iter()
-    .find_map(|(key, value)| match value {
-        serde_yaml_ng::Value::Null => None,
-        serde_yaml_ng::Value::Sequence(items) if items.is_empty() => None,
-        _ => Some(key),
-    });
     let allow_lan = raw.allow_lan.unwrap_or(false);
     let bind = choose_bind(raw.bind_address.as_deref(), allow_lan);
     let mut inbounds = Vec::new();
@@ -955,12 +944,6 @@ pub(crate) fn parse_with_files(
         inbounds.push(make_inbound("socks", bind, port, InboundProtocols::SOCKS)?);
     }
     inbounds.extend(native::convert_inbounds(native.inbounds, &mut warnings)?);
-    if inbounds.is_empty() && !files.embedded() {
-        return Err(ConfigError::Invalid(
-            "mihomo config enables no inbound listener".to_string(),
-        ));
-    }
-
     let tun = convert_tun(raw.tun, &mut warnings)?;
 
     let mut stats = ProxyStats::default();
@@ -1173,6 +1156,9 @@ pub(crate) fn parse_with_files(
 
     stats.finish(&mut warnings);
 
+    let default_listener_ip = bind.parse::<IpAddr>().map_err(|error| {
+        ConfigError::Invalid(format!("bind-address is not a literal IP: {error}"))
+    })?;
     let mut config = Config {
         mode,
         log_level,
@@ -1215,6 +1201,22 @@ pub(crate) fn parse_with_files(
         routing_mark: raw.routing_mark,
         ..Config::default()
     };
+    let unsupported_inbound_access = apply_inbound_access(
+        &mut config,
+        &raw.authentication,
+        &raw.skip_auth_prefixes,
+        &raw.lan_allowed_ips,
+        &raw.lan_disallowed_ips,
+        &raw.listeners,
+        default_listener_ip,
+        files.embedded(),
+        &mut warnings,
+    )?;
+    if config.inbounds.is_empty() && !files.embedded() {
+        return Err(ConfigError::Invalid(
+            "mihomo config enables no inbound listener".to_string(),
+        ));
+    }
     config.ensure_builtins();
 
     Ok((
@@ -1476,6 +1478,370 @@ fn require_proxy_name(name: &str, context: &str) -> Result<(), ConfigError> {
         )));
     }
     Ok(())
+}
+
+fn access_error(field: &str, detail: &str) -> ConfigError {
+    ConfigError::Unsupported(format!(
+        "mihomo {field} {detail}; refusing to apply it [mihomo-inbound-access]"
+    ))
+}
+
+fn is_control(byte: u8) -> bool {
+    byte < 0x20 || byte == 0x7f
+}
+
+fn access_strings(
+    value: &serde_yaml_ng::Value,
+    field: &str,
+    limit: usize,
+) -> Result<Option<Vec<String>>, ConfigError> {
+    match value {
+        serde_yaml_ng::Value::Null => Ok(None),
+        serde_yaml_ng::Value::Sequence(items) => {
+            if items.len() > limit {
+                return Err(access_error(field, "has too many entries"));
+            }
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(text) = item.as_str() else {
+                    return Err(access_error(field, "must contain only strings"));
+                };
+                if text.len() > MAX_ACCESS_TEXT {
+                    return Err(access_error(field, "contains an oversized entry"));
+                }
+                values.push(text.to_string());
+            }
+            Ok(Some(values))
+        }
+        _ => Err(access_error(field, "must be a list of strings")),
+    }
+}
+
+fn access_users(
+    value: &serde_yaml_ng::Value,
+    field: &str,
+) -> Result<Vec<(String, String)>, ConfigError> {
+    let serde_yaml_ng::Value::Sequence(items) = value else {
+        return Err(access_error(field, "must be a users list"));
+    };
+    if items.len() > MAX_ACCESS_USERS {
+        return Err(access_error(field, "has too many users"));
+    }
+    let mut users: Vec<(String, String)> = Vec::with_capacity(items.len());
+    let mut seen = BTreeSet::new();
+    for item in items {
+        let serde_yaml_ng::Value::Mapping(map) = item else {
+            return Err(access_error(field, "entries must be mappings"));
+        };
+        let mut username = None;
+        let mut password = None;
+        for (key, value) in map {
+            let Some(key) = key.as_str() else {
+                return Err(access_error(field, "entry keys must be strings"));
+            };
+            match key {
+                "username" => username = value.as_str().map(str::to_string),
+                "password" => password = value.as_str().map(str::to_string),
+                _ => return Err(access_error(field, "entry has an unsupported field")),
+            }
+        }
+        let (Some(username), Some(password)) = (username, password) else {
+            return Err(access_error(field, "entry needs username/password"));
+        };
+        if !seen.insert(username.clone()) {
+            return Err(access_error(field, "entry duplicates a username"));
+        }
+        users.push((username, password));
+    }
+    Ok(users)
+}
+
+struct CustomListener {
+    inbound: Inbound,
+    users: Option<Vec<(String, String)>>,
+    udp: bool,
+}
+
+fn listener_string(value: &serde_yaml_ng::Value, field: &str) -> Result<String, ConfigError> {
+    value
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| access_error(field, "has a wrong field type"))
+}
+
+fn listener_port(value: &serde_yaml_ng::Value, field: &str) -> Result<u16, ConfigError> {
+    let Some(port) = value.as_u64() else {
+        return Err(access_error(field, "port must be an integer"));
+    };
+    if port == 0 || port > u16::MAX as u64 {
+        return Err(access_error(field, "port must be between 1 and 65535"));
+    }
+    Ok(port as u16)
+}
+
+fn listener_bool(value: &serde_yaml_ng::Value, field: &str) -> Result<bool, ConfigError> {
+    value
+        .as_bool()
+        .ok_or_else(|| access_error(field, "udp must be a boolean"))
+}
+
+fn access_listener(
+    value: &serde_yaml_ng::Value,
+    index: usize,
+    default_ip: IpAddr,
+    config: &Config,
+    seen: &[(String, SocketAddr)],
+) -> Result<CustomListener, ConfigError> {
+    let field = format!("custom listener entry {index}");
+    let serde_yaml_ng::Value::Mapping(map) = value else {
+        return Err(access_error(&field, "must be a mapping"));
+    };
+    let mut name = None;
+    let mut kind = None;
+    let mut port = None;
+    let mut listen = None;
+    let mut udp = None;
+    let mut users = None;
+    let mut keys = BTreeSet::new();
+    for (key, value) in map {
+        let Some(key) = key.as_str() else {
+            return Err(access_error(&field, "keys must be strings"));
+        };
+        if !keys.insert(key.to_string()) {
+            return Err(access_error(&field, "has a duplicate field"));
+        }
+        match key {
+            "name" => name = Some(listener_string(value, &field)?),
+            "type" => kind = Some(listener_string(value, &field)?),
+            "port" => port = Some(listener_port(value, &field)?),
+            "listen" => listen = Some(listener_string(value, &field)?),
+            "udp" => udp = Some(listener_bool(value, &field)?),
+            "users" => users = Some(access_users(value, &field)?),
+            "certificate" | "private-key" | "client-auth-type" | "client-auth-cert" | "ech-key"
+            | "reality-config" | "proxy" | "rule" | "routing-mark" => {
+                return Err(access_error(
+                    &field,
+                    "uses an unsupported TLS, proxy or routing option",
+                ));
+            }
+            _ => return Err(access_error(&field, "has an unsupported field")),
+        }
+    }
+    let (Some(name), Some(kind), Some(port)) = (name, kind, port) else {
+        return Err(access_error(&field, "needs name, type and an integer port"));
+    };
+    if name.is_empty()
+        || name.len() > 128
+        || name.bytes().any(is_control)
+        || config
+            .inbounds
+            .iter()
+            .any(|inbound| inbound.name.eq_ignore_ascii_case(&name))
+        || seen
+            .iter()
+            .any(|(existing, _)| existing.eq_ignore_ascii_case(&name))
+    {
+        return Err(access_error(&field, "reuses a listener name"));
+    }
+    let protocols = match kind.as_str() {
+        "socks" => InboundProtocols::SOCKS,
+        "http" => InboundProtocols::HTTP,
+        "mixed" => InboundProtocols::MIXED,
+        _ => return Err(access_error(&field, "uses an unsupported listener type")),
+    };
+    if kind == "http" && udp.is_some() {
+        return Err(access_error(&field, "http listeners do not support udp"));
+    }
+    let ip = match listen {
+        Some(listen) => listen
+            .parse::<IpAddr>()
+            .map_err(|_| access_error(&field, "listen must be a literal IP"))?,
+        None => default_ip,
+    };
+    let address = SocketAddr::new(ip, port);
+    if config
+        .inbounds
+        .iter()
+        .any(|inbound| inbound.listen == address)
+        || seen.iter().any(|(_, existing)| *existing == address)
+    {
+        return Err(access_error(&field, "reuses a listen address"));
+    }
+    Ok(CustomListener {
+        inbound: Inbound {
+            name,
+            listen: address,
+            protocols,
+            transparent: false,
+            block_quic: false,
+        },
+        users,
+        udp: udp.unwrap_or(true),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_inbound_access(
+    config: &mut Config,
+    authentication: &serde_yaml_ng::Value,
+    skip_auth: &serde_yaml_ng::Value,
+    lan_allowed: &serde_yaml_ng::Value,
+    lan_disallowed: &serde_yaml_ng::Value,
+    listeners: &[serde_yaml_ng::Value],
+    default_ip: IpAddr,
+    embedded: bool,
+    warnings: &mut Vec<String>,
+) -> Result<Option<&'static str>, ConfigError> {
+    if listeners.len() > MAX_CUSTOM_LISTENERS {
+        return Err(access_error("custom listeners", "has too many entries"));
+    }
+    let authentication = access_strings(authentication, "authentication", MAX_ACCESS_USERS)?;
+    let skip_auth = access_strings(skip_auth, "skip-auth-prefixes", MAX_ACCESS_CIDRS)?;
+    let lan_allowed = access_strings(lan_allowed, "lan-allowed-ips", MAX_ACCESS_CIDRS)?;
+    let lan_disallowed = access_strings(lan_disallowed, "lan-disallowed-ips", MAX_ACCESS_CIDRS)?;
+    let access_present = authentication.is_some()
+        || skip_auth.is_some()
+        || lan_allowed.is_some()
+        || lan_disallowed.is_some();
+    let protection_key = if authentication.is_some() {
+        "authentication"
+    } else if lan_allowed.is_some() {
+        "lan-allowed-ips"
+    } else if lan_disallowed.is_some() {
+        "lan-disallowed-ips"
+    } else {
+        "skip-auth-prefixes"
+    };
+    if embedded {
+        if access_present || !listeners.is_empty() {
+            warnings.push("Android ignores desktop access policy and custom listeners".into());
+        }
+        // Defer the decision to the private loader: it strips desktop listeners
+        // before checking, and a retained effective listener must still fail.
+        return Ok(access_present.then_some(protection_key));
+    }
+    let mut global_users = Vec::new();
+    if let Some(lines) = &authentication {
+        let mut seen = BTreeSet::new();
+        for (index, line) in lines.iter().enumerate() {
+            let Some((user, password)) = line.split_once(':') else {
+                return Err(access_error(
+                    &format!("authentication entry {index}"),
+                    "must be user:password",
+                ));
+            };
+            if !seen.insert(user.to_string()) {
+                return Err(access_error(
+                    &format!("authentication entry {index}"),
+                    "duplicates a username",
+                ));
+            }
+            global_users.push((user.to_string(), password.to_string()));
+        }
+    }
+    for (index, (user, password)) in global_users.iter().enumerate() {
+        if user.is_empty()
+            || password.is_empty()
+            || user.len() > 255
+            || password.len() > 255
+            || user.contains(':')
+            || user.bytes().any(is_control)
+            || password.bytes().any(is_control)
+        {
+            return Err(access_error(
+                &format!("authentication entry {index}"),
+                "must be a 1-255 byte credential",
+            ));
+        }
+    }
+    let mut custom = Vec::with_capacity(listeners.len());
+    let mut seen: Vec<(String, SocketAddr)> = Vec::new();
+    for (index, value) in listeners.iter().enumerate() {
+        let listener = access_listener(value, index, default_ip, config, &seen)?;
+        seen.push((listener.inbound.name.clone(), listener.inbound.listen));
+        custom.push(listener);
+    }
+    config
+        .inbounds
+        .extend(custom.iter().map(|listener| listener.inbound.clone()));
+    let listener_users = custom.iter().any(|listener| {
+        listener
+            .users
+            .as_ref()
+            .is_some_and(|users| !users.is_empty())
+    });
+    let udp_disabled = custom.iter().any(|listener| !listener.udp);
+    let restricted = !global_users.is_empty()
+        || skip_auth.as_ref().is_some_and(|values| !values.is_empty())
+        || lan_allowed.is_some()
+        || lan_disallowed
+            .as_ref()
+            .is_some_and(|values| !values.is_empty())
+        || listener_users
+        || udp_disabled;
+    if !restricted {
+        return Ok(None);
+    }
+    let effective = config
+        .inbounds
+        .iter()
+        .filter(|inbound| !inbound.transparent)
+        .count();
+    if effective > MAX_MAPPED_INBOUNDS {
+        return Err(access_error(
+            "inbound access policy",
+            "has too many effective listeners",
+        ));
+    }
+    type MappedTarget<'a> = (String, Option<&'a [(String, String)]>, bool);
+    let targets: Vec<MappedTarget<'_>> = config
+        .inbounds
+        .iter()
+        .filter(|inbound| !inbound.transparent)
+        .map(|inbound| {
+            let override_listener = custom
+                .iter()
+                .find(|listener| listener.inbound.name == inbound.name);
+            let users = override_listener.and_then(|listener| listener.users.as_deref());
+            let udp = override_listener.is_none_or(|listener| listener.udp);
+            (inbound.name.clone(), users, udp)
+        })
+        .collect();
+    if targets.is_empty() {
+        return Ok(Some(protection_key));
+    }
+    let mut allowed = lan_allowed
+        .clone()
+        .unwrap_or_else(|| vec!["0.0.0.0/0".to_string(), "::/0".to_string()]);
+    let mut disallowed = lan_disallowed.clone().unwrap_or_default();
+    if lan_allowed.as_ref().is_some_and(|values| values.is_empty()) {
+        disallowed.extend(["0.0.0.0/0".to_string(), "::/0".to_string()]);
+        allowed = vec!["0.0.0.0/0".to_string(), "::/0".to_string()];
+    }
+    let allowed: Vec<&str> = allowed.iter().map(String::as_str).collect();
+    let disallowed: Vec<&str> = disallowed.iter().map(String::as_str).collect();
+    let skip: Vec<&str> = skip_auth
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(String::as_str)
+        .collect();
+    for (name, override_users, udp) in targets {
+        let users = override_users.unwrap_or(&global_users);
+        let user_refs: Vec<(&str, &str)> = users
+            .iter()
+            .map(|(user, password)| (user.as_str(), password.as_str()))
+            .collect();
+        config
+            .set_inbound_access(&name, &allowed, &disallowed, &skip, &user_refs, udp)
+            .map_err(|_| {
+                access_error(
+                    "inbound access policy",
+                    "contains an invalid CIDR or credential",
+                )
+            })?;
+    }
+    Ok(None)
 }
 
 fn choose_bind(bind_address: Option<&str>, allow_lan: bool) -> &str {
@@ -3662,36 +4028,56 @@ rules: ['MATCH,DIRECT']
     }
 
     #[test]
-    fn unsupported_proxy_access_controls_fail_without_disclosing_values() {
+    fn maps_proxy_access_controls_and_rejects_malformed_shapes() {
         for port in ["mixed-port", "port", "socks-port"] {
-            for (key, value) in [
-                ("authentication", "['fixture-user:fixture-pass']"),
-                ("authentication", "'fixture-user:fixture-pass'"),
-                ("lan-allowed-ips", "[192.0.2.0/24]"),
-                ("lan-disallowed-ips", "['2001:db8::/32']"),
-            ] {
-                for allow in [false, true] {
-                    let yaml = format!(
-                        r#"
+            for allow in [false, true] {
+                let yaml = format!(
+                    r#"
 {port}: 7890
 allow-lan: {allow}
-{key}: {value}
+authentication: ['fixture-user:fixture-pass']
+lan-allowed-ips: ['192.0.2.0/24']
+lan-disallowed-ips: ['192.0.2.66/32']
+skip-auth-prefixes: ['192.0.2.0/28']
 external-controller: ':9090'
 secret: fixture-secret
 rules: ['MATCH,DIRECT']
 "#
-                    );
-                    let error = crate::parse_mihomo(&yaml).expect_err("unprotected proxy");
-                    assert!(matches!(error, ConfigError::Unsupported(_)));
-                    let message = error.to_string();
-                    assert!(message.contains(key));
-                    assert!(message.contains("[mihomo-inbound-access]"));
-                    assert!(!message.contains("fixture-"));
-                    assert!(!message.contains("192.0.2."));
-                    assert!(!message.contains("2001:db8:"));
-                }
+                );
+                let loaded = crate::parse_mihomo(&yaml).expect("protected proxy");
+                let name = port.trim_end_matches("-port");
+                let name = if port == "port" { "http" } else { name };
+                assert!(loaded.config.inbound_access.contains_key(name));
+                assert!(matches!(
+                    loaded
+                        .config
+                        .resolve_inbound_access(name, "192.0.2.20".parse().expect("ip")),
+                    xudao_common::inbound::InboundAccess::Authenticate(_)
+                ));
+                assert!(matches!(
+                    loaded
+                        .config
+                        .resolve_inbound_access(name, "192.0.2.66".parse().expect("ip")),
+                    xudao_common::inbound::InboundAccess::Deny
+                ));
+                let debug = format!("{:?}", loaded.config.inbound_access);
+                assert!(!debug.contains("fixture-user"));
+                assert!(!debug.contains("192.0.2."));
             }
         }
+        for value in ["'fixture-user:fixture-pass'", "{user: pass}"] {
+            let yaml =
+                format!("mixed-port: 7890\nauthentication: {value}\nrules: ['MATCH,DIRECT']\n");
+            let error = crate::parse_mihomo(&yaml).expect_err("malformed authentication");
+            assert!(matches!(error, ConfigError::Unsupported(_)));
+            let message = error.to_string();
+            assert!(message.contains("[mihomo-inbound-access]"));
+            assert!(!message.contains("fixture-"));
+        }
+        let yaml = "mixed-port: 7890\nlisteners:\n  - name: tls\n    type: http\n    port: 1080\n    certificate: /private/cert.pem\nrules: ['MATCH,DIRECT']\n";
+        let error = crate::parse_mihomo(yaml).expect_err("TLS listener stays closed");
+        assert!(error.to_string().contains("[mihomo-inbound-access]"));
+        assert!(!error.to_string().contains("/private/cert.pem"));
     }
 
     #[test]
