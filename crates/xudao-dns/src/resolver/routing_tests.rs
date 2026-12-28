@@ -585,3 +585,213 @@ async fn strict_socket_policy_failures_are_terminal_during_selection_and_dial() 
         assert_eq!(dialer.calls(), calls);
     }
 }
+
+/// Answer exactly one length-prefixed DNS query over an accepted DoT stream.
+async fn answer_one_dot_query(
+    mut stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    answer: [u8; 4],
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut length = [0u8; 2];
+    stream.read_exact(&mut length).await.unwrap();
+    let mut query = vec![0u8; usize::from(u16::from_be_bytes(length))];
+    stream.read_exact(&mut query).await.unwrap();
+    let response = support::response_bytes(&query, answer);
+    stream
+        .write_all(&(response.len() as u16).to_be_bytes())
+        .await
+        .unwrap();
+    stream.write_all(&response).await.unwrap();
+    stream.flush().await.unwrap();
+}
+
+fn bootstrap_options(strict: bool, default_nameservers: Vec<String>) -> ResolverOptions {
+    let mut options = if strict {
+        let dialer = RecordingDialer::new("leaf");
+        let mut options = strict_options(&dialer);
+        options.nameservers = vec!["127.0.0.1#pool".into()];
+        options
+    } else {
+        ResolverOptions::new(["127.0.0.1:53"])
+    };
+    options.default_nameservers = default_nameservers;
+    options.connect_timeout = Duration::from_secs(1);
+    options.read_timeout = Duration::from_secs(1);
+    options
+}
+
+#[tokio::test]
+async fn literal_ip_dot_default_nameserver_bootstraps_over_verified_tls() {
+    const BOOTSTRAP_ANSWER: [u8; 4] = [192, 0, 2, 90];
+    for strict in [false, true] {
+        let (server_config, client) = support::tls_pair(&["127.0.0.1"], b"dot");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let stream = support::accept_tls(listener, server_config).await;
+            answer_one_dot_query(stream, BOOTSTRAP_ANSWER).await;
+        });
+
+        let mut options =
+            bootstrap_options(strict, vec![format!("tls://127.0.0.1:{}", address.port())]);
+        options.tls_config = Some(client);
+        let resolver = Resolver::new(options).unwrap();
+
+        let servers = resolver.bootstrap.servers();
+        assert_eq!(servers.len(), 1, "strict={strict}");
+        assert!(matches!(servers[0].kind, NameserverKind::Tls { .. }));
+        assert!(
+            !servers
+                .iter()
+                .any(|server| matches!(server.kind, NameserverKind::Udp(_)))
+        );
+        assert_eq!(
+            resolver.bootstrap_host("bootstrap.test").await.unwrap(),
+            [IpAddr::from(BOOTSTRAP_ANSWER)]
+        );
+        peer.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn hostname_dot_default_nameserver_never_widens_to_public_plain_udp() {
+    for strict in [false, true] {
+        let options = bootstrap_options(strict, vec!["tls://dns.bootstrap.test".into()]);
+        let resolver = Resolver::new(options).unwrap();
+        assert!(
+            resolver.bootstrap.servers().is_empty(),
+            "an explicit hostname DoT set must not add public plain UDP (strict={strict})"
+        );
+        assert_eq!(
+            resolver
+                .bootstrap_host("lookup.test")
+                .await
+                .unwrap_err()
+                .code(),
+            "E_DNS_POLICY"
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_literal_dot_bootstrap_never_falls_back_to_public_udp() {
+    // The peer certificate names a different host, so verification must fail.
+    let (server_config, client) = support::tls_pair(&["other.test"], b"dot");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let _ = tokio_rustls::TlsAcceptor::from(server_config)
+            .accept(stream)
+            .await;
+    });
+
+    let mut options = bootstrap_options(false, vec![format!("tls://127.0.0.1:{}", address.port())]);
+    options.tls_config = Some(client);
+    let resolver = Resolver::new(options).unwrap();
+
+    let servers = resolver.bootstrap.servers();
+    assert_eq!(servers.len(), 1);
+    assert!(matches!(servers[0].kind, NameserverKind::Tls { .. }));
+    assert!(
+        !servers
+            .iter()
+            .any(|server| matches!(server.kind, NameserverKind::Udp(_)))
+    );
+    assert!(resolver.bootstrap_host("lookup.test").await.is_err());
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn explicit_system_bootstrap_honours_resolvers_without_duplicates() {
+    for strict in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("resolv.conf");
+        std::fs::write(&path, "nameserver 192.0.2.61\nnameserver 192.0.2.62\n").unwrap();
+        let mut options = bootstrap_options(strict, vec!["system".into(), "system".into()]);
+        options.resolv_conf = Some(path);
+        let resolver = Resolver::new(options).unwrap();
+
+        let servers = resolver.bootstrap.servers();
+        let addresses: Vec<_> = servers
+            .iter()
+            .filter_map(|server| match &server.kind {
+                NameserverKind::Udp(address) => Some(address.ip().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            addresses,
+            vec!["192.0.2.61".to_string(), "192.0.2.62".to_string()],
+            "repeated system entries must not duplicate resolvers (strict={strict})"
+        );
+        assert_eq!(servers.len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn empty_system_bootstrap_fails_closed() {
+    for strict in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("resolv.conf");
+        std::fs::write(&path, "# no usable nameservers\n").unwrap();
+        let mut options = bootstrap_options(strict, vec!["system".into()]);
+        options.resolv_conf = Some(path);
+        let resolver = Resolver::new(options).unwrap();
+        assert!(
+            resolver.bootstrap.servers().is_empty(),
+            "an empty explicit system set must not widen to public plain UDP (strict={strict})"
+        );
+        assert_eq!(
+            resolver
+                .bootstrap_host("lookup.test")
+                .await
+                .unwrap_err()
+                .code(),
+            "E_DNS_POLICY"
+        );
+    }
+}
+
+#[tokio::test]
+async fn explicit_direct_selectors_are_eligible_but_proxy_selectors_are_not() {
+    for strict in [false, true] {
+        let options = bootstrap_options(
+            strict,
+            vec![
+                "udp://192.0.2.71:53#DIRECT".into(),
+                "tcp://192.0.2.72:53#DIRECT".into(),
+                "tls://192.0.2.73#DIRECT".into(),
+                "udp://192.0.2.74:53#pool".into(),
+                "tls://192.0.2.75#pool".into(),
+                // An intentional duplicate retry stays eligible and ordered.
+                "udp://192.0.2.71:53#DIRECT".into(),
+            ],
+        );
+        let resolver = Resolver::new(options).unwrap();
+        let servers = resolver.bootstrap.servers();
+        assert_eq!(servers.len(), 4, "strict={strict}: {servers:?}");
+        assert!(
+            matches!(&servers[0].kind, NameserverKind::Udp(a) if a.ip() == IpAddr::from([192, 0, 2, 71]))
+                && matches!(&servers[3].kind, NameserverKind::Udp(a) if a.ip() == IpAddr::from([192, 0, 2, 71])),
+            "configured duplicate retries must be kept in order"
+        );
+        assert!(
+            servers.iter().all(|server| server.proxy.is_none()),
+            "a proxy selector must not enter the bootstrap set"
+        );
+        assert!(servers.iter().any(|server| matches!(
+            &server.kind,
+            NameserverKind::Udp(address) if address.ip() == IpAddr::from([192, 0, 2, 71])
+        )));
+        assert!(servers.iter().any(|server| matches!(
+            &server.kind,
+            NameserverKind::Tcp(address) if address.ip() == IpAddr::from([192, 0, 2, 72])
+        )));
+        assert!(servers.iter().any(|server| matches!(
+            &server.kind,
+            NameserverKind::Tls { host, .. } if host == "192.0.2.73"
+        )));
+    }
+}

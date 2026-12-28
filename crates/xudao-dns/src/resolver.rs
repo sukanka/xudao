@@ -1305,8 +1305,28 @@ impl Resolver {
                 }
             }
             NameserverKind::Tcp(address) => self.query_tcp_direct(*address, request).await,
+            NameserverKind::Tls { host, port } => {
+                // Only a literal IP is eligible, so the bootstrap cannot recurse
+                // into itself. The direct connection still passes through the
+                // normal socket protections and `tls_connect` keeps the usual
+                // hostname (or IP SAN) verification.
+                let address = host.parse::<IpAddr>().map_err(|_| {
+                    DnsError::Unsupported(
+                        "bootstrap DoT DNS requires a literal IP host".to_string(),
+                    )
+                })?;
+                let stream = Box::new(
+                    self.connect_tcp_direct(SocketAddr::new(address, *port))
+                        .await?,
+                );
+                let mut tls = self
+                    .tls_connect(host, stream, Arc::clone(&self.tls_dot), nameserver)
+                    .await?;
+                self.exchange_stream(&mut tls, request).await
+            }
             _ => Err(DnsError::Unsupported(
-                "bootstrap DNS must use a plain UDP or TCP upstream".to_string(),
+                "bootstrap DNS must use a plain UDP or TCP upstream, or DoT to a literal IP"
+                    .to_string(),
             )),
         }
     }
@@ -2031,29 +2051,45 @@ fn build_bootstrap(
 ) -> Arc<NameserverSet> {
     let mut servers = Vec::new();
     let mut system_servers = system.servers.as_slice();
+    // An explicit set is a policy decision. Widening it to public plain DNS
+    // would expose bootstrap names outside the configured upstreams.
+    let mut explicit = false;
     // Only use endpoints that cannot require recursive hostname bootstrap.
     for set in default_set
         .into_iter()
         .chain(proxy_servers.filter(|_| strict))
     {
+        explicit |= !set.is_empty();
         for server in set.servers() {
-            if server.effective_proxy().is_some() || (!strict && server.is_proxied()) {
+            // An explicit `#DIRECT` names no hop, so it stays eligible; only a
+            // real selector needs a proxied dial and is skipped here.
+            if server.effective_proxy().is_some() {
                 continue;
             }
-            match server.kind {
+            match &server.kind {
                 NameserverKind::Udp(_) | NameserverKind::Tcp(_) => servers.push(Nameserver {
                     kind: server.kind.clone(),
                     proxy: None,
                 }),
-                NameserverKind::System if strict => {
-                    // Repeated system entries must not multiply the entire resolver file.
+                // DoT to a literal IP needs no hostname bootstrap, so it stays
+                // nonrecursive while keeping the query on verified TLS.
+                NameserverKind::Tls { host, .. } if host.parse::<IpAddr>().is_ok() => {
+                    servers.push(Nameserver {
+                        kind: server.kind.clone(),
+                        proxy: None,
+                    });
+                }
+                NameserverKind::System => {
+                    // An explicit `system` entry is honoured in every mode, and
+                    // the single take keeps repeated entries from multiplying
+                    // the resolver file.
                     servers.extend_from_slice(std::mem::take(&mut system_servers));
                 }
                 _ => {}
             }
         }
     }
-    if servers.is_empty() && !strict {
+    if servers.is_empty() && !strict && !explicit {
         public_nameserver_set()
     } else {
         NameserverSet::new(servers)
