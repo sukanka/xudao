@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -37,6 +38,9 @@ const MAX_DOMAIN_WILDCARD_BYTES: usize = MAX_HOSTNAME_BYTES;
 const MAX_LOGICAL_DEPTH: usize = 32;
 const MAX_PROVIDER_WILDCARD_LABELS: u8 = 8;
 const MAX_PROVIDER_HOST_LABELS: usize = 128;
+const MAX_PROVIDER_TRIE_NODES: usize = 262_144;
+const MAX_PROVIDER_TRIE_PATTERNS: usize = 131_072;
+const MAX_PROVIDER_MATCH_STEPS: usize = 4_096;
 
 #[derive(Debug, Error)]
 pub enum DomainRegexError {
@@ -67,6 +71,8 @@ pub enum ProviderPatternError {
     TooManyWildcards,
     #[error("domain provider wildcard must occupy a whole label")]
     UnsupportedWildcardPosition,
+    #[error("domain provider wildcard trie exceeds its resource limit")]
+    CapacityExceeded,
 }
 
 #[derive(Debug, Clone)]
@@ -196,7 +202,7 @@ enum ProviderPrefix {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct ProviderNode {
-    literal: Vec<(Box<str>, u32)>,
+    literal: BTreeMap<Box<str>, u32>,
     wildcard: Option<u32>,
     terminal: bool,
     apex: bool,
@@ -207,9 +213,11 @@ struct ProviderNode {
 ///
 /// Labels are inserted right to left, so matching walks the hostname suffix
 /// once. `*` consumes exactly one label, a `+` prefix permits zero or more
-/// extra leading labels, and a `.` prefix requires at least one. Patterns are
-/// bounded when pushed, children sort once in `finish`, and matching performs
-/// no allocation and at most one branch per stored wildcard.
+/// extra leading labels, and a `.` prefix requires at least one. Literal
+/// children use a `BTreeMap` so distinct siblings insert and look up in
+/// logarithmic time, and node growth, pattern count and match work are each
+/// bounded by an explicit limit. Matching normalizes ASCII case once and
+/// performs no allocation.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct ProviderTrie {
     nodes: Vec<ProviderNode>,
@@ -217,72 +225,101 @@ struct ProviderTrie {
 }
 
 impl ProviderTrie {
-    fn insert(&mut self, labels: &[&str], prefix: ProviderPrefix) {
+    fn insert(
+        &mut self,
+        pattern: &str,
+        prefix: ProviderPrefix,
+    ) -> Result<(), ProviderPatternError> {
+        if self.patterns >= MAX_PROVIDER_TRIE_PATTERNS {
+            return Err(ProviderPatternError::CapacityExceeded);
+        }
         if self.nodes.is_empty() {
             self.nodes.push(ProviderNode::default());
         }
         let mut node = 0u32;
-        for label in labels.iter().rev() {
-            node = if *label == "*" {
+        for label in pattern.rsplit('.') {
+            node = if label == "*" {
                 match self.nodes[node as usize].wildcard {
                     Some(child) => child,
                     None => {
-                        let child = self.new_node();
+                        let child = self.new_node()?;
                         self.nodes[node as usize].wildcard = Some(child);
                         child
                     }
                 }
             } else {
-                self.literal_child(node, label)
+                self.literal_child(node, label)?
             };
         }
         let terminal = &mut self.nodes[node as usize];
         match prefix {
-            ProviderPrefix::Exact => terminal.terminal = true,
-            ProviderPrefix::Plus => terminal.apex = true,
-            ProviderPrefix::Sub => terminal.sub = true,
+            ProviderPrefix::Exact => {
+                let duplicate = terminal.terminal;
+                terminal.terminal = true;
+                if duplicate {
+                    return Ok(());
+                }
+            }
+            ProviderPrefix::Plus => {
+                let duplicate = terminal.apex;
+                terminal.apex = true;
+                if duplicate {
+                    return Ok(());
+                }
+            }
+            ProviderPrefix::Sub => {
+                let duplicate = terminal.sub;
+                terminal.sub = true;
+                if duplicate {
+                    return Ok(());
+                }
+            }
         }
         self.patterns = self.patterns.saturating_add(1);
+        Ok(())
     }
 
-    fn new_node(&mut self) -> u32 {
-        let node = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX);
-        self.nodes.push(ProviderNode::default());
-        node
-    }
-
-    fn literal_child(&mut self, node: u32, label: &str) -> u32 {
-        let existing = self.nodes[node as usize]
-            .literal
-            .iter()
-            .position(|(value, _)| value.eq_ignore_ascii_case(label));
-        if let Some(index) = existing {
-            return self.nodes[node as usize].literal[index].1;
+    fn new_node(&mut self) -> Result<u32, ProviderPatternError> {
+        if self.nodes.len() >= MAX_PROVIDER_TRIE_NODES {
+            return Err(ProviderPatternError::CapacityExceeded);
         }
-        let child = self.new_node();
+        let node =
+            u32::try_from(self.nodes.len()).map_err(|_| ProviderPatternError::CapacityExceeded)?;
+        self.nodes.push(ProviderNode::default());
+        Ok(node)
+    }
+
+    fn literal_child(&mut self, node: u32, label: &str) -> Result<u32, ProviderPatternError> {
+        let key = label.to_ascii_lowercase();
+        if let Some(child) = self.nodes[node as usize].literal.get(key.as_str()) {
+            return Ok(*child);
+        }
+        let child = self.new_node()?;
         self.nodes[node as usize]
             .literal
-            .push((label.into(), child));
-        child
-    }
-
-    fn finish(&mut self) {
-        for node in &mut self.nodes {
-            node.literal
-                .sort_unstable_by(|left, right| compare_ignore_ascii_case(&left.0, &right.0));
-            node.literal
-                .dedup_by(|left, right| left.0.eq_ignore_ascii_case(&right.0));
-        }
+            .insert(key.into_boxed_str(), child);
+        Ok(child)
     }
 
     fn matches(&self, host: &str) -> bool {
-        if self.nodes.is_empty() || host.len() > MAX_HOSTNAME_BYTES {
+        if self.nodes.is_empty() || !valid_provider_host(host) {
             return false;
         }
+        let mut buffer = [0u8; MAX_HOSTNAME_BYTES];
+        let normalized = if host.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            buffer[..host.len()].copy_from_slice(host.as_bytes());
+            buffer[..host.len()].make_ascii_lowercase();
+            match std::str::from_utf8(&buffer[..host.len()]) {
+                Ok(host) => host,
+                Err(_) => return false,
+            }
+        } else {
+            host
+        };
         let mut starts = [0usize; MAX_PROVIDER_HOST_LABELS];
         let mut count = 1usize;
         starts[0] = 0;
-        for (index, byte) in host.bytes().enumerate() {
+        for (index, byte) in normalized.bytes().enumerate() {
             if byte == b'.' {
                 if count == MAX_PROVIDER_HOST_LABELS {
                     return false;
@@ -291,7 +328,15 @@ impl ProviderTrie {
                 count += 1;
             }
         }
-        self.match_at(0, host, &starts, count, count as isize - 1)
+        let mut steps = 0usize;
+        self.match_at(
+            0,
+            normalized,
+            &starts,
+            count,
+            count as isize - 1,
+            &mut steps,
+        )
     }
 
     fn match_at(
@@ -301,7 +346,12 @@ impl ProviderTrie {
         starts: &[usize],
         count: usize,
         index: isize,
+        steps: &mut usize,
     ) -> bool {
+        *steps += 1;
+        if *steps > MAX_PROVIDER_MATCH_STEPS {
+            return false;
+        }
         let current = &self.nodes[node as usize];
         if index < 0 {
             return current.terminal || current.apex;
@@ -320,17 +370,14 @@ impl ProviderTrie {
             return false;
         }
         if let Some(child) = current.wildcard
-            && self.match_at(child, host, starts, count, index - 1)
+            && self.match_at(child, host, starts, count, index - 1, steps)
         {
             return true;
         }
-        let Ok(position) = current
-            .literal
-            .binary_search_by(|(value, _)| compare_ignore_ascii_case(value, label))
-        else {
+        let Some(child) = current.literal.get(label) else {
             return false;
         };
-        self.match_at(current.literal[position].1, host, starts, count, index - 1)
+        self.match_at(*child, host, starts, count, index - 1, steps)
     }
 }
 
@@ -347,6 +394,7 @@ pub struct DomainMatcher {
     exact: Vec<Box<str>>,
     suffix: Vec<Box<str>>,
     keyword: Vec<Box<str>>,
+    provider_suffix: Vec<Box<str>>,
     provider_subdomain: Vec<Box<str>>,
     provider_trie: ProviderTrie,
     regex: Option<DomainRegexSet>,
@@ -394,13 +442,12 @@ impl DomainMatcher {
         if rest.is_empty() {
             return Err(ProviderPatternError::EmptyLabel);
         }
-        let labels: Vec<&str> = rest.split('.').collect();
         let mut wildcards = 0u8;
-        for label in &labels {
+        for label in rest.split('.') {
             if label.is_empty() {
                 return Err(ProviderPatternError::EmptyLabel);
             }
-            if *label == "*" {
+            if label == "*" {
                 wildcards = wildcards.saturating_add(1);
                 if wildcards > MAX_PROVIDER_WILDCARD_LABELS {
                     return Err(ProviderPatternError::TooManyWildcards);
@@ -420,11 +467,11 @@ impl DomainMatcher {
         if wildcards == 0 {
             match prefix {
                 ProviderPrefix::Exact => self.push_exact(rest),
-                ProviderPrefix::Plus => self.push_suffix(rest),
+                ProviderPrefix::Plus => self.provider_suffix.push(rest.into()),
                 ProviderPrefix::Sub => self.provider_subdomain.push(rest.into()),
             }
         } else {
-            self.provider_trie.insert(&labels, prefix);
+            self.provider_trie.insert(rest, prefix)?;
         }
         Ok(())
     }
@@ -434,8 +481,8 @@ impl DomainMatcher {
         sort_domain_values(&mut self.exact);
         sort_domain_values(&mut self.suffix);
         sort_domain_values(&mut self.keyword);
+        sort_domain_values(&mut self.provider_suffix);
         sort_domain_values(&mut self.provider_subdomain);
-        self.provider_trie.finish();
         self
     }
 
@@ -486,6 +533,7 @@ impl DomainMatcher {
         self.exact.len()
             + self.suffix.len()
             + self.keyword.len()
+            + self.provider_suffix.len()
             + self.provider_subdomain.len()
             + self.provider_trie.patterns
             + self.regex.as_ref().map_or(0, |set| set.0.len())
@@ -495,6 +543,7 @@ impl DomainMatcher {
         self.matches_exact(domain)
             || self.matches_suffix(domain)
             || self.matches_keyword(domain)
+            || self.matches_provider_suffix(domain)
             || self.matches_provider_subdomain(domain)
             || self.provider_trie.matches(domain)
             || self.regex.as_ref().is_some_and(|set| set.matches(domain))
@@ -530,9 +579,31 @@ impl DomainMatcher {
         }
     }
 
+    /// Match a `+.suffix` provider pattern: apex and descendants.
+    fn matches_provider_suffix(&self, domain: &str) -> bool {
+        if self.provider_suffix.is_empty() || !valid_provider_host(domain) {
+            return false;
+        }
+        let mut start = 0;
+        loop {
+            let candidate = &domain[start..];
+            if self
+                .provider_suffix
+                .binary_search_by(|probe| compare_ignore_ascii_case(probe, candidate))
+                .is_ok()
+            {
+                return true;
+            }
+            let Some(offset) = candidate.find('.') else {
+                return false;
+            };
+            start += offset + 1;
+        }
+    }
+
     /// Match a `.suffix` provider pattern: descendants only, never the apex.
     fn matches_provider_subdomain(&self, domain: &str) -> bool {
-        if self.provider_subdomain.is_empty() {
+        if self.provider_subdomain.is_empty() || !valid_provider_host(domain) {
             return false;
         }
         let Some(first_dot) = domain.find('.') else {
@@ -1741,6 +1812,19 @@ fn contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
             .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
+/// Reject malformed hostnames before provider matching.
+///
+/// Empty labels (`.example`, `a..example`, `example.`) must not match a `.`/
+/// `+`/wildcard provider pattern. Ordinary exact, suffix, keyword, GeoSite and
+/// regex matching keep their existing behavior.
+fn valid_provider_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= MAX_HOSTNAME_BYTES
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.contains("..")
+}
+
 fn compare_ignore_ascii_case(left: &str, right: &str) -> Ordering {
     let left = left.as_bytes();
     let right = right.as_bytes();
@@ -2052,6 +2136,82 @@ mod tests {
         ));
         let matcher = matcher.build();
         assert!(matcher.is_empty());
+    }
+
+    #[test]
+    fn provider_trie_handles_many_distinct_siblings() {
+        let mut matcher = DomainMatcher::new();
+        for index in 0..100_000 {
+            matcher
+                .push_provider_pattern(&format!("*.name{index}.example"))
+                .expect("provider pattern");
+        }
+        let matcher = matcher.build();
+        assert!(matcher.matches("x.name0.example"));
+        assert!(matcher.matches("x.name99999.example"));
+        assert!(!matcher.matches("name99999.example"));
+        assert!(!matcher.matches("x.name99999.example.extra"));
+        assert!(!matcher.matches("x.name100000.example"));
+    }
+
+    #[test]
+    fn literal_provider_patterns_do_not_grow_the_trie() {
+        let mut matcher = DomainMatcher::new();
+        for pattern in ["exact.example", "+.plus.example", ".dot.example"] {
+            matcher
+                .push_provider_pattern(pattern)
+                .expect("provider pattern");
+        }
+        let matcher = matcher.build();
+        assert!(matcher.provider_trie.nodes.is_empty());
+        assert_eq!(matcher.provider_trie.patterns, 0);
+        assert!(matcher.matches("exact.example"));
+        assert!(matcher.matches("www.plus.example"));
+        assert!(matcher.matches("www.dot.example"));
+    }
+
+    #[test]
+    fn provider_patterns_reject_malformed_host_candidates() {
+        let mut matcher = DomainMatcher::new();
+        for pattern in [".example", "+.example", "*.example", "exact.example"] {
+            matcher
+                .push_provider_pattern(pattern)
+                .expect("provider pattern");
+        }
+        let matcher = matcher.build();
+        for host in [".example", "a..example", "example.", ".", "a.example.."] {
+            assert!(!matcher.matches(host), "{host}");
+        }
+        assert!(matcher.matches("a.example"));
+        assert!(matcher.matches("example"));
+        assert!(matcher.matches("x.example"));
+        assert!(matcher.matches("exact.example"));
+    }
+
+    #[test]
+    fn duplicate_provider_patterns_count_once() {
+        let mut matcher = DomainMatcher::new();
+        for pattern in [
+            "Exact.Example",
+            "exact.example",
+            ".dot.Example",
+            ".DOT.example",
+            "*.Wild.Example",
+            "*.wild.example",
+            "+.Plus.Example",
+            "+.plus.example",
+        ] {
+            matcher
+                .push_provider_pattern(pattern)
+                .expect("provider pattern");
+        }
+        let matcher = matcher.build();
+        assert_eq!(matcher.len(), 4);
+        assert_eq!(matcher.provider_trie.patterns, 1);
+        assert!(matcher.matches("exact.example"));
+        assert!(matcher.matches("a.dot.example"));
+        assert!(matcher.matches("x.wild.example"));
+        assert!(matcher.matches("plus.example"));
     }
 
     #[test]
