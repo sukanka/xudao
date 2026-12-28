@@ -34,6 +34,7 @@ const MAX_COMPILED_REGEX_BYTES: usize = 1024 * 1024;
 const REGEX_DFA_CACHE_BYTES: usize = 512 * 1024;
 const MAX_HOSTNAME_BYTES: usize = 253;
 const MAX_DOMAIN_WILDCARD_BYTES: usize = MAX_HOSTNAME_BYTES;
+const MAX_LOGICAL_DEPTH: usize = 32;
 
 #[derive(Debug, Error)]
 pub enum DomainRegexError {
@@ -629,7 +630,7 @@ impl Rule {
         match kind.as_str() {
             "AND" | "OR" | "NOT" => {
                 require_len(&fields, 3)?;
-                let rules = parse_condition_list(fields[1])?;
+                let rules = parse_condition_list(fields[1], 0)?;
                 if rules.is_empty() {
                     return Err(RuleParseError::Invalid(
                         "logical rule has no conditions".to_string(),
@@ -941,7 +942,12 @@ pub struct Flow<'a> {
     pub uid: Option<u32>,
 }
 
-fn parse_condition_list(input: &str) -> Result<Vec<Rule>, RuleParseError> {
+fn parse_condition_list(input: &str, depth: usize) -> Result<Vec<Rule>, RuleParseError> {
+    if depth >= MAX_LOGICAL_DEPTH {
+        return Err(RuleParseError::Invalid(format!(
+            "logical rule nesting exceeds {MAX_LOGICAL_DEPTH} levels"
+        )));
+    }
     let text = input.trim();
     if !text.starts_with('(') || !text.ends_with(')') {
         return Err(RuleParseError::Invalid(
@@ -953,43 +959,74 @@ fn parse_condition_list(input: &str) -> Result<Vec<Rule>, RuleParseError> {
             "logical rule conditions are empty".to_string(),
         ));
     }
+    parse_condition_groups(strip_condition_wrapper(text), depth)
+}
 
-    let inner = &text[1..text.len() - 1];
-    let mut rules = Vec::new();
+/// Strip one enclosing pair only when it wraps the whole condition list.
+///
+/// A flat nested list such as `(DOMAIN,a),(DOMAIN,b)` has no single wrapper,
+/// so it is returned unchanged for the group scanner.
+fn strip_condition_wrapper(text: &str) -> &str {
+    let bytes = text.as_bytes();
     let mut depth = 0usize;
+    for (index, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => {
+                let Some(next) = depth.checked_sub(1) else {
+                    return text;
+                };
+                depth = next;
+                if depth == 0 {
+                    return if index + 1 == bytes.len() {
+                        &text[1..bytes.len() - 1]
+                    } else {
+                        text
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+    text
+}
+
+fn parse_condition_groups(inner: &str, depth: usize) -> Result<Vec<Rule>, RuleParseError> {
+    let mut rules = Vec::new();
+    let mut level = 0usize;
     let mut start = None;
     for (index, ch) in inner.char_indices() {
         match ch {
             '(' => {
-                if depth == 0 {
+                if level == 0 {
                     start = Some(index);
                 }
-                depth += 1;
+                level += 1;
             }
             ')' => {
-                if depth == 0 {
+                if level == 0 {
                     return Err(RuleParseError::Invalid(
                         "unbalanced ')' in logical rule".to_string(),
                     ));
                 }
-                depth -= 1;
-                if depth == 0 {
+                level -= 1;
+                if level == 0 {
                     let Some(start_index) = start.take() else {
                         return Err(RuleParseError::Invalid(
                             "malformed logical rule condition".to_string(),
                         ));
                     };
-                    rules.push(parse_condition(&inner[start_index..=index])?);
+                    rules.push(parse_condition(&inner[start_index..=index], depth)?);
                 }
             }
-            ',' if depth == 0 => {
+            ',' if level == 0 => {
                 if start.is_some() {
                     return Err(RuleParseError::Invalid(
                         "unterminated logical rule condition".to_string(),
                     ));
                 }
             }
-            other if depth == 0 && !other.is_whitespace() => {
+            other if level == 0 && !other.is_whitespace() => {
                 return Err(RuleParseError::Invalid(
                     "logical rules require parenthesized conditions".to_string(),
                 ));
@@ -998,7 +1035,7 @@ fn parse_condition_list(input: &str) -> Result<Vec<Rule>, RuleParseError> {
         }
     }
 
-    if depth != 0 || start.is_some() {
+    if level != 0 || start.is_some() {
         return Err(RuleParseError::Invalid(
             "unbalanced parentheses in logical rule".to_string(),
         ));
@@ -1011,7 +1048,12 @@ fn parse_condition_list(input: &str) -> Result<Vec<Rule>, RuleParseError> {
     Ok(rules)
 }
 
-fn parse_condition(input: &str) -> Result<Rule, RuleParseError> {
+fn parse_condition(input: &str, depth: usize) -> Result<Rule, RuleParseError> {
+    if depth >= MAX_LOGICAL_DEPTH {
+        return Err(RuleParseError::Invalid(format!(
+            "logical rule nesting exceeds {MAX_LOGICAL_DEPTH} levels"
+        )));
+    }
     let text = input.trim();
     if !text.starts_with('(') || !text.ends_with(')') {
         return Err(RuleParseError::Invalid(
@@ -1030,8 +1072,12 @@ fn parse_condition(input: &str) -> Result<Rule, RuleParseError> {
 
     match kind.as_str() {
         "AND" | "OR" | "NOT" => {
-            require_len(&fields, 2)?;
-            let rules = parse_condition_list(fields[1])?;
+            let Some((_, payload)) = text[1..text.len() - 1].split_once(',') else {
+                return Err(RuleParseError::Invalid(
+                    "logical rule condition expects `TYPE,conditions`".to_string(),
+                ));
+            };
+            let rules = parse_condition_list(payload.trim(), depth + 1)?;
             if kind == "NOT" && rules.len() != 1 {
                 return Err(RuleParseError::Invalid(
                     "NOT rule requires exactly one condition".to_string(),
@@ -1993,6 +2039,72 @@ mod tests {
         assert!(Rule::parse_mihomo("NOT,((DOMAIN,a.test),(DOMAIN,b.test)),proxy").is_err());
         assert!(Rule::parse_mihomo("AND,((MATCH)),proxy").is_err());
         assert!(Rule::parse_mihomo("DOMAIN-SUFFIX,example.com)").is_err());
+    }
+
+    #[test]
+    fn flat_nested_logical_conditions_match_the_canonical_form() {
+        let canonical = Rule::parse_mihomo(
+            "AND,((OR,((DOMAIN,a.example),(DOMAIN,b.example))),(DST-PORT,443)),secure",
+        )
+        .expect("canonical rule");
+        let flat = Rule::parse_mihomo(
+            "AND,((OR,(DOMAIN,a.example),(DOMAIN,b.example)),(DST-PORT,443)),secure",
+        )
+        .expect("flat rule");
+        for rule in [canonical, flat] {
+            let engine = Engine::new(vec![rule]);
+            assert_eq!(
+                engine.route(&flow(Some("a.example"), None, 443)),
+                Some("secure")
+            );
+            assert_eq!(
+                engine.route(&flow(Some("b.example"), None, 443)),
+                Some("secure")
+            );
+            assert_eq!(engine.route(&flow(Some("a.example"), None, 80)), None);
+            assert_eq!(engine.route(&flow(Some("c.example"), None, 443)), None);
+        }
+    }
+
+    #[test]
+    fn flat_nested_logical_keeps_condition_order_and_negatives() {
+        let rule = Rule::parse_mihomo(
+            "OR,((AND,(DOMAIN,a.example),(DST-PORT,443)),(DOMAIN-SUFFIX,b.example)),secure",
+        )
+        .expect("flat rule");
+        let engine = Engine::new(vec![rule]);
+        assert_eq!(
+            engine.route(&flow(Some("a.example"), None, 443)),
+            Some("secure")
+        );
+        assert_eq!(engine.route(&flow(Some("a.example"), None, 80)), None);
+        assert_eq!(
+            engine.route(&flow(Some("x.b.example"), None, 80)),
+            Some("secure")
+        );
+        assert_eq!(engine.route(&flow(Some("other.example"), None, 443)), None);
+    }
+
+    #[test]
+    fn rejects_flat_single_logical_condition_and_excessive_nesting() {
+        // Upstream parses this shape into a vacuous AND that matches every
+        // flow; xudao rejects it instead of silently changing routing.
+        assert!(matches!(
+            Rule::parse_mihomo("AND,(DOMAIN,a.example),secure"),
+            Err(RuleParseError::Invalid(_))
+        ));
+
+        let mut condition = String::from("DOMAIN,a.example");
+        for _ in 0..=MAX_LOGICAL_DEPTH {
+            condition = format!("AND,(({condition}))");
+        }
+        let config = format!("AND,(({condition})),secure");
+        match Rule::parse_mihomo(&config) {
+            Err(RuleParseError::Invalid(message)) => {
+                assert!(message.contains("nesting exceeds"), "{message}");
+            }
+            other => panic!("expected bounded nesting error, got {other:?}"),
+        }
     }
 
     #[test]
