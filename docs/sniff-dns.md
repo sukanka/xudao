@@ -49,10 +49,11 @@ concerns sniffing traffic with DNS mappings.
   inspection. For a bare IP, xudao's `force-dns-mapping` gives a known real-IP
   mapping precedence. Otherwise a usable question takes precedence, with the mapping
   as fallback. A mapping miss still allows an eligible sniff.
+- `skip-src-address` and `skip-dst-address` accept IPv4 and IPv6 addresses or
+  CIDRs. If the source or original resolver address matches, the sniffer skips
+  inspection before reading the question. Unsupported exclusions fail validation.
 - `skip-domain` checks the normalized question using xudao's existing exact,
-  `+.suffix`, `*` and `?` patterns. A match discards the sniff result. Active DNS
-  sniffing rejects unsupported sniffer exclusion keys such as `skip-src-address` and
-  `skip-dst-address` during configuration loading.
+  `+.suffix`, `*` and `?` patterns. A match discards the sniff result.
 - A dashboard reading live connections can see an accepted question in `host`. The
   connection destination, destination IP and port still identify the resolver. The
   sniffer keeps the name local to this flow. It issues no lookup, adds no IP-to-name

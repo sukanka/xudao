@@ -603,6 +603,21 @@ HTTP 健康检查判为失效），则检查常规 TCP 节点（含首选备用�
 不同规则、后续探测或嵌套组仍可能产生不同出口。各流实际路径见 `/connections` 的 `chains`。
 UDP/443 观察不新增配置项（可选的 [`adaptive_quic`](../../config.md#adaptive-quic-fallback) 回退单独配置）。自动选择不保证网站验证、风控或验证码的结果。[ADR 0069](../../adr/0069-automatic-recovery.md)
 
+# 规则提供者
+
+**原生 TOML 和 mihomo YAML 的域名匹配行为均有变化。** 在 `domain` 规则提供者中，
+`example.com` 现在只精确匹配该域名。若要继续匹配该域名及其所有子域，请改用
+`+.example.com`。`.example.com` 只匹配子域。`*` 恰好匹配一个完整标签，也可放在中间，
+如 `api.*.example.com`。`api*` 这类不完整的通配标签和空标签会导致校验失败。每个模式
+最多 253 字节，最多含 8 个通配标签。每个提供者最多接受 131,072 个不同的通配模式，
+超出内存或匹配开销上限的规则集会在加载时被拒绝。
+
+`domain` 和 `ipcidr` 提供者各编译成一条 `RuleSet`，后者使用 `no-resolve`。
+`classical` 逐条原地展开，条目不含目标，也不能使用 `MATCH`。三种行为均支持 `yaml`（默认）
+和 `text`。文件和 HTTP 提供者还可为 `domain` 或 `ipcidr` 指定 `mrs`。MRS v1 文件必须是
+单个 Zstandard 帧，解压后最多 32 MiB，声明的条目数为 1 至 500,000，行为须与配置一致。
+文件上限为 8 MiB。刷新失败时保留原规则。[English](../../config.md#rule-providers)
+
 # 提供者缓存路径
 
 [English](../../config.md#5-mihomo-yaml-frontend)
@@ -859,6 +874,11 @@ YAML `nameserver-policy` 按查询域名从上到下匹配，首个命中生效�
 YAML `dns.ipv6` 控制解析代理节点和直连目标时是否查询 AAAA，不控制 IPv6 报文捕获或
 客户端显式发起的 AAAA 查询。
 
+YAML `nameserver-policy` 按顺序展开用逗号分隔的键。例如 `geosite:cn,private` 中的两个代码
+都沿用 `geosite:` 前缀。展开时也保留 `rule-set:` 前缀，但不会据此加载 DNS 规则提供者。
+展开后同一模式对应不同服务器列表时，保留首个列表并告警。空模式会导致校验失败。
+每个键最多展开 256 个模式，总计最多 4096 个。复制的服务器配置最多 65,536 项、共 64 MiB。
+
 `fake_ip_filter_mode`（YAML 为 `fake-ip-filter-mode`）默认是 `blacklist`：匹配
 `fake_ip_filter`（如 `+.lan`）的域名走真实解析；`whitelist` 则只给匹配的域名分配虚拟 IP。
 `fake-ip-filter` 中单独的 `*` 只匹配 `printer` 或 `PRINTER.` 这样的单标签名称，不匹配 `printer.example`。
@@ -872,9 +892,35 @@ ECH 或 ALPN。其他记录类型照常转发；被过滤的域名仍解析真�
 
 [English](../../config.md#52-dns-resolver-and-engine-integration)
 
-DNS 应答缓存默认最多 8192 项，以规范化后的 qname、qtype、qclass 和上游列表标识为键。条目按应答和授权记录中的最小 TTL 过期，命中缓存不会递减 TTL；Fake-IP 合成应答不进入缓存。
+在 mihomo YAML 中用 `dns.cache-max-size`（别名 `cache-size`）设置 DNS 应答缓存容量，
+在原生 TOML 中用 `dns.cache_max_size`（别名 `cache_size`、`cache-max-size`、`cache-size`）。
+只用一种写法，取值为 0 至 65,536 的整数。省略或设为 `0` 时，mihomo YAML 默认 4096 项，
+独立 TOML 默认 8192 项。TOML 叠加配置中，`0` 将容量重置为 8192，省略则沿用已有 YAML
+DNS 段的容量。独立的代理节点缓存容量取该值与 256 中的较小值。
+
+应答缓存以规范化后的 qname、qtype、qclass 和上游列表标识为键。条目按应答和授权记录中的最小 TTL 过期，命中缓存不会递减 TTL；Fake-IP 合成应答不进入缓存。
 
 `cache-algorithm` 选择淘汰策略：`lru`（默认，最近最少使用）或 `arc`（自适应替换缓存）。两种策略都有固定上限，过期与淘汰互不影响。未知取值会使配置校验失败。原生 TOML 使用 `cache_algorithm`（别名 `cache-algorithm`），Mihomo YAML 使用 `cache-algorithm`。
+
+# 域名嗅探
+
+嗅探纯 IP 目标须同时开启 `sniffer.enable` 和 `parse-pure-ip`（均默认 `false`），并匹配协议端口。
+`sniff.<protocol>.ports` 接受单个端口和闭区间，如 `8080-8880`。在 mihomo YAML 中，已声明的
+协议省略端口时，HTTP 默认使用 80，TLS 和 QUIC 默认使用 443。`ports: []` 禁用该协议。
+原生 TOML 不添加默认端口，叠加配置省略端口时沿用已有列表。
+
+YAML 的 `sniff` 为空或缺失时，可使用已弃用的 `sniffing` 协议列表。非空的 `port-whitelist`
+为这些协议指定共用端口，否则使用各协议的默认端口。非空的 `sniff` 优先。原生 TOML 忽略这两个旧键。
+
+`skip-src-address` 和 `skip-dst-address` 接受 IPv4、IPv6 地址或 CIDR。源地址或原始目标地址
+命中时，嗅探器在读取载荷前跳过检查，包括 DNS 问题和后续 QUIC 主机切换。IPv4 规则也匹配
+映射为 IPv6 的 IPv4 地址。无效条目、`geoip:`、`rule-set:` 及未知的 `skip-` 或 `skip_` 选项
+会导致校验失败。`skip-domain` 则在解析后丢弃匹配的嗅探结果。
+
+HTTP 和 TLS 可通过 `override-destination: true` 改用嗅探域名拨号。显式设置的
+`sniff.<protocol>.override-destination`（`true` 或 `false`）优先于全局设置（默认 `false`）。
+QUIC 保留原始 IP，单独为 QUIC 开启该选项会告警。可选的 [DNS 问题嗅探](../../sniff-dns.md)
+默认端口列表为空，始终保留解析器的 IP 和端口。[English](../../config.md#53-domain-sniffing-and-plain-http-forwarding)
 
 # 出站 TCP 拨号
 
@@ -918,7 +964,10 @@ eBPF 设置或派生的出站标记都需要重启。重载失败时继续使用
 
 # 控制接口与代理端口的访问控制
 
-**控制接口。** 控制器监听 `127.0.0.0/8` 和 `[::1]` 以外的地址时，若 `secret` 缺失、
+**控制接口。** mihomo YAML 中省略 `external-controller` 或将其留空会关闭控制接口。
+`localhost:9090` 直接绑定 `127.0.0.1:9090`，无需 DNS 查询。控制器端口设为 `0` 会导致校验失败。
+
+控制器监听 `127.0.0.0/8` 和 `[::1]` 以外的地址时，若 `secret` 缺失、
 为空字符串或仅含空白字符，原生 TOML 和 mihomo YAML 都会触发配置警告 `[api-secret-blank]`。
 这些地址包括 `0.0.0.0`、`[::]`，也包括 YAML 简写 `external-controller: ':9090'`，
 它会展开为 `0.0.0.0:9090`。
@@ -933,8 +982,9 @@ eBPF 设置或派生的出站标记都需要重启。重载失败时继续使用
 这条警告不会阻止启动、`check`、`check --offline` 或控制接口配置未变时的重载。
 显式使用 `check --strict` 时，包括这条警告在内的任何配置警告都会使检查失败。
 
-**代理端口。** 在 mihomo YAML 中，`allow-lan` 为 `false` 或省略时，即使显式指定了 `bind-address`，
-`mixed-port`、`port` 和 `socks-port` 也只会监听 `127.0.0.1`。设置 `allow-lan: true` 后才会使用
+**代理端口。** 在 mihomo YAML 中，将 `mixed-port`、`port` 或 `socks-port` 设为 `0` 只会禁用
+对应的监听器。守护进程仍要求至少有一个入站。`allow-lan` 为 `false` 或省略时，即使显式指定了
+`bind-address`，启用的代理端口也只会监听 `127.0.0.1`。设置 `allow-lan: true` 后才会使用
 `bind-address`，地址省略或为 `'*'` 时监听 `0.0.0.0`。该开关不影响控制接口。原生 TOML 的代理入站
 仍使用各自指定的 `listen` 地址。
 

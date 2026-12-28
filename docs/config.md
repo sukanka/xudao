@@ -1485,7 +1485,11 @@ If no safe bootstrap transport is available, preseed the provider cache
 
 ### Controller and proxy access
 
-**Control API.** In native TOML and mihomo YAML, a missing, empty or
+**Control API.** In mihomo YAML, omitting `external-controller` or leaving it
+blank disables the API. `localhost:9090` binds to `127.0.0.1:9090` without a
+DNS lookup. A controller port of `0` fails validation.
+
+In native TOML and mihomo YAML, a missing, empty or
 whitespace-only `secret` triggers the `[api-secret-blank]` configuration
 warning when the controller listens outside `127.0.0.0/8` and `[::1]`. This
 includes `0.0.0.0`, `[::]` and YAML `external-controller: ':9090'`, which
@@ -1505,9 +1509,11 @@ The warning alone does not block startup, `check`, `check --offline` or reload
 with unchanged API settings. Opting into `check --strict` makes any
 configuration warning fatal, including this one.
 
-**Proxy ports.** In mihomo YAML, `mixed-port`, `port` and `socks-port` bind to
-`127.0.0.1` whenever `allow-lan` is false or omitted, even with an explicit
-`bind-address`. With `allow-lan: true`, these listeners use `bind-address`
+**Proxy ports.** In mihomo YAML, setting `mixed-port`, `port` or `socks-port`
+to `0` disables just that listener. The daemon still requires at least one
+inbound. Enabled listeners bind to `127.0.0.1` whenever `allow-lan` is false
+or omitted, even with an explicit `bind-address`. With `allow-lan: true`,
+these listeners use `bind-address`
 (default `0.0.0.0` for an omitted address or `'*'`). The switch has no effect
 on the control API. Native TOML proxy listeners keep their explicit `listen`
 addresses.
@@ -1836,8 +1842,8 @@ covers:
 - `ebpf` as a documented xudao extension (`enable`, `interfaces`, `local_tcp`,
   `udp_socket` (alias `udp-socket`), `tcp_socket` (alias `tcp-socket`),
   `require`, `max_rules`) as described in [section 4.1](#41-ebpf-fast-path).
-- `sniffer` (enable, DNS mapping, HTTP/TLS/QUIC port ranges, skipped domains
-  and the xudao DNS question extension in section 5.3);
+- `sniffer` (enable, DNS mapping, protocol ports and overrides, address and
+  domain exclusions and the xudao DNS question extension in section 5.3);
 - `listeners` is not implemented and remains an error when non-empty.
 
 Compatibility rules:
@@ -1986,17 +1992,16 @@ condition with a missing field evaluates false and the flow continues.
 
 ### Rule providers
 
-Rule providers are supported in both frontends. `RULE-SET` compiles in place at
-load time, so rule order is preserved and an entire provider becomes one rule.
-`/rules` shows the configured rule, with type `RuleSet` and the provider name as
-payload, rather than its expanded entries:
+Both frontends compile `RULE-SET` in place at load time, preserving rule order.
+For `domain` and `ipcidr`, `/rules` shows one `RuleSet` with the provider name
+as its payload.
 
 ```yaml
 rule-providers:
   ads:
     type: http
     behavior: domain
-    format: yaml # yaml (default) or text
+    format: yaml # yaml (default), text or mrs
     url: https://example.invalid/ads.txt
     path: ./rules/ads.yaml # cache file for HTTP providers
     interval: 3600 # seconds between polls, 0 or absent disables polling
@@ -2017,7 +2022,7 @@ rules:
 [rule-providers.ads]
 type = "http"
 behavior = "domain"
-format = "yaml"                    # yaml (default) or text
+format = "yaml"                    # yaml (default), text or mrs
 url = "https://example.invalid/ads.txt"
 path = "./rules/ads.yaml"          # cache file for HTTP providers
 interval = "1h"                    # seconds or 30s / 5m / 1h
@@ -2035,12 +2040,23 @@ provider = "ads"
 target = "REJECT"
 ```
 
-`behavior` is `domain`, `ipcidr`, or `classical`. Domain entries use suffix
-semantics, may start with `+.` or `.`, and are compiled into one suffix matcher;
-wildcards are rejected. An `ipcidr` provider is compiled into one IP matcher
-whose rule sets `no-resolve`. A `classical` provider expands its individual
-entries in place because classical entries are full rules without a target and
-may not contain `MATCH`; these providers are normally small. `path` is required.
+**Domain matching changed in both TOML and YAML.** In a `domain` provider,
+`example.com` now matches only that exact name. Use `+.example.com` to keep
+matching the name and all its subdomains, or `.example.com` for subdomains
+only. A `*` occupies exactly one whole label, including inside a pattern such
+as `api.*.example.com`. Partial labels such as `api*` and empty labels fail
+validation. Each pattern allows up to 253 bytes and eight wildcard labels.
+The loader accepts at most 131,072 distinct wildcard patterns per provider
+and rejects sets that exceed its memory or matching limits.
+
+An `ipcidr` provider uses one IP matcher with `no-resolve`. A `classical`
+provider expands individual rules in place. Omit their targets and `MATCH`.
+All three behaviors accept `yaml` (default) and `text`. File and HTTP providers
+also accept `mrs` for `domain` and `ipcidr` only. MRS v1 requires one Zstandard
+frame, at most 32 MiB decoded, with 1–500,000 declared entries and a matching
+behavior. An invalid refresh leaves the previous rules active.
+
+`path` is required.
 File providers and Geo databases are inputs: a relative path resolves against
 the data directory passed with `-d` (or the config file's parent when `-d` is
 omitted). For `type: http`, `path` is the cache path. On Linux the packaged
@@ -2495,6 +2511,13 @@ Resolution behavior:
   `GeoSite.dat`, including `@attribute` filters, while preserving policy order.
   Only outside strict mode can a matched policy fall back to the regular
   nameservers and then the configured fallback list.
+- YAML `nameserver-policy` expands comma-separated keys in order. For example,
+  `geosite:cn,private` applies the prefix to both codes. `rule-set:` also
+  retains its prefix during expansion but does not load DNS rule providers.
+  If the same pattern has different server lists after expansion, xudao warns
+  and keeps the first list. Empty patterns fail validation. Limits are 256
+  patterns per key and 4096 total,
+  with at most 65,536 copied server specifications and 64 MiB of copies.
 - `fake-ip-filter` and `nameserver-policy` share a matcher for the same GeoSite
   code and attribute with each other and with routing. Both support the same
   exact, suffix, keyword, and bounded regex entries.
@@ -2516,9 +2539,16 @@ Resolution behavior:
   receive record-based ECH or ALPN parameters from those replies. Other query
   types are forwarded. Filtered names resolve real addresses, and `redir-host`
   behavior is unchanged.
-- A bounded response cache (8192 entries by default) keys on lowercased qname,
-  qtype, qclass, and upstream-list identity. Entries expire with the smallest
-  answer/authority TTL; TTLs are not decremented on cache hits. Fake-IP synthetic
+- Set the response cache capacity with YAML `dns.cache-max-size` (alias
+  `cache-size`) or TOML `dns.cache_max_size` (aliases `cache_size`,
+  `cache-max-size`, `cache-size`). Use one spelling and an integer from 0 to
+  65,536. Omission or `0` selects 4096 entries in mihomo YAML and 8192 in
+  standalone TOML. In a TOML overlay, `0` resets the size to 8192 and omission
+  preserves an existing YAML DNS section's size. The separate proxy-node cache
+  uses the smaller of this capacity and 256.
+- The response cache keys on lowercased qname, qtype, qclass, and upstream-list
+  identity. Entries expire with the smallest answer/authority TTL. Cache hits
+  leave TTLs unchanged. Fake-IP synthetic
   answers are not cached. `cache-algorithm` selects the eviction policy: `lru`
   (the default) or `arc` (Adaptive Replacement Cache). Both policies keep a
   bounded entry count, and eviction never changes TTL expiry or Fake-IP state.
@@ -2586,8 +2616,21 @@ TCP and UDP sniffing apply to bare-IP destinations such as transparent
 captures. Explicit domain targets and fake-IP mappings supply their own
 domains and bypass sniffing.
 
-- `sniffer.enable` turns sniffing on. `sniff.<protocol>.ports` accepts single
-  ports and inclusive ranges such as `8080-8880`.
+- Payload inspection requires `sniffer.enable` and `parse-pure-ip` (both default
+  to `false`) and a matching protocol port. `sniff.<protocol>.ports` accepts
+  single ports and inclusive ranges such as `8080-8880`. In mihomo YAML a
+  declared protocol with omitted ports defaults to 80 for HTTP and 443 for TLS
+  or QUIC. An explicit `ports: []` disables that protocol. Native TOML adds no
+  default ports. An overlay that omits ports keeps inherited lists.
+- With an empty or absent `sniff` map, YAML also accepts the deprecated
+  `sniffing` protocol list. A nonempty `port-whitelist` supplies shared ports.
+  Otherwise protocol defaults apply. A nonempty `sniff` map takes precedence.
+  Native TOML ignores both legacy keys.
+- `skip-src-address` and `skip-dst-address` accept IPv4 and IPv6 addresses or
+  CIDRs. A source or original destination match skips inspection before any
+  payload read for sniffing, including DNS and later QUIC host changes.
+  IPv4 rules also match IPv4-mapped IPv6 addresses. Invalid entries, `geoip:`,
+  `rule-set:` and unknown `skip-` or `skip_` options fail validation.
 - `HTTP` parses the request line and headers up to `CRLFCRLF` (8 KiB maximum)
   and uses the case-insensitive `Host` header; `CONNECT` requests are ignored.
 - `TLS` parses a single TLS record carrying a ClientHello (16 KiB maximum) and
@@ -2603,15 +2646,14 @@ domains and bypass sniffing.
   UDP datagram or length-prefixed TCP frame. Its default port list is empty.
   See the configuration examples, accepted wire forms and privacy behavior.
   [DNS message sniffing](sniff-dns.md)
-- `parse-pure-ip` gates sniffing for bare-IP targets. When disabled, only the
-  real-IP-to-domain map can supply a domain.
 - `force-dns-mapping: true` gives a known real-IP-to-domain mapping precedence
   over sniffing; when no mapping exists the sniffer still runs. When false, the
   mapping is only used if sniffing produced no usable domain.
-- Sniffed domains feed rule matching and connection tracking.
-  `override-destination: true` replaces the HTTP or TLS dial target with the
-  sniffed domain. QUIC keeps the original IP for dialing. DNS preserves
-  the resolver IP and port on both transports.
+- Sniffed domains feed rule matching and connection tracking. For HTTP and TLS,
+  `override-destination: true` uses that domain for dialing. An explicit
+  `sniff.<protocol>.override-destination` of `true` or `false` takes precedence
+  over the global flag (default `false`). QUIC keeps the original IP and warns
+  on an explicit QUIC override of `true`. DNS always keeps the resolver IP and port.
 - `skip-domain` supports exact names, `+.suffix` (suffix and the suffix root),
   `*.suffix`, and generic `*`/`?` wildcards. A skipped sniff result is ignored,
   exactly as if sniffing had found nothing.
