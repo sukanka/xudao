@@ -965,9 +965,11 @@ fn dns_queries_are_forwarded_to_the_loopback_service_with_the_original_tuple() {
     // Port 53 went to the DNS listener without querying its socket's owner.
     assert_eq!(recorder.flows().len(), 0);
     assert!(observed.try_recv().is_err());
-    assert_eq!(engine.stats().egress_packets, 1);
 
     let report = runtime.block_on(engine.stop());
+    // The writer thread may publish its final counter just after the reply is
+    // observed, so assert the joined state instead of racing the snapshot.
+    assert_eq!(report.stats.egress_packets, 1);
     assert_eq!(report.stats.handler_unsupported, 0);
     assert_eq!(report.stats.dns_errors, 0);
     drop(service);
