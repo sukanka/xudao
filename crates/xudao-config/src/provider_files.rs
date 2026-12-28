@@ -321,8 +321,13 @@ impl<'a> ProviderFiles<'a> {
     }
 
     pub(crate) fn record_outbound_udp(&mut self, name: &str, udp: Option<bool>) {
-        if udp == Some(false) && self.cache_only() {
-            self.isolated_udp_disabled.insert(name.to_owned());
+        match udp {
+            Some(false) => {
+                self.isolated_udp_disabled.insert(name.to_owned());
+            }
+            Some(true) | None => {
+                self.isolated_udp_disabled.remove(name);
+            }
         }
     }
 

@@ -1091,8 +1091,8 @@ pub struct Config {
     /// Up to 64 isolated Linux policies keyed by original spelling, unique ignoring
     /// ASCII case. Policy, path and metadata names are limited to 4096 bytes each.
     pub policies: BTreeMap<String, PathPolicy>,
-    /// Canonical outbound names with explicit `udp = false` in Linux offline snapshots.
-    /// Only isolated launches consult this, independently of transport support.
+    /// Canonical outbound names with an effective explicit `udp = false`, for
+    /// every load and provider refresh. Transport capability stays separate.
     #[doc(hidden)]
     pub isolated_udp_disabled: BTreeSet<String>,
     pub dns: DnsConfig,

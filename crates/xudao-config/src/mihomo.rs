@@ -3532,6 +3532,7 @@ pub(crate) fn replace_proxy_provider(
     if let Some(previous) = config.proxy_providers.get(name) {
         for node in &previous.nodes {
             config.outbounds.remove(node);
+            config.isolated_udp_disabled.remove(node);
         }
     }
     let mut stats = ProxyStats::default();
@@ -3545,6 +3546,18 @@ pub(crate) fn replace_proxy_provider(
         warnings,
     )?;
     config.proxy_providers.extend(updated);
+    // Replace every flag owned by this provider. Old membership is dropped even
+    // when a refreshed node is no longer present; new explicit false values are
+    // merged from this parse only, leaving unrelated entries untouched.
+    if let Some(provider) = config.proxy_providers.get(name) {
+        for node in &provider.nodes {
+            if files.isolated_udp_disabled.contains(node) {
+                config.isolated_udp_disabled.insert(node.clone());
+            } else {
+                config.isolated_udp_disabled.remove(node);
+            }
+        }
+    }
     stats.finish(warnings);
     // Re-expand groups that consume this provider or whose explicit members are
     // typed by its changed nodes. Native TOML overrides keep their own expansion.
@@ -6645,7 +6658,7 @@ rules: ['MATCH,vm']
     }
 
     #[test]
-    fn ordinary_socks5_conversion_preserves_udp_defaults() {
+    fn ordinary_socks5_records_explicit_udp_off_and_clears_true() {
         let yaml = r#"
 mixed-port: 7890
 proxies: [{name: Edge, type: socks5, server: 127.0.0.1, port: 1080, udp: false}]
@@ -6653,8 +6666,27 @@ rules: ['MATCH,Edge']
 "#;
         let disabled = parse(yaml).unwrap();
         let omitted = parse(&yaml.replace(", udp: false", "")).unwrap();
-        assert_eq!(disabled.config, omitted.config);
+        assert_eq!(
+            disabled.config.isolated_udp_disabled,
+            ["Edge".to_string()].into_iter().collect()
+        );
+        assert!(omitted.config.isolated_udp_disabled.is_empty());
+        let mut disabled_config = disabled.config.clone();
+        let mut omitted_config = omitted.config.clone();
+        disabled_config.isolated_udp_disabled.clear();
+        omitted_config.isolated_udp_disabled.clear();
+        assert_eq!(disabled_config, omitted_config);
         assert_eq!(disabled.warnings, omitted.warnings);
+
+        // Replacing the same name with true or an omitted flag removes the
+        // prior explicit false instead of accumulating stale state.
+        for replacement in [", udp: true", ""] {
+            let reloaded = parse(&format!(
+                "mixed-port: 7890\nproxies: [{{name: Edge, type: socks5, server: 127.0.0.1, port: 1080{replacement}}}]\nrules: ['MATCH,Edge']\n"
+            ))
+            .unwrap();
+            assert!(reloaded.config.isolated_udp_disabled.is_empty());
+        }
     }
 
     #[test]
