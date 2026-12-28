@@ -10,6 +10,6 @@ pub use fast_path::{
 #[cfg(target_os = "linux")]
 pub use rule::domain::DomainDecision;
 pub use rule::{
-    DomainMatcher, DomainRegexError, Engine, Flow, IpMatcher, MetadataRequirements, Network, Rule,
-    RuleParseError, RuleSetBehavior, RuleSetMatcher,
+    DomainMatcher, DomainRegexError, Engine, Flow, IpMatcher, MetadataRequirements, Network,
+    ProviderPatternError, Rule, RuleParseError, RuleSetBehavior, RuleSetMatcher,
 };

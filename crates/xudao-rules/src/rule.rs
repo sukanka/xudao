@@ -35,6 +35,8 @@ const REGEX_DFA_CACHE_BYTES: usize = 512 * 1024;
 const MAX_HOSTNAME_BYTES: usize = 253;
 const MAX_DOMAIN_WILDCARD_BYTES: usize = MAX_HOSTNAME_BYTES;
 const MAX_LOGICAL_DEPTH: usize = 32;
+const MAX_PROVIDER_WILDCARD_LABELS: u8 = 8;
+const MAX_PROVIDER_HOST_LABELS: usize = 128;
 
 #[derive(Debug, Error)]
 pub enum DomainRegexError {
@@ -48,6 +50,23 @@ pub enum DomainRegexError {
     CompiledTooLarge,
     #[error("regex set contains invalid or unsupported syntax")]
     InvalidSyntax,
+}
+
+/// Invalid mihomo rule-provider domain pattern.
+#[derive(Debug, Error)]
+pub enum ProviderPatternError {
+    #[error("domain provider pattern is empty")]
+    Empty,
+    #[error("domain provider pattern exceeds {MAX_HOSTNAME_BYTES} bytes")]
+    TooLong,
+    #[error("domain provider pattern has an empty label")]
+    EmptyLabel,
+    #[error("domain provider pattern contains an unsupported character")]
+    InvalidCharacter,
+    #[error("domain provider pattern has more than {MAX_PROVIDER_WILDCARD_LABELS} wildcard labels")]
+    TooManyWildcards,
+    #[error("domain provider wildcard must occupy a whole label")]
+    UnsupportedWildcardPosition,
 }
 
 #[derive(Debug, Clone)]
@@ -168,18 +187,168 @@ fn wildcard_match(pattern: &[u8], text: &[u8]) -> bool {
     pattern_index == pattern.len()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ProviderPrefix {
+    Exact,
+    Plus,
+    Sub,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct ProviderNode {
+    literal: Vec<(Box<str>, u32)>,
+    wildcard: Option<u32>,
+    terminal: bool,
+    apex: bool,
+    sub: bool,
+}
+
+/// Indexed mihomo rule-provider patterns with whole-label `*` wildcards.
+///
+/// Labels are inserted right to left, so matching walks the hostname suffix
+/// once. `*` consumes exactly one label, a `+` prefix permits zero or more
+/// extra leading labels, and a `.` prefix requires at least one. Patterns are
+/// bounded when pushed, children sort once in `finish`, and matching performs
+/// no allocation and at most one branch per stored wildcard.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct ProviderTrie {
+    nodes: Vec<ProviderNode>,
+    patterns: usize,
+}
+
+impl ProviderTrie {
+    fn insert(&mut self, labels: &[&str], prefix: ProviderPrefix) {
+        if self.nodes.is_empty() {
+            self.nodes.push(ProviderNode::default());
+        }
+        let mut node = 0u32;
+        for label in labels.iter().rev() {
+            node = if *label == "*" {
+                match self.nodes[node as usize].wildcard {
+                    Some(child) => child,
+                    None => {
+                        let child = self.new_node();
+                        self.nodes[node as usize].wildcard = Some(child);
+                        child
+                    }
+                }
+            } else {
+                self.literal_child(node, label)
+            };
+        }
+        let terminal = &mut self.nodes[node as usize];
+        match prefix {
+            ProviderPrefix::Exact => terminal.terminal = true,
+            ProviderPrefix::Plus => terminal.apex = true,
+            ProviderPrefix::Sub => terminal.sub = true,
+        }
+        self.patterns = self.patterns.saturating_add(1);
+    }
+
+    fn new_node(&mut self) -> u32 {
+        let node = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX);
+        self.nodes.push(ProviderNode::default());
+        node
+    }
+
+    fn literal_child(&mut self, node: u32, label: &str) -> u32 {
+        let existing = self.nodes[node as usize]
+            .literal
+            .iter()
+            .position(|(value, _)| value.eq_ignore_ascii_case(label));
+        if let Some(index) = existing {
+            return self.nodes[node as usize].literal[index].1;
+        }
+        let child = self.new_node();
+        self.nodes[node as usize]
+            .literal
+            .push((label.into(), child));
+        child
+    }
+
+    fn finish(&mut self) {
+        for node in &mut self.nodes {
+            node.literal
+                .sort_unstable_by(|left, right| compare_ignore_ascii_case(&left.0, &right.0));
+            node.literal
+                .dedup_by(|left, right| left.0.eq_ignore_ascii_case(&right.0));
+        }
+    }
+
+    fn matches(&self, host: &str) -> bool {
+        if self.nodes.is_empty() || host.len() > MAX_HOSTNAME_BYTES {
+            return false;
+        }
+        let mut starts = [0usize; MAX_PROVIDER_HOST_LABELS];
+        let mut count = 1usize;
+        starts[0] = 0;
+        for (index, byte) in host.bytes().enumerate() {
+            if byte == b'.' {
+                if count == MAX_PROVIDER_HOST_LABELS {
+                    return false;
+                }
+                starts[count] = index + 1;
+                count += 1;
+            }
+        }
+        self.match_at(0, host, &starts, count, count as isize - 1)
+    }
+
+    fn match_at(
+        &self,
+        node: u32,
+        host: &str,
+        starts: &[usize],
+        count: usize,
+        index: isize,
+    ) -> bool {
+        let current = &self.nodes[node as usize];
+        if index < 0 {
+            return current.terminal || current.apex;
+        }
+        if current.apex || current.sub {
+            return true;
+        }
+        let start = starts[index as usize];
+        let end = if index as usize + 1 < count {
+            starts[index as usize + 1] - 1
+        } else {
+            host.len()
+        };
+        let label = &host[start..end];
+        if label.is_empty() {
+            return false;
+        }
+        if let Some(child) = current.wildcard
+            && self.match_at(child, host, starts, count, index - 1)
+        {
+            return true;
+        }
+        let Ok(position) = current
+            .literal
+            .binary_search_by(|(value, _)| compare_ignore_ascii_case(value, label))
+        else {
+            return false;
+        };
+        self.match_at(current.literal[position].1, host, starts, count, index - 1)
+    }
+}
+
 /// A compact domain matcher.
 ///
 /// Exact and suffix values are sorted with an ASCII case-insensitive comparator
 /// and searched with binary search. Suffix matching checks only label
 /// boundaries, so `example.com` matches `www.example.com` but not
-/// `notexample.com`. Keyword values use a linear scan. An optional regex set
-/// searches the ASCII-lowercase hostname after the indexed matches miss.
+/// `notexample.com`. Keyword values use a linear scan. Mihomo rule-provider
+/// patterns add a strict-subdomain index and a bounded label trie for
+/// whole-label wildcards; an optional regex set handles rule regexes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DomainMatcher {
     exact: Vec<Box<str>>,
     suffix: Vec<Box<str>>,
     keyword: Vec<Box<str>>,
+    provider_subdomain: Vec<Box<str>>,
+    provider_trie: ProviderTrie,
     regex: Option<DomainRegexSet>,
 }
 
@@ -200,11 +369,73 @@ impl DomainMatcher {
         self.keyword.push(value.into());
     }
 
+    /// Add one mihomo rule-provider domain pattern.
+    ///
+    /// Accepts exact names, `.suffix` (strict subdomains), `+.suffix` (apex and
+    /// subdomains), and whole-label `*` wildcards at any position, each with an
+    /// optional leading `+`/`.` prefix. A partial-label wildcard or unsupported
+    /// character is rejected instead of being broadened. Literal-only shapes
+    /// reuse the exact and suffix indexes; wildcard shapes use the bounded
+    /// label trie. Call [`Self::build`] before matching.
+    pub fn push_provider_pattern(&mut self, pattern: &str) -> Result<(), ProviderPatternError> {
+        if pattern.is_empty() {
+            return Err(ProviderPatternError::Empty);
+        }
+        if pattern.len() > MAX_HOSTNAME_BYTES {
+            return Err(ProviderPatternError::TooLong);
+        }
+        let (prefix, rest) = if let Some(rest) = pattern.strip_prefix("+.") {
+            (ProviderPrefix::Plus, rest)
+        } else if let Some(rest) = pattern.strip_prefix('.') {
+            (ProviderPrefix::Sub, rest)
+        } else {
+            (ProviderPrefix::Exact, pattern)
+        };
+        if rest.is_empty() {
+            return Err(ProviderPatternError::EmptyLabel);
+        }
+        let labels: Vec<&str> = rest.split('.').collect();
+        let mut wildcards = 0u8;
+        for label in &labels {
+            if label.is_empty() {
+                return Err(ProviderPatternError::EmptyLabel);
+            }
+            if *label == "*" {
+                wildcards = wildcards.saturating_add(1);
+                if wildcards > MAX_PROVIDER_WILDCARD_LABELS {
+                    return Err(ProviderPatternError::TooManyWildcards);
+                }
+                continue;
+            }
+            if label.contains('*') {
+                return Err(ProviderPatternError::UnsupportedWildcardPosition);
+            }
+            if !label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+            {
+                return Err(ProviderPatternError::InvalidCharacter);
+            }
+        }
+        if wildcards == 0 {
+            match prefix {
+                ProviderPrefix::Exact => self.push_exact(rest),
+                ProviderPrefix::Plus => self.push_suffix(rest),
+                ProviderPrefix::Sub => self.provider_subdomain.push(rest.into()),
+            }
+        } else {
+            self.provider_trie.insert(&labels, prefix);
+        }
+        Ok(())
+    }
+
     /// Sort and deduplicate the accumulated values.
     pub fn build(mut self) -> Self {
         sort_domain_values(&mut self.exact);
         sort_domain_values(&mut self.suffix);
         sort_domain_values(&mut self.keyword);
+        sort_domain_values(&mut self.provider_subdomain);
+        self.provider_trie.finish();
         self
     }
 
@@ -255,6 +486,8 @@ impl DomainMatcher {
         self.exact.len()
             + self.suffix.len()
             + self.keyword.len()
+            + self.provider_subdomain.len()
+            + self.provider_trie.patterns
             + self.regex.as_ref().map_or(0, |set| set.0.len())
     }
 
@@ -262,6 +495,8 @@ impl DomainMatcher {
         self.matches_exact(domain)
             || self.matches_suffix(domain)
             || self.matches_keyword(domain)
+            || self.matches_provider_subdomain(domain)
+            || self.provider_trie.matches(domain)
             || self.regex.as_ref().is_some_and(|set| set.matches(domain))
     }
 
@@ -283,6 +518,31 @@ impl DomainMatcher {
             let candidate = &domain[start..];
             if self
                 .suffix
+                .binary_search_by(|probe| compare_ignore_ascii_case(probe, candidate))
+                .is_ok()
+            {
+                return true;
+            }
+            let Some(offset) = candidate.find('.') else {
+                return false;
+            };
+            start += offset + 1;
+        }
+    }
+
+    /// Match a `.suffix` provider pattern: descendants only, never the apex.
+    fn matches_provider_subdomain(&self, domain: &str) -> bool {
+        if self.provider_subdomain.is_empty() {
+            return false;
+        }
+        let Some(first_dot) = domain.find('.') else {
+            return false;
+        };
+        let mut start = first_dot + 1;
+        loop {
+            let candidate = &domain[start..];
+            if self
+                .provider_subdomain
                 .binary_search_by(|probe| compare_ignore_ascii_case(probe, candidate))
                 .is_ok()
             {
@@ -1700,6 +1960,98 @@ mod tests {
         assert!(matcher.matches("cdn.keyword.net"));
         assert!(matcher.matches("CDN.KEYWORD.NET"));
         assert!(!matcher.matches("unrelated.test"));
+    }
+
+    #[test]
+    fn provider_patterns_follow_mihomo_domain_set_semantics() {
+        let mut matcher = DomainMatcher::new();
+        for pattern in [
+            "exact.example",
+            ".dot.example",
+            "+.plus.example",
+            "*.star.example",
+            "test.*.interior.example",
+            "+.test.*.plus-interior.example",
+            ".test.*.dot-interior.example",
+            "*.*.multistar.example",
+            "*",
+        ] {
+            matcher
+                .push_provider_pattern(pattern)
+                .expect("provider pattern");
+        }
+        let matcher = matcher.build();
+        assert!(!matcher.is_empty());
+
+        assert!(matcher.matches("exact.example"));
+        assert!(!matcher.matches("www.exact.example"));
+
+        assert!(matcher.matches("www.dot.example"));
+        assert!(matcher.matches("a.b.dot.example"));
+        assert!(!matcher.matches("dot.example"));
+        assert!(!matcher.matches("notdot.example"));
+
+        assert!(matcher.matches("plus.example"));
+        assert!(matcher.matches("www.plus.example"));
+
+        assert!(matcher.matches("www.star.example"));
+        assert!(matcher.matches("WWW.STAR.EXAMPLE"));
+        assert!(!matcher.matches("star.example"));
+        assert!(!matcher.matches("a.b.star.example"));
+
+        assert!(matcher.matches("test.www.interior.example"));
+        assert!(matcher.matches("test.a.interior.example"));
+        assert!(!matcher.matches("www.test.google.example"));
+
+        assert!(matcher.matches("test.www.plus-interior.example"));
+        assert!(matcher.matches("www.test.www.plus-interior.example"));
+
+        assert!(!matcher.matches("test.www.dot-interior.example"));
+        assert!(matcher.matches("www.test.www.dot-interior.example"));
+
+        assert!(matcher.matches("a.b.multistar.example"));
+        assert!(!matcher.matches("b.multistar.example"));
+        assert!(!matcher.matches("a.b.c.multistar.example"));
+
+        assert!(matcher.matches("localhost"));
+        assert!(!matcher.matches("a.localhost"));
+        assert!(!matcher.matches("example.com"));
+    }
+
+    #[test]
+    fn provider_patterns_reject_ambiguous_or_invalid_forms() {
+        let mut matcher = DomainMatcher::new();
+        assert!(matches!(
+            matcher.push_provider_pattern(""),
+            Err(ProviderPatternError::Empty)
+        ));
+        assert!(matches!(
+            matcher.push_provider_pattern("a..example"),
+            Err(ProviderPatternError::EmptyLabel)
+        ));
+        assert!(matches!(
+            matcher.push_provider_pattern("a.example."),
+            Err(ProviderPatternError::EmptyLabel)
+        ));
+        assert!(matches!(
+            matcher.push_provider_pattern("x*box.example"),
+            Err(ProviderPatternError::UnsupportedWildcardPosition)
+        ));
+        assert!(matches!(
+            matcher.push_provider_pattern("a/b.example"),
+            Err(ProviderPatternError::InvalidCharacter)
+        ));
+        assert!(matches!(
+            matcher.push_provider_pattern("*.*.*.*.*.*.*.*.*.example"),
+            Err(ProviderPatternError::TooManyWildcards)
+        ));
+        let oversized = format!("{}.example", "a".repeat(MAX_HOSTNAME_BYTES));
+        assert!(matches!(
+            matcher.push_provider_pattern(&oversized),
+            Err(ProviderPatternError::TooLong)
+        ));
+        let matcher = matcher.build();
+        assert!(matcher.is_empty());
     }
 
     #[test]
