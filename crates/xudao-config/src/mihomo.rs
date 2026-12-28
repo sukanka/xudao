@@ -6,7 +6,7 @@ use indexmap::{IndexMap, IndexSet};
 use ipnet::IpNet;
 use serde::Deserialize;
 use xudao_common::vless::VlessUdpMode;
-use xudao_rules::Rule;
+use xudao_rules::{Rule, RuleParseError};
 
 use crate::dns_conf::{
     HostsValue, MIHOMO_DNS_CACHE_DEFAULT, NATIVE_DNS_CACHE_DEFAULT, expand_nameserver_policy,
@@ -43,7 +43,7 @@ const MAX_PROVIDER_OVERRIDE_BYTES: usize = 1024;
 
 /// Upper bound on rules compiled from `SUB-RULE` blocks. Every guarded entry
 /// repeats its parent condition, so the expansion is bounded before it is built.
-const MAX_SUB_RULE_RULES: usize = 100_000;
+pub(crate) const MAX_SUB_RULE_RULES: usize = 100_000;
 /// Bounds for mapped access policy inputs.
 const MAX_ACCESS_USERS: usize = 256;
 const MAX_ACCESS_CIDRS: usize = 1024;
@@ -1229,6 +1229,15 @@ pub(crate) fn parse_with_files(
     ))
 }
 
+fn rule_set_hint(error: &RuleParseError) -> Option<String> {
+    matches!(error, RuleParseError::UnsupportedType(kind) if kind.eq_ignore_ascii_case("RULE-SET"))
+        .then(|| {
+            "RULE-SET inside a logical condition is not supported; use a top-level \
+             RULE-SET or a SUB-RULE entry [rule-set-condition]"
+                .to_string()
+        })
+}
+
 fn convert_rules(
     entries: &[String],
     providers: &mut ProviderSet,
@@ -1237,13 +1246,23 @@ fn convert_rules(
 ) -> Result<Vec<Rule>, ConfigError> {
     let mut rules = Vec::with_capacity(entries.len());
     let mut sub_rule_bytes = 0usize;
+    let mut guarded_rules = 0usize;
     for (index, rule) in entries.iter().enumerate() {
         let fields: Vec<&str> = rule.split(',').map(str::trim).collect();
         if fields
             .first()
             .is_some_and(|kind| kind.eq_ignore_ascii_case("SUB-RULE"))
         {
-            convert_sub_rule(index, rule, sub_rules, &mut rules, &mut sub_rule_bytes)?;
+            convert_sub_rule(
+                index,
+                rule,
+                sub_rules,
+                providers,
+                files,
+                &mut rules,
+                &mut sub_rule_bytes,
+                &mut guarded_rules,
+            )?;
             continue;
         }
         if fields
@@ -1277,15 +1296,22 @@ fn convert_rules(
                 .map_err(|error| {
                     ConfigError::Invalid(format!("rule {} (`{rule}`): {error}", index + 1))
                 })?;
-            files
-                .inputs
-                .borrow_mut()
-                .record_use(fields[1], fields[2], rules.len(), expanded.len());
+            files.inputs.borrow_mut().record_guarded_use(
+                fields[1],
+                fields[2],
+                rules.len(),
+                expanded.len(),
+                no_resolve,
+                None,
+            );
             rules.extend(expanded);
             continue;
         }
         let parsed = Rule::parse_mihomo(rule).map_err(|error| {
-            ConfigError::Invalid(format!("rule {} (`{rule}`): {error}", index + 1))
+            ConfigError::Invalid(
+                rule_set_hint(&error)
+                    .unwrap_or_else(|| format!("rule {} (`{rule}`): {error}", index + 1)),
+            )
         })?;
         rules.push(parsed);
     }
@@ -1300,12 +1326,16 @@ fn convert_rules(
 /// first, preserves the configured entry order, lets a guarded `MATCH` select a
 /// target, and falls through to the next top-level rule when the block has no
 /// matching entry.
+#[allow(clippy::too_many_arguments)]
 fn convert_sub_rule(
     index: usize,
     rule: &str,
     sub_rules: &BTreeMap<String, Vec<String>>,
+    providers: &mut ProviderSet,
+    files: &ProviderFiles<'_>,
     out: &mut Vec<Rule>,
     expanded_bytes: &mut usize,
+    guarded_rules: &mut usize,
 ) -> Result<(), ConfigError> {
     let invalid =
         |detail: String| ConfigError::Invalid(format!("rule {} (`{rule}`): {detail}", index + 1));
@@ -1327,9 +1357,12 @@ fn convert_sub_rule(
     // Reuse the logical parser: it parses a target-less condition, handles
     // `no-resolve`, rejects `MATCH` inside conditions, and rejects unsupported
     // types such as `RULE-SET` and nested `SUB-RULE`.
-    let guard = match Rule::parse_mihomo(&format!("AND,({condition}),{name}"))
-        .map_err(|error| invalid(format!("invalid SUB-RULE condition `{condition}`: {error}")))?
-    {
+    let guard = match Rule::parse_mihomo(&format!("AND,({condition}),{name}")).map_err(|error| {
+        invalid(
+            rule_set_hint(&error)
+                .unwrap_or_else(|| format!("invalid SUB-RULE condition `{condition}`: {error}")),
+        )
+    })? {
         Rule::And { mut rules, .. } if rules.len() == 1 => rules.remove(0),
         _ => {
             return Err(invalid(
@@ -1343,33 +1376,117 @@ fn convert_sub_rule(
     if entries.is_empty() {
         return Err(invalid(format!("sub-rule `{name}` has no rules")));
     }
-    if out.len().saturating_add(entries.len()) > MAX_SUB_RULE_RULES {
-        return Err(invalid(format!(
-            "sub-rules expand beyond the {MAX_SUB_RULE_RULES}-rule limit"
-        )));
-    }
     let guard_bytes = condition.len().saturating_add(name.len());
     for (position, entry) in entries.iter().enumerate() {
         let entry = entry.trim();
-        // Every entry repeats the guard, so bound the copied source bytes
-        // before cloning one more time.
-        *expanded_bytes = (*expanded_bytes).saturating_add(guard_bytes.saturating_add(entry.len()));
+        let fields: Vec<&str> = entry.split(',').map(str::trim).collect();
+        if fields
+            .first()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("RULE-SET"))
+        {
+            if fields.len() != 3 && fields.len() != 4 {
+                return Err(invalid(format!(
+                    "sub-rule `{name}` entry {} (`{entry}`): RULE-SET expects 3 or 4 fields",
+                    position + 1
+                )));
+            }
+            if fields[1].is_empty() || fields[2].is_empty() {
+                return Err(invalid(format!(
+                    "sub-rule `{name}` entry {} (`{entry}`): RULE-SET provider \
+                     and target must not be empty",
+                    position + 1
+                )));
+            }
+            let no_resolve = match fields.get(3) {
+                None => false,
+                Some(value) if value.eq_ignore_ascii_case("no-resolve") => true,
+                Some(_) => {
+                    return Err(invalid(format!(
+                        "sub-rule `{name}` entry {} (`{entry}`): RULE-SET fourth \
+                         field must be no-resolve",
+                        position + 1
+                    )));
+                }
+            };
+            let emitted = providers.emitted_len(files, fields[1]).map_err(|error| {
+                invalid(format!(
+                    "sub-rule `{name}` entry {} (`{entry}`): {error}",
+                    position + 1
+                ))
+            })?;
+            let budget_units = emitted.max(1);
+            if guarded_rules.saturating_add(budget_units) > MAX_SUB_RULE_RULES {
+                return Err(invalid(format!(
+                    "sub-rules expand beyond the {MAX_SUB_RULE_RULES}-rule limit"
+                )));
+            }
+            let expanded_guard_bytes = guard_bytes.saturating_add(entry.len());
+            *expanded_bytes =
+                (*expanded_bytes).saturating_add(expanded_guard_bytes.saturating_mul(budget_units));
+            if *expanded_bytes as u64 > MAX_CONFIG_BYTES {
+                return Err(invalid(format!(
+                    "sub-rules expand beyond the {MAX_CONFIG_BYTES}-byte guard budget"
+                )));
+            }
+            let expanded = providers
+                .expand_with_files_no_resolve(files, fields[1], fields[2], no_resolve)
+                .map_err(|error| {
+                    invalid(format!(
+                        "sub-rule `{name}` entry {} (`{entry}`): {error}",
+                        position + 1
+                    ))
+                })?;
+            let start = out.len();
+            for rule in expanded {
+                out.push(Rule::And {
+                    rules: vec![guard.clone(), rule],
+                    target: fields[2].to_string(),
+                });
+            }
+            let use_index = files.inputs.borrow_mut().record_guarded_use(
+                fields[1],
+                fields[2],
+                start,
+                out.len() - start,
+                no_resolve,
+                Some(guard.clone()),
+            );
+            let mut inputs = files.inputs.borrow_mut();
+            inputs.record_guarded_budget(use_index, guard_bytes, entry.len(), budget_units);
+            *guarded_rules = guarded_rules.saturating_add(budget_units);
+            inputs.account_sub_rules(
+                budget_units,
+                expanded_guard_bytes.saturating_mul(budget_units),
+            );
+            continue;
+        }
+        let parsed = Rule::parse_mihomo(entry).map_err(|error| {
+            invalid(rule_set_hint(&error).unwrap_or_else(|| {
+                format!(
+                    "sub-rule `{name}` entry {} (`{entry}`): {error}",
+                    position + 1
+                )
+            }))
+        })?;
+        let target = parsed.target().to_owned();
+        let charge = guard_bytes.saturating_add(entry.len());
+        if guarded_rules.saturating_add(1) > MAX_SUB_RULE_RULES {
+            return Err(invalid(format!(
+                "sub-rules expand beyond the {MAX_SUB_RULE_RULES}-rule limit"
+            )));
+        }
+        *expanded_bytes = (*expanded_bytes).saturating_add(charge);
         if *expanded_bytes as u64 > MAX_CONFIG_BYTES {
             return Err(invalid(format!(
                 "sub-rules expand beyond the {MAX_CONFIG_BYTES}-byte guard budget"
             )));
         }
-        let parsed = Rule::parse_mihomo(entry).map_err(|error| {
-            invalid(format!(
-                "sub-rule `{name}` entry {} (`{entry}`): {error}",
-                position + 1
-            ))
-        })?;
-        let target = parsed.target().to_owned();
+        *guarded_rules = guarded_rules.saturating_add(1);
         let rules = match parsed {
             Rule::Match { .. } => vec![guard.clone()],
             other => vec![guard.clone(), other],
         };
+        files.inputs.borrow_mut().account_sub_rules(1, charge);
         out.push(Rule::And { rules, target });
     }
     Ok(())
@@ -4694,7 +4811,7 @@ rules:
     }
 
     #[test]
-    fn rejects_invalid_rule_set_options_and_classical_no_resolve() {
+    fn rejects_invalid_rule_set_options() {
         let directory = tempfile::tempdir().expect("temp dir");
         std::fs::write(
             directory.path().join("private.yaml"),
@@ -4733,13 +4850,135 @@ rules:
                 "{error}"
             );
         }
-        let error = parse_at(
-            &format!("{base}  - RULE-SET,classic,DIRECT,no-resolve\n  - MATCH,DIRECT\n"),
-            Some(directory.path()),
+    }
+
+    #[test]
+    fn classical_no_resolve_forces_ip_entries() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("classic.yaml"),
+            "payload:\n  - IP-CIDR,10.0.0.0/8\n  - DOMAIN-SUFFIX,example.com\n  - SRC-IP-CIDR,192.168.0.0/16\n",
         )
-        .expect_err("classical override");
-        assert!(error.to_string().contains("classical behavior"), "{error}");
-        assert!(error.to_string().contains("rule-set-no-resolve"), "{error}");
+        .expect("classical");
+        let config = r#"
+mixed-port: 7890
+rule-providers:
+  classic: {type: file, behavior: classical, path: classic.yaml}
+rules:
+  - RULE-SET,classic,DIRECT,no-resolve
+  - MATCH,DIRECT
+"#;
+        let result = parse_with_base(config, directory.path());
+        assert!(matches!(
+            &result.config.rules[0],
+            Rule::IpCidr { no_resolve: true, target, .. } if target == "DIRECT"
+        ));
+        assert!(matches!(
+            &result.config.rules[1],
+            Rule::DomainSuffix { target, .. } if target == "DIRECT"
+        ));
+        assert!(matches!(
+            &result.config.rules[2],
+            Rule::SrcIpCidr { target, .. } if target == "DIRECT"
+        ));
+    }
+
+    #[test]
+    fn expands_ordered_guarded_rule_set_entries_in_sub_rules() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("ips.yaml"),
+            "payload:\n  - 10.0.0.0/8\n  - 192.0.2.0/24\n",
+        )
+        .expect("ips");
+        let config = r#"
+mixed-port: 7890
+rule-providers:
+  private: {type: file, behavior: ipcidr, path: ips.yaml}
+sub-rules:
+  web:
+    - RULE-SET,private,DIRECT,no-resolve
+    - DOMAIN,example.com,REJECT
+rules:
+  - SUB-RULE,(DST-PORT,443),web
+  - MATCH,DIRECT
+"#;
+        let result = parse_with_base(config, directory.path());
+        assert_eq!(result.config.rules.len(), 3);
+        match &result.config.rules[0] {
+            Rule::And { rules, target } => {
+                assert_eq!(target, "DIRECT");
+                assert!(matches!(&rules[0], Rule::DstPort { value: 443, .. }));
+                assert!(matches!(&rules[1], Rule::RuleSet { .. }));
+                assert!(rules[1].no_resolve());
+            }
+            other => panic!("expected guarded rule set, got {other:?}"),
+        }
+        match &result.config.rules[1] {
+            Rule::And { rules, target } => {
+                assert_eq!(target, "REJECT");
+                assert!(matches!(&rules[1], Rule::Domain { value, .. } if value == "example.com"));
+            }
+            other => panic!("expected guarded domain, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn innocent_rule_set_substrings_are_not_rejected() {
+        let config = r#"
+mixed-port: 7890
+proxy-groups:
+  - {name: rule-set-group, type: select, proxies: [DIRECT]}
+sub-rules:
+  web:
+    - MATCH,DIRECT
+rules:
+  - AND,((DOMAIN,rule-set.example),(DST-PORT,443)),rule-set-group
+  - SUB-RULE,(DOMAIN,web.test),web
+  - MATCH,DIRECT
+"#;
+        let result = parse_with_base(config, Path::new("."));
+        assert_eq!(result.config.rules.len(), 3);
+        assert!(matches!(
+            &result.config.rules[0],
+            Rule::And { rules, target } if target == "rule-set-group"
+                && matches!(&rules[0], Rule::Domain { value, .. } if value == "rule-set.example")
+        ));
+    }
+
+    #[test]
+    fn rejects_rule_set_in_sub_rule_guard_with_a_hint() {
+        let config = r#"
+mixed-port: 7890
+sub-rules:
+  web:
+    - MATCH,DIRECT
+rules:
+  - SUB-RULE,(RULE-SET,peer),web
+  - MATCH,DIRECT
+"#;
+        let error = parse_at(config, None).expect_err("guard rule set");
+        assert!(error.to_string().contains("rule-set-condition"), "{error}");
+    }
+
+    #[test]
+    fn rejects_rule_set_inside_logical_conditions_with_a_hint() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("ips.yaml"),
+            "payload:\n  - 10.0.0.0/8\n",
+        )
+        .expect("ips");
+        let config = r#"
+mixed-port: 7890
+rule-providers:
+  private: {type: file, behavior: ipcidr, path: ips.yaml}
+rules:
+  - AND,((DST-PORT,443),(RULE-SET,private)),DIRECT
+  - MATCH,DIRECT
+"#;
+        let error = parse_at(config, Some(directory.path())).expect_err("nested rule set");
+        assert!(error.to_string().contains("rule-set-condition"), "{error}");
     }
 
     #[test]
@@ -4764,16 +5003,14 @@ rules:
                 "synthetic failure",
             ))
         };
-        let error = match crate::prepare_from_path_with_routes(
+        match crate::prepare_from_path_with_routes(
             &path,
             directory.path(),
             &fetch as &crate::ProviderSeedFetcher,
         ) {
-            Ok(_) => panic!("deferred classical provider bypassed no-resolve"),
-            Err(error) => error,
-        };
-        assert!(error.to_string().contains("classical behavior"), "{error}");
-        assert!(error.to_string().contains("rule-set-no-resolve"), "{error}");
+            Ok(_) => {}
+            Err(error) => panic!("deferred classical no-resolve was rejected: {error}"),
+        }
     }
 
     #[test]

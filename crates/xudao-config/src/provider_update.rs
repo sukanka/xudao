@@ -90,6 +90,8 @@ pub(crate) struct ProviderInputs {
     subscriptions: BTreeMap<String, Arc<SubscriptionSlot>>,
     uses: Vec<RuleSetUse>,
     shared_paths: BTreeSet<PathBuf>,
+    sub_rule_rules: usize,
+    sub_rule_bytes: usize,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -109,6 +111,12 @@ struct RuleSetUse {
     name: String,
     target: String,
     range: Range<usize>,
+    no_resolve: bool,
+    guard: Option<Rule>,
+    guard_bytes: usize,
+    entry_bytes: usize,
+    budget_units: usize,
+    compiled_guard: Option<Rule>,
 }
 
 impl ProviderInputs {
@@ -180,11 +188,50 @@ impl ProviderInputs {
     }
 
     pub(crate) fn record_use(&mut self, name: &str, target: &str, start: usize, len: usize) {
+        self.record_guarded_use(name, target, start, len, false, None);
+    }
+
+    pub(crate) fn record_guarded_use(
+        &mut self,
+        name: &str,
+        target: &str,
+        start: usize,
+        len: usize,
+        no_resolve: bool,
+        guard: Option<Rule>,
+    ) -> usize {
+        let index = self.uses.len();
         self.uses.push(RuleSetUse {
             name: name.to_owned(),
             target: target.to_owned(),
             range: start..start + len,
+            no_resolve,
+            guard,
+            guard_bytes: 0,
+            entry_bytes: 0,
+            budget_units: 1,
+            compiled_guard: None,
         });
+        index
+    }
+
+    pub(crate) fn record_guarded_budget(
+        &mut self,
+        index: usize,
+        guard_bytes: usize,
+        entry_bytes: usize,
+        budget_units: usize,
+    ) {
+        if let Some(use_entry) = self.uses.get_mut(index) {
+            use_entry.guard_bytes = guard_bytes;
+            use_entry.entry_bytes = entry_bytes;
+            use_entry.budget_units = budget_units;
+        }
+    }
+
+    pub(crate) fn account_sub_rules(&mut self, rules: usize, bytes: usize) {
+        self.sub_rule_rules = self.sub_rule_rules.saturating_add(rules);
+        self.sub_rule_bytes = self.sub_rule_bytes.saturating_add(bytes);
     }
 
     /// Only the first registration downloads a missing path. Other filters can
@@ -563,6 +610,28 @@ impl crate::ProviderConfigSource {
             ProviderBehavior::parse(&metadata.behavior).ok_or_else(invalid)?,
             bytes,
         )?;
+        let new_len = provider.emitted_len();
+        let new_units = new_len.max(1);
+        let mut rules_total = self.inputs.sub_rule_rules;
+        let mut bytes_total = self.inputs.sub_rule_bytes;
+        for binding in &self.inputs.uses {
+            if binding.name == name && binding.guard.is_some() {
+                let per_entry = binding.guard_bytes.saturating_add(binding.entry_bytes);
+                rules_total = rules_total
+                    .saturating_sub(binding.budget_units)
+                    .saturating_add(new_units);
+                bytes_total = bytes_total
+                    .saturating_sub(binding.budget_units.saturating_mul(per_entry))
+                    .saturating_add(new_units.saturating_mul(per_entry));
+            }
+        }
+        if rules_total > crate::mihomo::MAX_SUB_RULE_RULES
+            || bytes_total as u64 > crate::MAX_CONFIG_BYTES
+        {
+            return Err(ConfigError::Invalid(
+                "guarded RULE-SET update exceeds the sub-rule rule or byte limit".into(),
+            ));
+        }
         let mut rules = Vec::with_capacity(active.len());
         let mut cursor = 0;
         let mut used = false;
@@ -575,7 +644,32 @@ impl crate::ProviderConfigSource {
             let start = rules.len();
             if binding.name == name {
                 used = true;
-                rules.extend(provider.expand(name, &binding.target)?);
+                let mut expanded =
+                    provider.expand_with(name, &binding.target, binding.no_resolve)?;
+                if binding.guard.is_some() {
+                    let active_guard = (!binding.range.is_empty())
+                        .then(|| active.get(binding.range.start))
+                        .flatten()
+                        .and_then(|rule| match rule {
+                            Rule::And { rules, .. } => rules.first().cloned(),
+                            _ => None,
+                        });
+                    let guard = active_guard
+                        .or_else(|| binding.compiled_guard.clone())
+                        .or_else(|| binding.guard.clone());
+                    if let Some(guard) = guard {
+                        binding.compiled_guard = Some(guard.clone());
+                        expanded = expanded
+                            .into_iter()
+                            .map(|rule| Rule::And {
+                                rules: vec![guard.clone(), rule],
+                                target: binding.target.clone(),
+                            })
+                            .collect();
+                    }
+                }
+                binding.budget_units = new_units;
+                rules.extend(expanded);
             } else {
                 rules.extend_from_slice(active.get(binding.range.clone()).ok_or_else(invalid)?);
             }
@@ -585,6 +679,10 @@ impl crate::ProviderConfigSource {
         rules.extend_from_slice(active.get(cursor..).ok_or_else(invalid)?);
         if !used {
             provider.validate_unused(name)?;
+        }
+        if used {
+            self.inputs.sub_rule_rules = rules_total;
+            self.inputs.sub_rule_bytes = bytes_total;
         }
         metadata.rule_count = if used { provider.len() } else { 0 };
         config.rules = rules;
@@ -674,6 +772,92 @@ rules: ['RULE-SET,feed,REJECT', 'MATCH,DIRECT']
         assert_eq!(error.code(), "provider-candidate-invalid");
         update("GEOSITE,NEW\n").expect("the available database can validate new codes");
         assert_eq!(fs::read_to_string(&cache).unwrap(), "GEOSITE,NEW\n");
+    }
+
+    #[test]
+    fn guarded_rule_set_update_preserves_order_guard_and_no_resolve() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = dir.path().join("ips.yaml");
+        fs::write(&provider, "payload:\n  - 10.0.0.0/8\n").unwrap();
+        let profile = dir.path().join("profile.yaml");
+        fs::write(
+            &profile,
+            "mixed-port: 7890\nrule-providers:\n  private: {type: file, behavior: ipcidr, path: ips.yaml}\nsub-rules:\n  web:\n    - RULE-SET,private,DIRECT,no-resolve\n    - DOMAIN,example.com,REJECT\nrules:\n  - SUB-RULE,(DST-PORT,443),web\n  - MATCH,DIRECT\n",
+        )
+        .unwrap();
+        let mut config = crate::load_from_path(&profile).unwrap().config;
+        let rules = std::mem::take(&mut config.rules);
+        fs::write(&provider, "payload:\n  - 203.0.113.0/24\n").unwrap();
+        let mut update = config
+            .prepare_provider_update(&rules, ProviderSource::Rule, "private", None)
+            .expect("stage guarded update");
+        let updated = update.config.take().expect("changed candidate");
+        update.publish(|| {}).expect("publish guarded update");
+        assert_eq!(updated.rules.len(), 3);
+        match &updated.rules[0] {
+            Rule::And { rules, target } => {
+                assert_eq!(target, "DIRECT");
+                assert!(matches!(&rules[0], Rule::DstPort { value: 443, .. }));
+                match &rules[1] {
+                    Rule::RuleSet {
+                        matcher: xudao_rules::RuleSetMatcher::Ip(matcher),
+                        ..
+                    } => {
+                        assert!(matcher.contains("203.0.113.1".parse().unwrap()));
+                        assert!(!matcher.contains("10.1.2.3".parse().unwrap()));
+                    }
+                    other => panic!("expected refreshed IP set, got {other:?}"),
+                }
+                assert!(rules[1].no_resolve());
+            }
+            other => panic!("expected preserved guard, got {other:?}"),
+        }
+        assert!(matches!(&updated.rules[1], Rule::And { target, .. } if target == "REJECT"));
+        assert_eq!(
+            fs::read_to_string(&provider).unwrap(),
+            "payload:\n  - 203.0.113.0/24\n"
+        );
+    }
+
+    #[test]
+    fn deferred_guarded_classical_alternating_updates_keep_own_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("remote.yaml");
+        fs::write(&remote, "payload: []\n").unwrap();
+        let profile = dir.path().join("profile.yaml");
+        fs::write(
+            &profile,
+            "mixed-port: 7890\nrule-providers:\n  remote: {type: file, behavior: classical, path: remote.yaml}\nsub-rules:\n  a:\n    - RULE-SET,remote,REJECT,no-resolve\n  b:\n    - DOMAIN,other.test,DIRECT\nrules:\n  - SUB-RULE,(DST-PORT,443),a\n  - SUB-RULE,(DST-PORT,80),b\n  - MATCH,DIRECT\n",
+        )
+        .unwrap();
+        let mut config = crate::load_from_path(&profile).unwrap().config;
+        for body in [
+            "payload:\n  - DOMAIN,hit.test\n",
+            "payload: []\n",
+            "payload:\n  - DOMAIN,hit.test\n",
+        ] {
+            fs::write(&remote, body).unwrap();
+            let rules = config.rules.clone();
+            let mut update = config
+                .prepare_provider_update(&rules, ProviderSource::Rule, "remote", None)
+                .expect("stage deferred guarded update");
+            let updated = update.config.take().unwrap_or_else(|| config.clone());
+            update
+                .publish(|| {})
+                .expect("publish deferred guarded update");
+            config = updated;
+            let hit = config.rules.iter().find(|rule| matches!(rule, Rule::And { rules, .. } if matches!(&rules[1], Rule::Domain { value, .. } if value == "hit.test")));
+            if body.contains("hit.test") {
+                match hit.expect("guarded hit rule") {
+                    Rule::And { rules, target } => {
+                        assert_eq!(target, "REJECT");
+                        assert!(matches!(&rules[0], Rule::DstPort { value: 443, .. }));
+                    }
+                    other => panic!("expected guarded rule, got {other:?}"),
+                }
+            }
+            assert!(config.rules.iter().any(|rule| matches!(rule, Rule::And { rules, target } if target == "DIRECT" && matches!(&rules[0], Rule::DstPort { value: 80, .. }))));
+        }
     }
 
     #[test]

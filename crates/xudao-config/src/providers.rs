@@ -441,20 +441,6 @@ impl ProviderSet {
                 "rule-set target must not be empty".to_string(),
             ));
         }
-        // A deferred provider expands as Empty before its payload is known.
-        // Reject the incompatible declared behavior first so an uncached HTTP
-        // classical provider cannot pass this check and later accept updates.
-        if no_resolve
-            && self
-                .specs
-                .get(name)
-                .is_some_and(|spec| spec.behavior == ProviderBehavior::Classical)
-        {
-            return Err(ConfigError::Unsupported(format!(
-                "rule provider `{name}` uses classical behavior; no-resolve \
-                 requires provider update records [rule-set-no-resolve]"
-            )));
-        }
         if !self.loaded.contains_key(name) {
             let spec = self.specs.get(name).cloned().ok_or_else(|| {
                 ConfigError::Invalid(format!("rule provider `{name}` is not defined"))
@@ -468,9 +454,32 @@ impl ProviderSet {
 
         rules.expand_with(name, target, no_resolve)
     }
+
+    pub(crate) fn emitted_len(
+        &mut self,
+        files: &ProviderFiles<'_>,
+        name: &str,
+    ) -> Result<usize, ConfigError> {
+        if !self.loaded.contains_key(name) {
+            let spec = self.specs.get(name).cloned().ok_or_else(|| {
+                ConfigError::Invalid(format!("rule provider `{name}` is not defined"))
+            })?;
+            let rules = load_provider(files, name, &spec)?;
+            self.loaded.insert(name.to_string(), rules);
+        }
+        Ok(self.loaded.get(name).map_or(0, ProviderRules::emitted_len))
+    }
 }
 
 impl ProviderRules {
+    pub(crate) fn emitted_len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Domain { .. } | Self::IpCidr { .. } => 1,
+            Self::Classical(entries) => entries.len(),
+        }
+    }
+
     pub(crate) fn validate_unused(&self, name: &str) -> Result<(), ConfigError> {
         if let Self::Classical(entries) = self {
             for (index, entry) in entries.iter().enumerate() {
@@ -480,11 +489,7 @@ impl ProviderRules {
         Ok(())
     }
 
-    pub(crate) fn expand(&self, name: &str, target: &str) -> Result<Vec<Rule>, ConfigError> {
-        self.expand_with(name, target, false)
-    }
-
-    fn expand_with(
+    pub(crate) fn expand_with(
         &self,
         name: &str,
         target: &str,
@@ -505,20 +510,84 @@ impl ProviderRules {
                 target: target.to_string(),
             }]),
             ProviderRules::Classical(entries) => {
-                if no_resolve {
-                    return Err(ConfigError::Unsupported(format!(
-                        "rule provider `{name}` uses classical behavior; no-resolve \
-                         requires provider update records [rule-set-no-resolve]"
-                    )));
-                }
                 let mut rules = Vec::with_capacity(entries.len());
                 for (index, entry) in entries.iter().enumerate() {
-                    rules.push(parse_classical_entry(name, index, entry, target)?);
+                    let rule = parse_classical_entry(name, index, entry, target)?;
+                    rules.push(if no_resolve {
+                        apply_no_resolve(name, index, rule)?
+                    } else {
+                        rule
+                    });
                 }
                 Ok(rules)
             }
         }
     }
+}
+
+/// Force no-resolve on every direct IP predicate in a classical entry. Logical
+/// entries are rejected because they cannot be rewritten without changing
+/// evaluation semantics; domain and port predicates need no resolution.
+fn apply_no_resolve(name: &str, index: usize, rule: Rule) -> Result<Rule, ConfigError> {
+    Ok(match rule {
+        Rule::IpCidr {
+            value,
+            target,
+            no_resolve: _,
+        } => Rule::IpCidr {
+            value,
+            target,
+            no_resolve: true,
+        },
+        Rule::GeoIp {
+            code,
+            target,
+            no_resolve: _,
+        } => Rule::GeoIp {
+            code,
+            target,
+            no_resolve: true,
+        },
+        Rule::GeoIpSet {
+            code,
+            matcher,
+            target,
+            no_resolve: _,
+        } => Rule::GeoIpSet {
+            code,
+            matcher,
+            target,
+            no_resolve: true,
+        },
+        Rule::IpAsn {
+            asn,
+            target,
+            no_resolve: _,
+        } => Rule::IpAsn {
+            asn,
+            target,
+            no_resolve: true,
+        },
+        Rule::IpAsnSet {
+            asn,
+            matcher,
+            target,
+            no_resolve: _,
+        } => Rule::IpAsnSet {
+            asn,
+            matcher,
+            target,
+            no_resolve: true,
+        },
+        Rule::And { .. } | Rule::Or { .. } | Rule::Not { .. } => {
+            return Err(ConfigError::Unsupported(format!(
+                "rule provider `{name}` entry {} contains a logical condition that \
+                 cannot be forced to no-resolve [rule-set-no-resolve]",
+                index + 1
+            )));
+        }
+        other => other,
+    })
 }
 
 fn parse_classical_entry(
