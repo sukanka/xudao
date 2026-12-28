@@ -1243,9 +1243,9 @@ fn convert_rules(
             .first()
             .is_some_and(|kind| kind.eq_ignore_ascii_case("RULE-SET"))
         {
-            if fields.len() != 3 {
+            if fields.len() != 3 && fields.len() != 4 {
                 return Err(ConfigError::Invalid(format!(
-                    "rule {} (`{rule}`): RULE-SET expects 3 fields",
+                    "rule {} (`{rule}`): RULE-SET expects 3 or 4 fields",
                     index + 1
                 )));
             }
@@ -1255,8 +1255,18 @@ fn convert_rules(
                     index + 1
                 )));
             }
+            let no_resolve = match fields.get(3) {
+                None => false,
+                Some(value) if value.eq_ignore_ascii_case("no-resolve") => true,
+                Some(_) => {
+                    return Err(ConfigError::Invalid(format!(
+                        "rule {} (`{rule}`): RULE-SET fourth field must be no-resolve",
+                        index + 1
+                    )));
+                }
+            };
             let expanded = providers
-                .expand_with_files(files, fields[1], fields[2])
+                .expand_with_files_no_resolve(files, fields[1], fields[2], no_resolve)
                 .map_err(|error| {
                     ConfigError::Invalid(format!("rule {} (`{rule}`): {error}", index + 1))
                 })?;
@@ -4167,6 +4177,141 @@ rules:
                 .join("rules/5d606798ff54efae1f162b68771c8268")
         );
         assert_eq!(result.config.rule_providers["ads"].rule_count, 2);
+    }
+
+    #[test]
+    fn accepts_no_resolve_on_ip_and_domain_rule_sets() {
+        use xudao_rules::{RuleSetBehavior, RuleSetMatcher};
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("private.yaml"),
+            "payload:\n  - 10.0.0.0/8\n  - 192.168.0.0/16\n",
+        )
+        .expect("private IPs");
+        std::fs::write(
+            directory.path().join("domains.yaml"),
+            "payload:\n  - '+.example.org'\n  - example.net\n",
+        )
+        .expect("domains");
+        let config = r#"
+mixed-port: 7890
+rule-providers:
+  private_ip: {type: file, behavior: ipcidr, path: private.yaml}
+  domains: {type: file, behavior: domain, path: domains.yaml}
+rules:
+  - RULE-SET,private_ip,DIRECT,no-resolve
+  - RULE-SET,domains,DIRECT,no-resolve
+  - MATCH,DIRECT
+"#;
+        let result = parse_with_base(config, directory.path());
+        assert_eq!(result.config.rules.len(), 3);
+        match &result.config.rules[0] {
+            Rule::RuleSet {
+                name,
+                behavior: RuleSetBehavior::IpCidr,
+                matcher: RuleSetMatcher::Ip(matcher),
+                target,
+            } => {
+                assert_eq!(name, "private_ip");
+                assert_eq!(target, "DIRECT");
+                assert!(matcher.contains("10.1.2.3".parse().expect("ip")));
+                assert!(result.config.rules[0].no_resolve());
+            }
+            other => panic!("expected IP rule set, got {other:?}"),
+        }
+        assert!(matches!(
+            &result.config.rules[1],
+            Rule::RuleSet {
+                name,
+                behavior: RuleSetBehavior::Domain,
+                matcher: RuleSetMatcher::Domain(_),
+                target,
+            } if name == "domains" && target == "DIRECT"
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_rule_set_options_and_classical_no_resolve() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("private.yaml"),
+            "payload:\n  - 10.0.0.0/8\n",
+        )
+        .expect("private IPs");
+        std::fs::write(
+            directory.path().join("classic.yaml"),
+            "payload:\n  - DOMAIN,example.com\n",
+        )
+        .expect("classical");
+        let base = r#"
+mixed-port: 7890
+rule-providers:
+  private_ip: {type: file, behavior: ipcidr, path: private.yaml}
+  classic: {type: file, behavior: classical, path: classic.yaml}
+rules:
+"#;
+        for rule in [
+            "RULE-SET,private_ip,DIRECT,resolve",
+            "RULE-SET,private_ip,DIRECT,",
+            "RULE-SET,private_ip,DIRECT,no_resolve",
+            "RULE-SET,private_ip,DIRECT,no-resolve,extra",
+            "RULE-SET,private_ip",
+        ] {
+            let error = parse_at(
+                &format!("{base}  - {rule}\n  - MATCH,DIRECT\n"),
+                Some(directory.path()),
+            )
+            .expect_err("invalid option");
+            assert!(
+                error.to_string().contains("RULE-SET expects 3 or 4 fields")
+                    || error
+                        .to_string()
+                        .contains("RULE-SET fourth field must be no-resolve"),
+                "{error}"
+            );
+        }
+        let error = parse_at(
+            &format!("{base}  - RULE-SET,classic,DIRECT,no-resolve\n  - MATCH,DIRECT\n"),
+            Some(directory.path()),
+        )
+        .expect_err("classical override");
+        assert!(error.to_string().contains("classical behavior"), "{error}");
+        assert!(error.to_string().contains("rule-set-no-resolve"), "{error}");
+    }
+
+    #[test]
+    fn deferred_classical_rule_provider_cannot_bypass_no_resolve() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            r#"
+mixed-port: 7890
+rule-providers:
+  classic: {type: http, behavior: classical, path: classic.yaml, url: 'https://example.invalid/classic.yaml', proxy: DIRECT}
+rules:
+  - RULE-SET,classic,DIRECT,no-resolve
+  - MATCH,DIRECT
+"#,
+        )
+        .expect("configuration");
+        let fetch = |_: &crate::Config, _: &str, _: url::Url, _: http::HeaderMap| {
+            Err::<Vec<u8>, _>(crate::ProviderRefreshError::new(
+                "fetch-transport",
+                "synthetic failure",
+            ))
+        };
+        let error = match crate::prepare_from_path_with_routes(
+            &path,
+            directory.path(),
+            &fetch as &crate::ProviderSeedFetcher,
+        ) {
+            Ok(_) => panic!("deferred classical provider bypassed no-resolve"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("classical behavior"), "{error}");
+        assert!(error.to_string().contains("rule-set-no-resolve"), "{error}");
     }
 
     #[test]

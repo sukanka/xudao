@@ -351,10 +351,34 @@ impl ProviderSet {
         name: &str,
         target: &str,
     ) -> Result<Vec<Rule>, ConfigError> {
+        self.expand_with_files_no_resolve(files, name, target, false)
+    }
+
+    pub(crate) fn expand_with_files_no_resolve(
+        &mut self,
+        files: &ProviderFiles<'_>,
+        name: &str,
+        target: &str,
+        no_resolve: bool,
+    ) -> Result<Vec<Rule>, ConfigError> {
         if target.trim().is_empty() {
             return Err(ConfigError::Invalid(
                 "rule-set target must not be empty".to_string(),
             ));
+        }
+        // A deferred provider expands as Empty before its payload is known.
+        // Reject the incompatible declared behavior first so an uncached HTTP
+        // classical provider cannot pass this check and later accept updates.
+        if no_resolve
+            && self
+                .specs
+                .get(name)
+                .is_some_and(|spec| spec.behavior == ProviderBehavior::Classical)
+        {
+            return Err(ConfigError::Unsupported(format!(
+                "rule provider `{name}` uses classical behavior; no-resolve \
+                 requires provider update records [rule-set-no-resolve]"
+            )));
         }
         if !self.loaded.contains_key(name) {
             let spec = self.specs.get(name).cloned().ok_or_else(|| {
@@ -367,7 +391,7 @@ impl ProviderSet {
             ConfigError::Invalid(format!("rule provider `{name}` is not defined"))
         })?;
 
-        rules.expand(name, target)
+        rules.expand_with(name, target, no_resolve)
     }
 }
 
@@ -382,6 +406,15 @@ impl ProviderRules {
     }
 
     pub(crate) fn expand(&self, name: &str, target: &str) -> Result<Vec<Rule>, ConfigError> {
+        self.expand_with(name, target, false)
+    }
+
+    fn expand_with(
+        &self,
+        name: &str,
+        target: &str,
+        no_resolve: bool,
+    ) -> Result<Vec<Rule>, ConfigError> {
         match self {
             ProviderRules::Empty => Ok(Vec::new()),
             ProviderRules::Domain { matcher, .. } => Ok(vec![Rule::RuleSet {
@@ -397,6 +430,12 @@ impl ProviderRules {
                 target: target.to_string(),
             }]),
             ProviderRules::Classical(entries) => {
+                if no_resolve {
+                    return Err(ConfigError::Unsupported(format!(
+                        "rule provider `{name}` uses classical behavior; no-resolve \
+                         requires provider update records [rule-set-no-resolve]"
+                    )));
+                }
                 let mut rules = Vec::with_capacity(entries.len());
                 for (index, entry) in entries.iter().enumerate() {
                     rules.push(parse_classical_entry(name, index, entry, target)?);
