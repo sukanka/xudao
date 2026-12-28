@@ -1,6 +1,82 @@
 # xudao project handoff
 
-## Current checkpoint · 2026-12-28
+## Current checkpoint · 2026-12-29
+
+[v0.2.19](https://github.com/sukanka/xudao/releases/tag/v0.2.19) is Latest.
+Public `master` and the tag point to `405f429368724ee5008bb3c4bd6f981fb2daf01e`.
+The local `master` product merge before this checkpoint is `d03400b`.
+Keep the [board](board.toml), this handoff and the [Chinese audit](../i18n/zh-CN/team/mihomo-compat-v0.2.19.md)
+local. The audit includes the official sources, checksums and comparison tables.
+All times below are UTC+8.
+
+### Deployment and recovery
+
+XUD-503/504 verified the published Arch x86_64 package and its extracted
+executable. Both profiles passed offline and all 25 XUDP controls passed after
+retrying a local port collision. XUD-505 upgraded only xudao from `0.2.18-1`
+to `0.2.19-1` at 06:31:35–36 and restarted it once at 06:32:02. All 25 files
+verified. The live and installed executables matched the published binary.
+The two configuration inputs and separate YAML stayed unchanged. The state
+file was reserialized with the same five key/value pairs. All 26 selector
+choices and one fixed preference survived. Adaptive QUIC remains disabled.
+The protected pre-upgrade backup and prior package remain available for
+rollback. Neither was needed.
+
+XUD-512 observed 21 successful controller version and process checks over
+300.5 seconds (0.6–8.3 ms). The process stayed on `0.2.19` with no new errors
+or automatic restarts. All five saved selections resolve and match the running
+choices. TCP and UDP TCX ingress on loopback and IPv4/IPv6 table 2023 routes
+were active in socket mode without a TUN. One `[geo-download:fetch-transport]`
+warning repeated an earlier managed geo download problem. Local data passed
+offline checks.
+
+### Product behavior and audit limits
+
+- XUD-498 counts explicit VLESS XUDP peer errors for automatic application
+  UDP/443 health before or after a reply. For opt-in QUIC fallback, a peer
+  error counts only after a successful Initial send and before any reply.
+  Unanswered retries and post-reply stalls remain separate reasons. XUD-511
+  confirmed one client-driven TCP GET during cooldown. The old build also
+  completed the GET. There is no measured speedup.
+- XUD-527 integrated provider, access, DNS, sniffer and routing changes through
+  `86eac8f`. A bare name in a domain set now matches exactly. An explicit UDP
+  restriction can send traffic to a later rule. Check the final route on migration.
+  Global mode rejects an explicitly disabled selection even when mihomo
+  1.19.36 would forward it. XUD-677 saw no inconsistent UDP capability in
+  12,400 API reads during 4,362 selection writes on equivalent product code.
+- XUD-530/647 distinguished the supplied YAML (35 groups, 17 hidden) from the
+  active TOML and included YAML (42 configured groups). All 43 live groups
+  including the generated selector reported `hidden: false`. Both profiles
+  compiled 73 rules and 161 outbounds. Warnings fell from 23 and 6 respectively
+  to 4 each. Review controller exposure without a secret, disabled certificate
+  checks on 38 nodes, an unavailable default selection and ignored `tun.stack`.
+  The separate YAML also reported a stale saved choice at engine startup.
+- XUD-546/661 found that both engines reject the raw upstream template.
+  Providing only the two missing subscription URLs per supplemental example
+  and seeding local caches allowed both examples to load. The separate
+  198-line control required three added inline DNS rule providers. The checks
+  do not establish compatibility with every upstream transport or live node.
+
+### Release evidence and restoration
+
+XUD-496/680 verified the initial `755c1949` candidate. XUD-499 recorded 2,065
+workspace passes, zero failures and 45 ignored. XUD-500/501 passed 28 HTTP/3,
+34 VLESS and 25 XUDP checks locally. XUD-682 reproduced the Android host JNI
+counter race 23 times in 400 parallel runs. XUD-683 (`04f01e7`) kept the exact
+one-packet assertion and checked it after joining the writer. XUD-684/685
+reapplied the same metadata, repeated the gates and saw zero failures in 400
+parallel and 2,000 independent repetitions. Only the test changed. The two
+local CLI builds and eBPF objects were byte-identical.
+
+XUD-502 verified six successful workflows across the corrected candidate and
+public `master`. The release workflow completed at 06:20:50 and master Android
+at 06:27:45. Eight package digests and the checksum list matched GitHub metadata.
+The temporary remote candidate branch was removed. On restoration, preserve
+private history and rollback media. XUD-681 covers independent local review
+and cleanup, including XUD-686 staged comparison fixtures. IDs through XUD-686
+are reserved. Check the current Git and team inventory before assigning new IDs.
+
+## Previous checkpoint · 2026-12-28
 
 GitHub marked `v0.2.18` as Latest at 06:22:53 (UTC+8). Public `master` and
 the tag point to `260ecffc02172eee9607d7d71bca9025ff15552b` (XUD-464).
