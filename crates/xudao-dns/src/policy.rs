@@ -41,6 +41,8 @@ pub struct DomainSet {
     wildcard: HashSet<String>,
     globs: Vec<String>,
     geosites: Vec<Arc<DomainMatcher>>,
+    /// A bare `*` matches exactly one label, as the reference does.
+    single_label: bool,
     warnings: Vec<String>,
 }
 
@@ -55,6 +57,7 @@ impl DomainSet {
             && self.wildcard.is_empty()
             && self.globs.is_empty()
             && self.geosites.is_empty()
+            && !self.single_label
     }
 
     pub fn warnings(&self) -> &[String] {
@@ -66,6 +69,9 @@ impl DomainSet {
         let domain = normalize(domain, &mut buffer);
         if domain.is_empty() {
             return false;
+        }
+        if self.single_label && !domain.contains('.') {
+            return true;
         }
         if self.exact.contains(domain.as_ref()) {
             return true;
@@ -167,6 +173,8 @@ impl DomainSetBuilder {
                 } else {
                     set.wildcard.insert(suffix);
                 }
+            } else if pattern == "*" {
+                set.single_label = true;
             } else if pattern.contains('*') {
                 let glob = normalize_pattern(pattern);
                 if glob.is_empty() {
@@ -467,6 +475,27 @@ mod tests {
         assert!(set.matches("cn"));
         assert!(set.matches("www.qq.com"));
         assert!(!set.matches("notcn"));
+    }
+
+    #[test]
+    fn bare_star_matches_only_single_label_names() {
+        let mut builder = DomainSet::builder();
+        builder.add_pattern("*");
+        builder.add_pattern("+.lan");
+        let set = builder.build();
+        assert!(set.warnings().is_empty());
+        assert!(!set.is_empty());
+        assert!(set.matches("printer"));
+        assert!(set.matches("PRINTER."));
+        assert!(!set.matches("example.com"));
+        assert!(!set.matches("www.example.com"));
+        assert!(set.matches("printer.lan"));
+        assert!(set.matches("a.printer.lan"));
+        assert!(!set.matches(""));
+
+        let mut only_star = DomainSet::builder();
+        only_star.add_pattern("*");
+        assert!(!only_star.build().is_empty());
     }
 
     #[test]
