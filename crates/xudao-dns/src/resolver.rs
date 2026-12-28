@@ -152,6 +152,8 @@ pub struct ResolverOptions {
     /// Compiled geosite matchers keyed by the lowercase `code` (without the
     /// `geosite:` prefix).
     pub geosites: HashMap<String, Arc<DomainMatcher>>,
+    /// Compiled provider matchers keyed by exact `rule-set:` name.
+    pub rule_sets: HashMap<String, Arc<DomainMatcher>>,
     pub fake_ip_range: Option<IpNet>,
     pub fake_ip_filter_mode: FakeIpFilterMode,
     pub fake_ip_filter: Vec<String>,
@@ -215,6 +217,7 @@ impl Default for ResolverOptions {
             ipv6: true,
             nameserver_policy: Vec::new(),
             geosites: HashMap::new(),
+            rule_sets: HashMap::new(),
             fake_ip_range: None,
             fake_ip_filter_mode: FakeIpFilterMode::Blacklist,
             fake_ip_filter: Vec::new(),
@@ -422,6 +425,9 @@ impl Resolver {
                     _ => Arc::new(Mutex::new(allocator)),
                 };
                 let mut filter = DomainSet::builder();
+                for (name, matcher) in &options.rule_sets {
+                    filter.define_rule_set(name, Arc::clone(matcher));
+                }
                 for pattern in &options.fake_ip_filter {
                     filter.add_pattern(pattern.clone());
                     if let Some(code) = pattern.trim().strip_prefix("geosite:") {
@@ -431,7 +437,7 @@ impl Resolver {
                         }
                     }
                 }
-                let filter = filter.build();
+                let filter = filter.build()?;
                 warnings.extend(filter.warnings().iter().cloned());
                 Some(FakeIpState {
                     allocator,
@@ -2188,6 +2194,9 @@ fn build_policy(
     for (code, matcher) in &options.geosites {
         builder.define_geosite(code, Arc::clone(matcher));
     }
+    for (name, matcher) in &options.rule_sets {
+        builder.define_rule_set(name, Arc::clone(matcher));
+    }
     for (pattern, values) in &options.nameserver_policy {
         match build_nameserver_set(values, options.respect_rules, warnings)? {
             Some(set) => {
@@ -2202,7 +2211,7 @@ fn build_policy(
             )),
         }
     }
-    let policy = builder.build();
+    let policy = builder.build()?;
     warnings.extend(policy.warnings().iter().cloned());
     Ok(policy)
 }
@@ -2922,6 +2931,43 @@ mod tests {
         assert!(resolver.fake_ip_for("PRINTER12.LAN.").is_none());
         assert!(resolver.fake_ip_for("printer.lan").is_some());
         assert!(resolver.fake_ip_for("example.com").is_some());
+    }
+
+    #[test]
+    fn fake_ip_filter_uses_rule_set_matcher() {
+        let mut matcher = DomainMatcher::new();
+        matcher.push_suffix("blocked.test");
+        let mut options = fake_options();
+        options.fake_ip_filter = vec!["rule-set:Names".to_string()];
+        options
+            .rule_sets
+            .insert("Names".to_string(), Arc::new(matcher.build()));
+        let resolver = Resolver::new(options).expect("resolver");
+        assert!(resolver.fake_ip_for("blocked.test").is_none());
+        assert!(resolver.fake_ip_for("allowed.test").is_some());
+
+        let mut mismatch = fake_options();
+        mismatch.fake_ip_filter = vec!["rule-set:names".to_string()];
+        mismatch
+            .rule_sets
+            .insert("Names".to_string(), Arc::new(DomainMatcher::new().build()));
+        assert!(Resolver::new(mismatch).is_err());
+    }
+
+    #[test]
+    fn nameserver_policy_uses_rule_set_matcher() {
+        let mut matcher = DomainMatcher::new();
+        matcher.push_suffix("blocked.test");
+        let mut options = ResolverOptions::new(["1.1.1.1"]);
+        options
+            .rule_sets
+            .insert("Names".to_string(), Arc::new(matcher.build()));
+        options.nameserver_policy =
+            vec![("rule-set:Names".to_string(), vec!["192.0.2.1".to_string()])];
+
+        let policy = build_policy(&options, &mut Vec::new()).expect("policy");
+        assert!(policy.match_domain("www.blocked.test").is_some());
+        assert!(policy.match_domain("allowed.test").is_none());
     }
 
     #[tokio::test]
