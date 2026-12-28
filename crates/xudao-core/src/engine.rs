@@ -2393,7 +2393,8 @@ impl EngineState {
             process_resolution = FindProcessMode::Off;
         }
         let groups = runtime_groups(&config);
-        let has_udp_disabled = groups.values().any(|group| group.disable_udp);
+        let has_udp_disabled = groups.values().any(|group| group.disable_udp)
+            || !config.isolated_udp_disabled.is_empty();
         let member_aliases = member_aliases(&config);
         let outbound_mark = outbound_mark_for(&config);
         #[cfg(not(target_os = "linux"))]
@@ -2875,6 +2876,46 @@ struct SelectorScan {
 }
 
 impl EngineState {
+    fn outbound_udp(&self, name: &str) -> bool {
+        let Some((name, leaf)) = self.find_runtime(name) else {
+            return false;
+        };
+        leaf.udp.is_some() && !self.config.isolated_udp_disabled.contains(name)
+    }
+
+    fn group_udp(&self, name: &str) -> bool {
+        let selected = self.group_selection.load();
+        self.group_udp_at(name, &selected, 0)
+    }
+
+    fn group_udp_at(&self, name: &str, selected: &Selections, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        if self.find_runtime(name).is_some() {
+            return self.outbound_udp(name);
+        }
+        let Some((canonical, group)) = self.find_group(name) else {
+            return false;
+        };
+        if group.disable_udp {
+            return false;
+        }
+        // Reference LoadBalance reports its own disable flag only; it has no
+        // fixed selected member. Other group kinds follow the current leaf.
+        if group.kind == GroupKind::LoadBalance {
+            return true;
+        }
+        let Some(choice) = self.preview_choice(canonical, group, selected) else {
+            return false;
+        };
+        let member = choice.into_member();
+        let implicit_global =
+            canonical.eq_ignore_ascii_case(GLOBAL) && !self.config.groups.contains_key(canonical);
+        let next_depth = depth + usize::from(!implicit_global);
+        self.group_udp_at(&member, selected, next_depth)
+    }
+
     /// Bounded, non-mutating UDP eligibility for a target subtree.
     ///
     /// A group is ineligible when it sets the programmatic `disable_udp`.
@@ -2898,8 +2939,8 @@ impl EngineState {
             // impossible routes instead of letting filtering fall to DIRECT.
             return true;
         }
-        if self.find_outbound(target).is_some() {
-            return true;
+        if let Some((name, _)) = self.find_outbound(target) {
+            return !self.config.isolated_udp_disabled.contains(name);
         }
         let Some((name, group)) = self.find_group(target) else {
             return true;
@@ -4201,35 +4242,58 @@ impl EngineState {
     /// the existing health-entry and group-delay fallback.
     fn group_preview(&self, name: &str) -> Option<(String, u32, Option<MemberHealth>)> {
         let selected = self.group_selection.load();
+        self.group_preview_with_udp(name, &selected)
+            .map(|(now, delay, health, _)| (now, delay, health))
+    }
+
+    /// One preview choice yields the API now, delay, health and UDP verdict for
+    /// the same selection revision.
+    fn group_preview_with_udp(
+        &self,
+        name: &str,
+        selected: &Selections,
+    ) -> Option<(String, u32, Option<MemberHealth>, bool)> {
         // An unknown name is not an empty group. Confirm the group first so a
         // same-named outbound is never activated by the fallback.
         let (canonical, group) = self.find_group(name)?;
-        let Some(choice) = self.preview_choice(canonical, group, &selected) else {
+        let Some(choice) = self.preview_choice(canonical, group, selected) else {
+            // An empty enabled LoadBalance follows only its own flag.
+            let udp = !group.disable_udp && group.kind == GroupKind::LoadBalance;
             return Some((
                 String::new(),
-                self.preview_fallback_delay(name, &selected),
+                self.preview_fallback_delay(name, selected),
                 None,
+                udp,
             ));
         };
-        match choice {
+        let (now, delay, health, member) = match &choice {
             MemberChoice::Member(now) => {
                 let health = if now.is_empty() {
                     None
                 } else {
-                    self.health_entry(&now)
+                    self.health_entry(now)
                 };
                 let delay = health
                     .as_ref()
                     .and_then(|entry| entry.delay)
-                    .unwrap_or_else(|| self.preview_fallback_delay(name, &selected));
-                Some((now, delay, health))
+                    .unwrap_or_else(|| self.preview_fallback_delay(name, selected));
+                (now.clone(), delay, health, now.as_str())
             }
             MemberChoice::Secondary { member, leaf, .. } => {
                 let health = self.shared.health.get(leaf);
                 let delay = health.as_ref().and_then(|entry| entry.delay).unwrap_or(0);
-                Some((member.to_owned(), delay, health))
+                ((*member).to_owned(), delay, health, *member)
             }
-        }
+        };
+        // The root group owns its disable flag; LoadBalance reports only that
+        // flag. Configured groups start at depth 1, synthetic GLOBAL at 0.
+        let implicit_global =
+            canonical.eq_ignore_ascii_case(GLOBAL) && !self.config.groups.contains_key(canonical);
+        let root_depth = usize::from(!implicit_global);
+        let udp = !group.disable_udp
+            && (group.kind == GroupKind::LoadBalance
+                || self.group_udp_at(member, selected, root_depth));
+        Some((now, delay, health, udp))
     }
 
     fn preview_fallback_delay(&self, name: &str, selected: &Selections) -> u32 {
@@ -4699,19 +4763,52 @@ impl EngineState {
 }
 
 /// Outbounds and runtime groups from one published routing snapshot.
-pub struct ProxyView(Arc<EngineState>);
+pub struct ProxyView {
+    state: Arc<EngineState>,
+    selections: Arc<Selections>,
+}
 
 impl ProxyView {
     pub fn config(&self) -> &Config {
-        &self.0.config
+        &self.state.config
     }
 
     pub fn groups(&self) -> &BTreeMap<String, ProxyGroup> {
-        &self.0.groups
+        &self.state.groups
     }
 
     pub fn find_group(&self, name: &str) -> Option<(&str, &ProxyGroup)> {
-        self.0.find_group(name)
+        self.state.find_group(name)
+    }
+
+    /// Effective UDP capability of one runtime outbound. Transport capability
+    /// and the explicit `udp: false` metadata are both consulted; no probe runs.
+    pub fn outbound_udp(&self, name: &str) -> bool {
+        self.state.outbound_udp(name)
+    }
+
+    /// Effective UDP capability of the group's current selected leaf. It follows
+    /// implicit GLOBAL and selector nesting without activation or rotation.
+    pub fn group_udp(&self, name: &str) -> bool {
+        self.state.group_udp_at(name, &self.selections, 0)
+    }
+
+    /// Current group preview from this published snapshot.
+    pub fn group_preview(&self, name: &str) -> Option<(String, u32, Option<MemberHealth>)> {
+        self.state
+            .group_preview_with_udp(name, &self.selections)
+            .map(|(now, delay, health, _)| (now, delay, health))
+    }
+
+    /// Combined now/delay/health/udp from one pinned selection revision.
+    pub fn group_view(&self, name: &str) -> Option<(String, u32, Option<MemberHealth>, bool)> {
+        self.state.group_preview_with_udp(name, &self.selections)
+    }
+
+    /// Fixed preference from the same revision as the rest of this view.
+    pub fn group_fixed(&self, name: &str) -> Option<String> {
+        let (canonical, _) = self.state.find_group(name)?;
+        self.selections.fixed(canonical).cloned()
     }
 }
 
@@ -4783,7 +4880,19 @@ impl Engine {
 
     /// Pin the configured outbounds and effective groups, including the implicit GLOBAL.
     pub fn proxy_view(&self) -> ProxyView {
-        ProxyView(self.current())
+        let state = self.current();
+        let selections = state.group_selection.load_full();
+        ProxyView { state, selections }
+    }
+
+    /// Effective UDP capability of one runtime outbound, from the current view.
+    pub fn outbound_udp(&self, name: &str) -> bool {
+        self.current().outbound_udp(name)
+    }
+
+    /// Effective UDP capability of a group's current selected leaf.
+    pub fn group_udp(&self, name: &str) -> bool {
+        self.current().group_udp(name)
     }
 
     /// Pin the configured DNS resolver and its enable flag to one published snapshot.

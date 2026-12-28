@@ -993,11 +993,10 @@ rules: ['MATCH,auto']",
 
     #[test]
     fn plain_and_disabled_vless_do_not_qualify_a_pending_session() {
-        // Plain is the native default without udp or packet_encoding. Disabled
-        // is the mihomo `udp: false` form. Xudp eligibility is covered above.
-        for config in [
-            xudao_config::parse_native(
-                r#"
+        // Plain is the native default without udp or packet_encoding; it keeps
+        // the explicit transport failure. Disabled is mihomo `udp: false`.
+        let plain = xudao_config::parse_native(
+            r#"
 version = 1
 [inbounds.mixed]
 listen = "127.0.0.1:7890"
@@ -1012,24 +1011,28 @@ uuid = "00000000-0000-0000-0000-000000000000"
 type = "match"
 target = "silent"
 "#,
-            )
-            .unwrap()
-            .config,
-            xudao_config::parse_mihomo(
-                "mixed-port: 7890
+        )
+        .unwrap()
+        .config;
+        let state = Engine::new(plain).unwrap().current();
+        let flow = state.lookup_target(video_flow().target).unwrap().flow;
+        let route = state.resolve_udp_route("silent", None, 443).unwrap();
+        assert!(state.quic_session(&route, &flow).is_none());
+
+        let disabled = xudao_config::parse_mihomo(
+            "mixed-port: 7890
 adaptive-quic: true
 proxies:
   - {name: silent, type: vless, server: 127.0.0.1, port: 9, uuid: 00000000-0000-0000-0000-000000000000, udp: false}
 rules: ['MATCH,silent']",
-            )
-            .unwrap()
-            .config,
-        ] {
-            let state = Engine::new(config).unwrap().current();
-            let flow = state.lookup_target(video_flow().target).unwrap().flow;
-            let route = state.resolve_udp_route("silent", None, 443).unwrap();
-            assert!(state.quic_session(&route, &flow).is_none());
-        }
+        )
+        .unwrap()
+        .config;
+        let state = Engine::new(disabled).unwrap().current();
+        assert!(
+            state.resolve_udp_route("silent", None, 443).is_none(),
+            "explicit udp:false must be rejected before handoff"
+        );
     }
 
     #[test]

@@ -509,6 +509,24 @@ fn diamond_group_subtree_eligibility_is_bounded() {
 }
 
 #[tokio::test]
+async fn explicit_udp_off_leaf_skips_the_rule_and_tcp_keeps_it() {
+    let mut config = config(&["IP-CIDR,192.0.2.1/32,Cap", "MATCH,DIRECT"]);
+    config
+        .outbounds
+        .insert("udp-no".into(), ConfigOutbound::Direct);
+    config.isolated_udp_disabled.insert("udp-no".into());
+    let cap = ProxyGroup::new("Cap", GroupKind::Select, vec!["udp-no".into()]);
+    config.groups.insert("Cap".into(), cap);
+    let state = state(config, &["a.test"]);
+
+    let tcp = record(&state, ADDRESS, Network::Tcp, None).await;
+    assert_eq!(tcp.rule.as_deref(), Some("IPCIDR,192.0.2.1/32"));
+    let udp = record(&state, ADDRESS, Network::Udp, None).await;
+    assert_eq!(udp.rule.as_deref(), Some("Match"));
+    assert_eq!(udp.outbound, DIRECT);
+}
+
+#[tokio::test]
 async fn over_depth_udp_target_errors_instead_of_match_direct() {
     let mut config = config(&["IP-CIDR,192.0.2.1/32,G0", "MATCH,DIRECT"]);
     for index in (0..17).rev() {

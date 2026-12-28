@@ -447,6 +447,8 @@ pub(crate) struct NativeGroup {
     max_failed_times: Option<u32>,
     #[serde(default)]
     hidden: bool,
+    #[serde(default, rename = "disable-udp", alias = "disable_udp")]
+    disable_udp: bool,
     #[serde(flatten)]
     extra: BTreeMap<String, toml::Value>,
 }
@@ -939,6 +941,7 @@ pub(crate) fn convert_groups(
         parsed_group.tolerance_ms = tolerance_ms;
         parsed_group.max_failed_times = group.max_failed_times;
         parsed_group.hidden = group.hidden;
+        parsed_group.disable_udp = group.disable_udp;
         groups.insert(name, parsed_group);
     }
 
@@ -3663,5 +3666,36 @@ target = "DIRECT"
         let loaded = parse_at(config, Some(directory.path())).expect("native DNS rule-set");
         assert!(loaded.config.dns_rule_sets["names"].matches("a.blocked.test"));
         assert_eq!(loaded.config.rule_providers["names"].rule_count, 1);
+    }
+    #[test]
+    fn native_groups_parse_disable_udp_and_underscore_alias() {
+        let base = r#"
+version = 1
+
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+
+[[rules]]
+type = "match"
+target = "DIRECT"
+
+[proxy-groups.Off]
+type = "select"
+proxies = ["DIRECT"]
+disable-udp = true
+
+[proxy-groups.On]
+type = "select"
+proxies = ["DIRECT"]
+disable-udp = false
+"#;
+        let parsed = crate::parse_native(base).expect("native kebab group");
+        assert!(parsed.config.groups["Off"].disable_udp);
+        assert!(!parsed.config.groups["On"].disable_udp);
+
+        let alias =
+            crate::parse_native(&base.replace("disable-udp", "disable_udp")).expect("alias group");
+        assert!(alias.config.groups["Off"].disable_udp);
+        assert!(!alias.config.groups["On"].disable_udp);
     }
 }

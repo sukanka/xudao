@@ -572,6 +572,9 @@ impl<'a, 's> Planner<'a, 's> {
             return None;
         }
         if let Some((name, leaf)) = self.state.find_runtime(name) {
+            if self.enforce_udp_disabled && self.state.config.isolated_udp_disabled.contains(name) {
+                return None;
+            }
             if self.proxies_only
                 && matches!(leaf.proxy, ProxyOutbound::Direct | ProxyOutbound::Reject)
             {
@@ -761,8 +764,17 @@ impl<'a, 's> Planner<'a, 's> {
         let mut fastest_http: Option<Ranked<'a>> = None;
         let mut best: Option<Ranked<'a>> = None;
         let mut pool = Vec::new();
+        let mut saved_blocked = false;
         for member in &group.members {
             let Some(candidate) = self.candidate(member, depth) else {
+                if self.enforce_udp_disabled
+                    && selected
+                        .as_ref()
+                        .is_some_and(|saved| saved.eq_ignore_ascii_case(member))
+                    && !self.state.udp_subtree_eligible(member, self.selected)
+                {
+                    saved_blocked = true;
+                }
                 continue;
             };
             // Even a cooling or TCP-only leaf can win the implicit HTTP choice.
@@ -836,7 +848,7 @@ impl<'a, 's> Planner<'a, 's> {
         }
         let best = best?;
         // TCP recomputes its choice when the saved member is missing or HTTP-dead.
-        if tcp_affinity && current.is_none_or(|saved| !saved.alive) {
+        if tcp_affinity && !saved_blocked && current.is_none_or(|saved| !saved.alive) {
             let ready =
                 fastest_http.filter(|rank| rank.candidate.availability == Availability::Ready);
             return Some(Choice::fixed(ready.unwrap_or(best).candidate));

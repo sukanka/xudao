@@ -203,6 +203,8 @@ pub(crate) struct MihomoGroup {
     icon: Option<String>,
     #[serde(default)]
     hidden: bool,
+    #[serde(default, alias = "disable_udp")]
+    disable_udp: bool,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -788,6 +790,7 @@ impl MihomoConfig {
                 tolerance: group.tolerance_ms,
                 max_failed_times: group.max_failed_times,
                 hidden: group.hidden,
+                disable_udp: group.disable_udp,
                 ..MihomoGroup::default()
             }));
         self.rule_providers.extend(native::convert_rule_providers(
@@ -4178,6 +4181,7 @@ fn expand_group(
     parsed.lazy = lazy;
     parsed.icon = group.icon.clone();
     parsed.hidden = group.hidden;
+    parsed.disable_udp = group.disable_udp;
     Ok(parsed)
 }
 
@@ -7246,6 +7250,25 @@ rules: ['MATCH,DIRECT']
             .expect("accepted provider update");
         let next = update.config.expect("changed provider body");
         assert_eq!(next.groups["typed-group"].members, ["directnode"]);
+    }
+
+    #[test]
+    fn groups_parse_disable_udp_kebab_and_underscore_alias() {
+        let base = r#"
+mixed-port: 7890
+proxies: [{name: a, type: socks5, server: 127.0.0.1, port: 1080, udp: true}]
+proxy-groups:
+  - {name: Off, type: select, proxies: [a], disable-udp: true}
+  - {name: On, type: select, proxies: [a], disable-udp: false}
+rules: ['MATCH,Off']
+"#;
+        let parsed = parse(base).expect("kebab group");
+        assert!(parsed.config.groups["Off"].disable_udp);
+        assert!(!parsed.config.groups["On"].disable_udp);
+
+        let alias = parse(&base.replace("disable-udp", "disable_udp")).expect("alias group");
+        assert!(alias.config.groups["Off"].disable_udp);
+        assert!(!alias.config.groups["On"].disable_udp);
     }
 
     #[test]
