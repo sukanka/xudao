@@ -205,6 +205,15 @@ impl udp::UdpObserver for QuicDiagnostics<'_> {
             feedback.on_relay_error(error);
         }
     }
+
+    fn on_pending_receive_error(&self, error: &ProxyError) {
+        self.on_relay_error(error);
+        if matches!(error, ProxyError::XudpPeerError)
+            && let Some(session) = &self.meta.fallback
+        {
+            session.report(quic_fallback::Failure::XudpPeerError);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -760,6 +769,7 @@ rules: ['MATCH,manual']",
                 max_remaining_ms: 60_000,
                 quic_stalls: 1,
                 unanswered_initials: 1,
+                xudp_peer_errors: 0,
                 suppressed_initials: 1,
             }
         );
@@ -924,6 +934,98 @@ rules: ['MATCH,hy']",
             assert_eq!(event["retry"], "false");
             assert!(!event.contains_key("connection_id"));
             assert!(event.values().all(|value| !value.contains("private")));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_xudp_peer_error_counts_once_and_pairs_with_another_reason() {
+        let config = xudao_config::parse_mihomo(
+            "mixed-port: 7890
+adaptive-quic: true
+proxies:
+  - {name: silent, type: vless, server: 127.0.0.1, port: 9, uuid: 00000000-0000-0000-0000-000000000000, udp: true}
+  - {name: backup, type: hysteria2, server: 127.0.0.1, port: 1, password: test}
+proxy-groups:
+  - {name: auto, type: fallback, proxies: [silent, backup]}
+rules: ['MATCH,auto']",
+        )
+        .unwrap()
+        .config;
+        let engine = Engine::new(config).unwrap();
+        let state = engine.current();
+        let flow = state.lookup_target(video_flow().target).unwrap().flow;
+        let route = state.resolve_udp_route("auto", None, 443).unwrap();
+        assert_eq!(route.outbound_name, "silent");
+        let target = Target::parse_authority("video.test:443").unwrap();
+        let meta = || RelayMeta {
+            fallback: state.quic_session(&route, &flow),
+            ..RelayMeta::default()
+        };
+        let first_meta = meta();
+        let observer = QuicDiagnostics::new(&route, &target, &first_meta).unwrap();
+        // The regular path keeps one ordinary health event and no cache entry.
+        observer.on_relay_error(&ProxyError::XudpPeerError);
+        assert_eq!(engine.quic_fallback_snapshot().xudp_peer_errors, 0);
+        assert_eq!(engine.tracker().udp_quality_snapshot().relay_failures, 1);
+        // An ordinary pending error keeps one health event and no cache entry.
+        observer.on_pending_receive_error(&ProxyError::Io(io::ErrorKind::ConnectionReset.into()));
+        assert_eq!(engine.quic_fallback_snapshot().xudp_peer_errors, 0);
+        assert_eq!(engine.tracker().udp_quality_snapshot().relay_failures, 2);
+        // A pending typed receive error counts once for this session.
+        observer.on_pending_receive_error(&ProxyError::XudpPeerError);
+        assert_eq!(engine.quic_fallback_snapshot().xudp_peer_errors, 1);
+        assert_eq!(engine.tracker().udp_quality_snapshot().relay_failures, 3);
+        // A distinct session for the same host and leaf pairs the reasons.
+        let second_meta = meta();
+        let second = QuicDiagnostics::new(&route, &target, &second_meta).unwrap();
+        second.on_unanswered_initials();
+        let snapshot = engine.quic_fallback_snapshot();
+        assert_eq!(snapshot.active_cooldowns, 1);
+        assert_eq!(snapshot.max_remaining_ms, 60_000);
+        assert_eq!(
+            (snapshot.xudp_peer_errors, snapshot.unanswered_initials),
+            (1, 1)
+        );
+    }
+
+    #[test]
+    fn plain_and_disabled_vless_do_not_qualify_a_pending_session() {
+        // Plain is the native default without udp or packet_encoding. Disabled
+        // is the mihomo `udp: false` form. Xudp eligibility is covered above.
+        for config in [
+            xudao_config::parse_native(
+                r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[general]
+adaptive_quic = true
+[outbounds.silent]
+type = "vless"
+server = "127.0.0.1"
+port = 9
+uuid = "00000000-0000-0000-0000-000000000000"
+[[rules]]
+type = "match"
+target = "silent"
+"#,
+            )
+            .unwrap()
+            .config,
+            xudao_config::parse_mihomo(
+                "mixed-port: 7890
+adaptive-quic: true
+proxies:
+  - {name: silent, type: vless, server: 127.0.0.1, port: 9, uuid: 00000000-0000-0000-0000-000000000000, udp: false}
+rules: ['MATCH,silent']",
+            )
+            .unwrap()
+            .config,
+        ] {
+            let state = Engine::new(config).unwrap().current();
+            let flow = state.lookup_target(video_flow().target).unwrap().flow;
+            let route = state.resolve_udp_route("silent", None, 443).unwrap();
+            assert!(state.quic_session(&route, &flow).is_none());
         }
     }
 

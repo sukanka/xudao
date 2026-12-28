@@ -16,6 +16,7 @@ struct Observer {
     stalls: AtomicU64,
     replies: AtomicU64,
     errors: AtomicU64,
+    pending: AtomicU64,
     timeouts: AtomicU64,
     #[cfg(target_os = "linux")]
     idle: AtomicU64,
@@ -62,6 +63,11 @@ impl UdpObserver for Observer {
             self.timeouts.fetch_add(1, Ordering::Relaxed);
         }
     }
+
+    fn on_pending_receive_error(&self, error: &ProxyError) {
+        self.pending.fetch_add(1, Ordering::Relaxed);
+        self.on_relay_error(error);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -83,6 +89,23 @@ impl UdpObserver for FirstSendObserver {
 
     fn on_unanswered_initials(&self) -> bool {
         false
+    }
+}
+
+#[derive(Default)]
+struct PlainObserver {
+    errors: AtomicU64,
+}
+
+impl UdpObserver for PlainObserver {
+    fn on_reply(&self) {}
+
+    fn on_unanswered_initials(&self) -> bool {
+        false
+    }
+
+    fn on_relay_error(&self, _error: &ProxyError) {
+        self.errors.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -1092,4 +1115,52 @@ async fn failed_send_does_not_report_first_send() {
         Poll::Ready(Err(ProxyError::Rejected))
     ));
     assert_eq!(observer.first_sends.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn only_a_sent_unanswered_initial_uses_the_pending_callback() {
+    let observer = Observer::default();
+    let id = quic_initial_id(V1).expect("client Initial");
+    let now = Instant::now();
+    let error = ProxyError::XudpPeerError;
+    for (observation, pending) in [
+        (Observation::AwaitingReply(Initials::Waiting), false),
+        (
+            Observation::AwaitingReply(Initials::First { id, sent: now }),
+            true,
+        ),
+        (
+            Observation::AwaitingReply(Initials::Retried { id, deadline: now }),
+            true,
+        ),
+        (Observation::AwaitingReply(Initials::Reported), false),
+        (Observation::AwaitingNewReply, false),
+        (Observation::Established, false),
+        (Observation::Armed { deadline: now }, false),
+        (Observation::Done, false),
+    ] {
+        let before = observer.pending.load(Ordering::Relaxed);
+        observation.report_receive_error(Some(&observer), &error);
+        let called = observer.pending.load(Ordering::Relaxed) - before;
+        assert_eq!(called, u64::from(u8::from(pending)));
+    }
+    // The default callback keeps existing observers on the ordinary path.
+    let plain = PlainObserver::default();
+    Observation::AwaitingReply(Initials::First { id, sent: now })
+        .report_receive_error(Some(&plain), &error);
+    assert_eq!(plain.errors.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_receive_error_reaches_the_new_callback() {
+    let observer = Observer::default();
+    let mut flow = Flow::new(Some(&observer), UDP_IDLE_TIMEOUT);
+    flow.send(V1);
+    drop(flow.remote.tx);
+    assert!(matches!(
+        poll_once(flow.relay.as_mut()),
+        Poll::Ready(Err(ProxyError::Rejected))
+    ));
+    assert_eq!(observer.pending.load(Ordering::Relaxed), 1);
+    assert_eq!(observer.errors.load(Ordering::Relaxed), 1);
 }

@@ -20,6 +20,7 @@ pub struct QuicFallbackSnapshot {
     pub quic_stalls: u64,
     pub unanswered_initials: u64,
     pub suppressed_initials: u64,
+    pub xudp_peer_errors: u64,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -195,6 +196,7 @@ impl EngineState {
 pub(super) enum Failure {
     Stall,
     UnansweredInitials,
+    XudpPeerError,
 }
 
 impl Session<'_> {
@@ -233,6 +235,7 @@ impl Session<'_> {
         match failure {
             Failure::Stall => cache.counters.quic_stalls += 1,
             Failure::UnansweredInitials => cache.counters.unanswered_initials += 1,
+            Failure::XudpPeerError => cache.counters.xudp_peer_errors += 1,
         }
         cache.record(&self.key);
     }
@@ -353,6 +356,7 @@ mod tests {
                 max_remaining_ms: 48_000,
                 quic_stalls: 2,
                 unanswered_initials: 1,
+                xudp_peer_errors: 0,
                 suppressed_initials: 2,
             }
         );
@@ -386,5 +390,27 @@ mod tests {
         advance(Duration::from_secs(60) + FORGET_AFTER).await;
         assert_eq!(cache.snapshot().max_remaining_ms, 0);
         assert!(cache.cache().paths.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn xudp_peer_errors_count_once_and_pair_with_other_reasons() {
+        let cache = Fallback::default();
+        let attempt = || session(&cache, "video.test", 7);
+        let first = attempt().admit(V1).unwrap().unwrap();
+        first.report(Failure::XudpPeerError);
+        // First reported reason wins, so a repeated or late symptom is neutral.
+        first.report(Failure::XudpPeerError);
+        first.report(Failure::Stall);
+        assert_eq!(cache.snapshot().xudp_peer_errors, 1);
+        assert_eq!(cache.snapshot().active_cooldowns, 0);
+        // A distinct session for the same host and leaf completes the pair.
+        attempt().report(Failure::UnansweredInitials);
+        let snapshot = cache.snapshot();
+        assert_eq!(snapshot.active_cooldowns, 1);
+        assert_eq!(snapshot.max_remaining_ms, 60_000);
+        assert_eq!(
+            (snapshot.xudp_peer_errors, snapshot.unanswered_initials),
+            (1, 1)
+        );
     }
 }
