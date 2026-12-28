@@ -32,6 +32,39 @@ fn normalize_pattern(domain: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn label_count(domain: &str) -> usize {
+    domain.split('.').count()
+}
+
+#[derive(Debug, Clone)]
+struct LabelGlob {
+    labels: Vec<Option<String>>,
+}
+
+impl LabelGlob {
+    fn matches(&self, domain: &str) -> bool {
+        if label_count(domain) != self.labels.len() {
+            return false;
+        }
+        self.labels
+            .iter()
+            .zip(domain.split('.'))
+            .all(|(pattern, label)| pattern.as_deref().is_none_or(|literal| literal == label))
+    }
+}
+
+fn is_whole_label_wildcard(pattern: &str) -> bool {
+    let mut wildcard = false;
+    for label in pattern.split('.') {
+        if label == "*" {
+            wildcard = true;
+        } else if label.is_empty() || label.contains('*') {
+            return false;
+        }
+    }
+    wildcard
+}
+
 /// A set of domain patterns used for boolean matching (for example
 /// `fake-ip-filter`). Ordinary patterns use label walks and hash lookups;
 /// compiled geosite matchers use their own sorted indexes.
@@ -39,7 +72,10 @@ fn normalize_pattern(domain: &str) -> String {
 pub struct DomainSet {
     exact: HashSet<String>,
     suffix: HashSet<String>,
-    wildcard: HashSet<String>,
+    /// `*.suffix` patterns keyed by suffix, with the exact total label count.
+    wildcard: HashMap<String, usize>,
+    /// Whole-label wildcard patterns indexed by their total label count.
+    label_globs: HashMap<usize, Vec<LabelGlob>>,
     globs: Vec<String>,
     geosites: Vec<Arc<DomainMatcher>>,
     rule_sets: Vec<Arc<DomainMatcher>>,
@@ -57,6 +93,7 @@ impl DomainSet {
         self.exact.is_empty()
             && self.suffix.is_empty()
             && self.wildcard.is_empty()
+            && self.label_globs.is_empty()
             && self.globs.is_empty()
             && self.geosites.is_empty()
             && self.rule_sets.is_empty()
@@ -70,12 +107,13 @@ impl DomainSet {
     pub fn matches(&self, domain: &str) -> bool {
         let mut buffer = [0; MAX_HOSTNAME_BYTES];
         let domain = normalize(domain, &mut buffer);
-        if domain.is_empty() {
+        if domain.is_empty() || domain.split('.').any(str::is_empty) {
             return false;
         }
         if self.single_label && !domain.contains('.') {
             return true;
         }
+        let domain_labels = label_count(&domain);
         if self.exact.contains(domain.as_ref()) {
             return true;
         }
@@ -95,14 +133,25 @@ impl DomainSet {
         // `*.example.com` matches subdomains but not example.com itself.
         let mut wildcard = domain.as_ref();
         while let Some((_, rest)) = wildcard.split_once('.') {
-            if self.wildcard.contains(rest) {
+            if self
+                .wildcard
+                .get(rest)
+                .is_some_and(|labels| *labels == domain_labels)
+            {
                 return true;
             }
             wildcard = rest;
         }
 
-        // Middle or embedded wildcards (`time.*.com`) are rare; keep them in
-        // a small linear list instead of scaling the suffix indexes.
+        if self
+            .label_globs
+            .get(&domain_labels)
+            .is_some_and(|globs| globs.iter().any(|glob| glob.matches(&domain)))
+        {
+            return true;
+        }
+
+        // Partial-label and mixed globs keep the general matcher.
         self.globs
             .iter()
             .any(|pattern| wildcard_match(pattern.as_bytes(), domain.as_bytes()))
@@ -163,6 +212,12 @@ impl DomainSetBuilder {
                     .push("empty DNS domain pattern was skipped".to_string());
                 continue;
             }
+            let classified = pattern.trim_end_matches('.');
+            if classified.is_empty() {
+                set.warnings
+                    .push("empty DNS domain pattern was skipped".to_string());
+                continue;
+            }
             if let Some(name) = strip_rule_set_prefix(pattern) {
                 set.rule_sets.push(rule_set_matcher(
                     &self.rule_sets,
@@ -190,16 +245,34 @@ impl DomainSetBuilder {
                 } else {
                     set.suffix.insert(suffix);
                 }
-            } else if let Some(suffix) = pattern.strip_prefix("*.") {
-                let suffix = normalize_pattern(suffix);
-                if suffix.is_empty() {
-                    set.warnings
-                        .push(format!("invalid wildcard pattern `{pattern}` was skipped"));
-                } else {
-                    set.wildcard.insert(suffix);
-                }
-            } else if pattern == "*" {
+            } else if classified == "*" {
                 set.single_label = true;
+            } else if is_whole_label_wildcard(classified) {
+                if let Some(suffix) = classified.strip_prefix("*.")
+                    && !suffix.contains('*')
+                {
+                    let suffix = normalize_pattern(suffix);
+                    if suffix.is_empty() {
+                        set.warnings
+                            .push(format!("invalid wildcard pattern `{pattern}` was skipped"));
+                    } else {
+                        let labels = label_count(&suffix) + 1;
+                        set.wildcard.insert(suffix, labels);
+                    }
+                } else {
+                    let normalized = normalize_pattern(pattern);
+                    let labels = normalized
+                        .split('.')
+                        .map(|label| (label != "*").then(|| label.to_string()))
+                        .collect::<Vec<_>>();
+                    set.label_globs
+                        .entry(labels.len())
+                        .or_default()
+                        .push(LabelGlob { labels });
+                }
+            } else if classified.starts_with("*.") {
+                // Partial-label wildcards are not whole-label patterns and keep
+                // their previous non-matching behavior.
             } else if pattern.contains('*') {
                 let glob = normalize_pattern(pattern);
                 if glob.is_empty() {
@@ -538,10 +611,12 @@ mod tests {
 
         assert!(!set.matches("wild.example"));
         assert!(set.matches("a.wild.example"));
-        assert!(set.matches("a.b.wild.example"));
+        assert!(!set.matches("a.b.wild.example"));
 
         assert!(set.matches("time.windows.com"));
         assert!(set.matches("time.apple.com"));
+        assert!(!set.matches("time.a.windows.com"));
+        assert!(!set.matches("time.com"));
         assert!(!set.matches("ntp.windows.com"));
 
         assert!(set.matches("cn"));
@@ -568,6 +643,46 @@ mod tests {
         let mut only_star = DomainSet::builder();
         only_star.add_pattern("*");
         assert!(!only_star.build().expect("domain set").is_empty());
+    }
+
+    #[test]
+    fn whole_label_wildcards_match_exactly_one_label() {
+        let mut builder = DomainSet::builder();
+        builder.add_pattern("*.example");
+        builder.add_pattern("*.example.");
+        builder.add_pattern("time.*.com");
+        builder.add_pattern("time.*.com.");
+        builder.add_pattern("foo.*.bar.*.com");
+        builder.add_pattern("*.lan");
+        let set = builder.build().expect("domain set");
+
+        assert!(set.matches("one.example"));
+        assert!(set.matches("ONE.EXAMPLE."));
+        assert!(!set.matches("example"));
+        assert!(!set.matches("a.b.example"));
+        assert!(!set.matches(".example"));
+
+        assert!(set.matches("time.now.com"));
+        assert!(!set.matches("time.a.now.com"));
+        assert!(!set.matches("time.com"));
+        assert!(!set.matches("time..com"));
+
+        assert!(set.matches("foo.one.bar.two.com"));
+        assert!(!set.matches("foo.one.two.bar.three.com"));
+
+        assert!(set.matches("printer.lan"));
+        assert!(!set.matches("a.b.lan"));
+        assert!(!set.matches("lan"));
+        assert!(!set.matches("other.test"));
+
+        let mut invalid = DomainSet::builder();
+        invalid.add_pattern("*..example");
+        invalid.add_pattern("time..*.com");
+        let invalid = invalid.build().expect("domain set");
+        assert!(!invalid.matches("a.example"));
+        assert!(!invalid.matches("time.a.com"));
+        assert!(!invalid.matches(".example"));
+        assert!(!invalid.matches("time..com"));
     }
 
     #[test]
