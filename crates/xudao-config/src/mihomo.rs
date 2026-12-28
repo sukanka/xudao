@@ -994,6 +994,10 @@ pub(crate) fn parse_with_files(
             files.record_outbound_udp(&name, udp);
             stats.skip_cert_verify += usize::from(outbound.skips_certificate_verification());
             outbounds.insert(name, outbound);
+        } else if name.eq_ignore_ascii_case("GLOBAL") {
+            // Dropping the declared leaf would silently reveal the runtime
+            // selector, so the unsafe configuration fails closed instead.
+            return Err(skipped_global());
         }
     }
 
@@ -1513,6 +1517,20 @@ fn convert_sub_rule(
 
 fn is_reserved(name: &str) -> bool {
     name.eq_ignore_ascii_case(DIRECT) || name.eq_ignore_ascii_case(REJECT)
+}
+
+fn skipped_global() -> ConfigError {
+    ConfigError::Unsupported(
+        "declared GLOBAL proxy cannot be filtered or skipped; it would resolve to \
+         the implicit runtime selector [implicit-global-conflict]"
+            .to_string(),
+    )
+}
+
+/// Only a six-byte decorated name can possibly spell GLOBAL.
+fn decorated_is_global(source: &str, prefix: &str, suffix: &str) -> bool {
+    prefix.len() + suffix.len() + source.len() == "GLOBAL".len()
+        && format!("{prefix}{source}{suffix}").eq_ignore_ascii_case("GLOBAL")
 }
 
 fn bootstrap_groups(
@@ -3403,12 +3421,23 @@ fn convert_proxy_providers(
             warn_provider_interval("proxy provider", &name, provider.interval, warnings);
         }
 
+        let prefix = additional_prefix
+            .as_deref()
+            .filter(|prefix| !prefix.is_empty())
+            .unwrap_or_default();
+        let suffix = additional_suffix
+            .as_deref()
+            .filter(|suffix| !suffix.is_empty())
+            .unwrap_or_default();
         let mut nodes = Vec::new();
         let mut name_bytes = 0usize;
         for mut proxy in document.proxies {
             // Provider `exclude-type` matches the declared type token, and it
-            // applies before validation so excluded nodes stay inert.
+            // applies before name validation so excluded nodes stay inert.
             if provider_type_excluded(&proxy.kind, &exclude_types) {
+                if decorated_is_global(&proxy.name, prefix, suffix) {
+                    return Err(skipped_global());
+                }
                 continue;
             }
             let source_name = proxy.name.clone();
@@ -3416,22 +3445,19 @@ fn convert_proxy_providers(
             if let Some(filter) = &include
                 && !filter.is_match(&source_name, &context)?
             {
+                if decorated_is_global(&source_name, prefix, suffix) {
+                    return Err(skipped_global());
+                }
                 continue;
             }
             if let Some(filter) = &exclude
                 && filter.is_match(&source_name, &context)?
             {
+                if decorated_is_global(&source_name, prefix, suffix) {
+                    return Err(skipped_global());
+                }
                 continue;
             }
-
-            let prefix = additional_prefix
-                .as_deref()
-                .filter(|prefix| !prefix.is_empty())
-                .unwrap_or_default();
-            let suffix = additional_suffix
-                .as_deref()
-                .filter(|suffix| !suffix.is_empty())
-                .unwrap_or_default();
             let final_name = if prefix.is_empty() && suffix.is_empty() {
                 source_name
             } else {
@@ -3475,6 +3501,8 @@ fn convert_proxy_providers(
                 stats.skip_cert_verify += usize::from(outbound.skips_certificate_verification());
                 outbounds.insert(final_name.clone(), outbound);
                 nodes.push(final_name);
+            } else if final_name.eq_ignore_ascii_case("GLOBAL") {
+                return Err(skipped_global());
             }
         }
 

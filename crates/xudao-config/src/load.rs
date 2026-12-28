@@ -1092,8 +1092,9 @@ pub(crate) fn validate(
 
     let mut names = RouteNames::new(&config.outbounds)?;
 
+    let implicit_global = implicit_global_available(config);
     for (index, rule) in config.rules.iter().enumerate() {
-        if !is_rule_target(config, rule.target()) {
+        if !is_rule_route_target(config, rule.target(), implicit_global) {
             return Err(ConfigError::Invalid(format!(
                 "rule {} targets unknown outbound or group `{}`",
                 index + 1,
@@ -1448,6 +1449,29 @@ impl RouteNames {
 
 fn is_rule_target(config: &Config, name: &str) -> bool {
     config.resolve_outbound(name).is_some() || find_group(config, name).is_some()
+}
+
+/// The engine synthesizes GLOBAL as a runtime selector unless a configured
+/// outbound, group or group member uses that name case-insensitively, or a
+/// pending DNS group keeps the bootstrap table incomplete.
+pub(crate) fn explicit_global(config: &Config) -> bool {
+    config
+        .groups
+        .keys()
+        .chain(config.outbounds.keys())
+        .chain(config.groups.values().flat_map(|group| &group.members))
+        .any(|name| name.eq_ignore_ascii_case("GLOBAL"))
+}
+
+pub(crate) fn implicit_global_available(config: &Config) -> bool {
+    !config.startup_pending_dns_groups.contains("global") && !explicit_global(config)
+}
+
+/// Rule targets may name the implicit runtime selector. Group membership,
+/// strict fallbacks and download selectors keep using [`is_rule_target`].
+pub(crate) fn is_rule_route_target(config: &Config, name: &str, implicit_global: bool) -> bool {
+    // The reference only synthesizes the literal uppercase selector for rules.
+    (implicit_global && name == "GLOBAL") || is_rule_target(config, name)
 }
 
 impl Config {
@@ -3480,6 +3504,29 @@ rules:
                 .contains("targets unknown outbound or group `MISSING`"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn implicit_global_is_a_literal_rule_only_target() {
+        for text in [
+            "mixed-port: 7890\nrules: ['DST-PORT,53,GLOBAL', 'MATCH,DIRECT']\n",
+            "mixed-port: 7890\nrules: ['MATCH,GLOBAL']\n",
+            "mixed-port: 7890\nproxy-groups:\n  - {name: GLOBAL, type: select, proxies: [DIRECT]}\nrules: ['DST-PORT,53,GLOBAL', 'MATCH,DIRECT']\n",
+            "mixed-port: 7890\nrule-providers:\n  set: {type: inline, behavior: classical, payload: []}\nrules: ['RULE-SET,set,GLOBAL', 'MATCH,DIRECT']\n",
+            "mixed-port: 7890\nrule-providers:\n  set: {type: inline, behavior: domain, payload: ['+.example.com']}\nrules: ['RULE-SET,set,GLOBAL', 'MATCH,DIRECT']\n",
+        ] {
+            parse_mihomo(text).expect("implicit GLOBAL rule target");
+        }
+        for text in [
+            "mixed-port: 7890\nrules: ['DST-PORT,53,global', 'MATCH,DIRECT']\n",
+            "mixed-port: 7890\nrules: ['DST-PORT,53,gLoBaL', 'MATCH,DIRECT']\n",
+            "mixed-port: 7890\nproxy-groups:\n  - {name: g, type: select, proxies: [GLOBAL]}\nrules: ['DST-PORT,53,GLOBAL', 'MATCH,DIRECT']\n",
+        ] {
+            parse_mihomo(text).expect_err("not an implicit rule target");
+        }
+        let strict = "version = 1\n[inbounds.mixed]\nlisten = '127.0.0.1:7890'\n[routing]\nunknown_domain = 'GLOBAL'\n[[rules]]\ntype = 'dst-port'\nvalue = 53\ntarget = 'GLOBAL'\n[[rules]]\ntype = 'match'\ntarget = 'DIRECT'\n";
+        let error = parse_native(strict).expect_err("strict fallback stays rejected");
+        assert!(error.to_string().contains("[routing-target]"), "{error}");
     }
 
     #[test]

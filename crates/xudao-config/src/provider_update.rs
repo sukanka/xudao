@@ -126,13 +126,10 @@ impl ProviderInputs {
     }
 
     pub(crate) fn validate(&self, config: &Config) -> Result<(), ConfigError> {
+        let implicit_global = crate::load::implicit_global_available(config);
         for binding in &self.uses {
             if binding.range.is_empty()
-                && config.resolve_outbound(&binding.target).is_none()
-                && !config
-                    .groups
-                    .keys()
-                    .any(|name| name.eq_ignore_ascii_case(&binding.target))
+                && !crate::load::is_rule_route_target(config, &binding.target, implicit_global)
             {
                 return Err(ConfigError::Invalid(format!(
                     "RULE-SET `{}` targets unknown outbound or group `{}`",
@@ -536,6 +533,19 @@ impl Config {
             // The running snapshot already owns its listener topology. An embedder
             // can normalize a desktop source before starting the engine as well.
             let embedded = next.private.is_some() || self.inbounds.is_empty();
+            // A rule target named GLOBAL must not switch between an explicit
+            // leaf and the synthesized selector during a provider update.
+            let global_target = config.rules.iter().any(|rule| rule.target() == "GLOBAL")
+                || next
+                    .inputs
+                    .uses
+                    .iter()
+                    .any(|binding| binding.target == "GLOBAL");
+            if global_target
+                && crate::load::explicit_global(self) != crate::load::explicit_global(&config)
+            {
+                return Err(invalid());
+            }
             next.inputs.validate(&config).map_err(|_| invalid())?;
             next.inputs.digests.insert(path.clone(), digest);
             config.provider_source = Some(Arc::new(next));
