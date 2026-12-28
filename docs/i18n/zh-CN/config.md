@@ -286,6 +286,17 @@ DNS 或路由失败时不会改用独立的直连下载器。若没有可用的�
 
 订阅尚不可用时，受影响的空组默认使用 `REJECT`。如果选择组的默认成员或已保存成员暂时缺失，该组会使用 `REJECT` 等待成员恢复。定时重试和手动 PUT 均会重新校验提供者节点的 TLS 配置，包括 Hysteria2 指纹和 VLESS REALITY 配置。校验成功后才提交缓存并发布新的代理组。[提供者热更新](provider-live-updates.md)
 
+# 内联提供者
+
+mihomo YAML 的 `type: inline` 必须提供 `payload` 列表。`proxy-providers` 使用代理节点映射，
+`rule-providers` 使用规则字符串，数字会转成文本，布尔值、空值和嵌套集合会导致校验失败。
+允许 `payload: []`，但引用的规则目标仍须存在。即使设置 `format: mrs`，内联规则也按声明的
+`behavior` 直接解析。内联提供者忽略 `path`、`url` 和 `interval`，修改数据后须重载配置。代理过滤、
+覆盖选项和健康检查仍生效。Android VPN 配置支持本地内联数据，仍拒绝远程提供者。
+
+提供者 API 的 GET 和 PUT 优先精确匹配名称，否则按名称排序，取首个忽略 ASCII 大小写的匹配项。
+对 `vehicleType: Inline` 执行 PUT 会返回 204，数据保持不变。
+
 # 代理组自动包含与类型过滤
 
 以下选项以前会作为不支持的键告警并被忽略，现在会生效。升级前请检查已有配置。
@@ -296,13 +307,15 @@ DNS 或路由失败时不会改用独立的直连下载器。若没有可用的�
 `exclude-type` 过滤。最终顺序为：显式 `proxies` 按声明顺序，自动加入的顶层节点按名称
 排序，随后是提供者节点（显式 `use` 按声明顺序，自动加入的提供者按名称排序，提供者内
 保持节点顺序）。同名成员保留首次出现。`filter`/`exclude-filter` 只作用于自动加入的
-顶层和提供者节点，不作用于显式 `proxies`。提供者级过滤匹配加前缀前的原始名称。
+顶层和提供者节点，不作用于显式 `proxies`。提供者先按原始节点名过滤，再添加
+`override.additional-prefix` 和 `override.additional-suffix`（合计最多 1024 字节）。组级过滤
+匹配最终名称。最终名称不能与 `DIRECT`、`REJECT` 或已有出站名重复，比较时忽略 ASCII
+大小写。每个提供者最多 100,000 个节点，最终名称总计最多 8 MiB。
 提供者均可用时，若展开和过滤后没有成员且未设置 `empty-fallback`，配置校验失败。
 一次加载或提供者更新中，所有自动加入的成员共享 1,000,000 个成员或 64 MiB 名称的
 预算（计入自动加入的提供者名），超过任一限制会以 `[mihomo-auto-group-limit]` 失败。
 未知 `use` 提供者仅在 `use` 仍然生效时报错，例如普通组和 `include-all-proxies` 组。
 `include-all` 和 `include-all-providers` 会替换 `use`，原列表中的未知名称不再检查。
-提供者生成的节点名重复仍会导致校验失败。
 
 组的 `exclude-type` 匹配转换后的规范出站类型名（如 `Shadowsocks`、`Selector`、
 `Direct`、`Reject`），并过滤显式成员和自动成员。提供者的 `exclude-type` 匹配节点
@@ -999,7 +1012,7 @@ QUIC 保留原始 IP，单独为 QUIC 开启该选项会告警。可选的 [DNS 
 收到 SIGHUP 后，守护进程校验并原子发布新配置。新流使用新快照，已有 TCP 连接和 UDP 流保留原快照。
 可重载[出站接口](#linux-出站接口)。保持 DNS 监听不变时，`strict`、`respect_rules`、上游、策略、引导解析和
 Fake-IP 过滤设置适用于后续查询，包括已有 TCP 连接上的新查询；进行中的查询仍用原解析器。
-启停 DNS、修改监听地址或端口、`max_tcp_connections`、`tun`（包括 `dns_hijack` 和排除网段）、
+启停 DNS、修改监听地址或端口、代理入站访问策略或 UDP 开关、`max_tcp_connections`、`tun`（包括 `dns_hijack` 和排除网段）、
 eBPF 设置或派生的出站标记都需要重启。重载失败时继续使用原配置和原分配器。[完整重启条件](cli.md#重载)
 
 重载前后都启用 fake-IP 且 IPv4 网络地址和前缀长度相同时，新解析器会接收符合条件的双向映射、
@@ -1033,16 +1046,37 @@ eBPF 设置或派生的出站标记都需要重启。重载失败时继续使用
 
 **代理端口。** 在 mihomo YAML 中，将 `mixed-port`、`port` 或 `socks-port` 设为 `0` 只会禁用
 对应的监听器。守护进程仍要求至少有一个入站。`allow-lan` 为 `false` 或省略时，即使显式指定了
-`bind-address`，启用的代理端口也只会监听 `127.0.0.1`。设置 `allow-lan: true` 后才会使用
+`bind-address`，这三个端口也只会监听 `127.0.0.1`。设置 `allow-lan: true` 后才会使用
 `bind-address`，地址省略或为 `'*'` 时监听 `0.0.0.0`。该开关不影响控制接口。原生 TOML 的代理入站
 仍使用各自指定的 `listen` 地址。
 
-xudao 暂不支持 mihomo 顶层的 `authentication`、`lan-allowed-ips` 和 `lan-disallowed-ips`。
-配置上述任一代理端口后，启用这些设置会导致校验返回 `[mihomo-inbound-access]`，即使仅监听回环地址也一样。
-省略、`null` 或空列表 `[]` 表示未启用。请将代理限制在回环地址，并在前端落实所需的身份验证或 IP 过滤策略，
-再移除这些设置。Android VPN 加载器在校验前会移除桌面配置中的代理监听器和控制接口。
+**自定义监听器。** mihomo YAML 的 `listeners` 最多接受 64 个明文 `http`、`socks` 或 `mixed`
+监听器。每项须有 `name`（1 至 128 字节，忽略 ASCII 大小写后唯一）、`type` 和整数 `port`
+（1 至 65535）。省略 `listen` 时沿用代理端口的绑定地址。**显式设置时须填写 IP 地址，即使 `allow-lan: false`
+也会绑定该地址。** 只有 `socks` 和 `mixed` 接受布尔值 `udp`（默认 `true`）。设为 `false` 后，
+即使未启用认证也不会绑定 UDP 套接字或接受 `UDP ASSOCIATE`。重复的监听地址和端口组合、
+TLS 选项、单独指定代理或路由的选项及未知字段会导致校验失败并报 `[mihomo-inbound-access]`。
 
-重载校验失败时，原配置继续生效。更改监听地址或控制接口密钥后须重启守护进程。
+**代理访问控制。** YAML 顶层策略适用于所有非透明代理入站，包括 TOML 叠加配置替换的入站。
+控制接口认证和透明捕获保持独立。
+
+- `lan-disallowed-ips` 优先于 `lan-allowed-ips`。省略允许列表时，拒绝列表外的来源均可访问。
+  **`lan-allowed-ips: []` 拒绝所有来源。** 映射为 IPv6 的 IPv4 地址按 IPv4 检查。
+  `skip-auth-prefixes` 仅对已获准的来源免除认证。每个列表最多接受 1024 个 CIDR。
+- `authentication` 为字符串列表，用第一个冒号分隔用户名与密码。自定义监听器默认继承该列表。
+  `users` 中的用户名和密码映射会替换整份列表，`users: []` 关闭该监听器的认证。每个列表最多
+  256 个用户，用户名不得重复或含冒号。用户名和密码各为 1 至 255 字节，均不得含控制字符。
+- HTTP（含 `CONNECT`）使用代理 Basic 认证。SOCKS5 在 `CONNECT` 或 `UDP ASSOCIATE` 前按
+  RFC 1929 认证。两者都不加密传输凭据，仅适合可信或受保护的链路。
+
+启用访问策略或设置 `udp: false` 时，非透明监听器总数不得超过 64 个。Android VPN 导入时会
+移除桌面监听器和控制接口。若私有配置仍保留受保护的代理监听器，校验失败。
+
+HTTP 和混合入站转发明文 HTTP 时，若存在访问策略（包括免认证来源）或请求携带代理凭据，
+会移除 `Proxy-Authorization` 和逐跳首部，每个连接只转发一个请求。请求体须由单个
+`Content-Length` 指定，最多 1 MiB。拒绝 `Transfer-Encoding` 和 `Expect`。TLS 使用 `CONNECT`。
+
+重载校验失败时，原配置继续生效。更改监听地址、控制接口密钥、代理访问策略或监听器 UDP 开关后须重启守护进程。
 [English](../../config.md#controller-and-proxy-access) · [ADR 0042](../../adr/0042-controller-and-inbound-access.md)
 
 # 仪表盘代理选择与模式切换

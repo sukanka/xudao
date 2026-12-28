@@ -1460,11 +1460,19 @@ use local geo inputs. [ADR 0035](adr/0035-managed-mihomo-geo-data.md)
 
 ### Provider refresh
 
-Native TOML supports file and HTTP rule providers. The mihomo frontend also
-supports proxy providers (see section 5). Providers with a
-positive `interval` refresh automatically: HTTP providers fetch their cache, and
-file providers poll local metadata for changes. Both support on-demand PUT
+Native TOML supports file and HTTP rule providers. Mihomo YAML also supports
+proxy providers. With a positive `interval`, HTTP providers refresh their
+cache and file providers poll local metadata. Both support on-demand PUT
 with a zero or missing interval. [Live provider updates](provider-live-updates.md) · [Download routing](provider-fetch-routing.md)
+
+**Inline providers.** In mihomo YAML, `type: inline` requires a `payload` list.
+Use proxy mappings for `proxy-providers` and rule strings for `rule-providers`.
+Numeric rule entries become text. Booleans, nulls and nested collections fail
+rule validation. `payload: []` is valid, but referenced rule targets must
+still exist. Inline rules use the declared `behavior` even with `format: mrs`.
+Inline providers ignore `path`, `url` and `interval`. Reload the configuration
+to change their data. Proxy filters, overrides and health checks still apply. Android
+VPN profiles accept local inline data and continue to reject remote providers.
 
 With `dns.strict`, HTTP providers without `proxy` still download directly, but
 use the engine's `DIRECT` transport for initial downloads and live refreshes.
@@ -1511,23 +1519,47 @@ configuration warning fatal, including this one.
 
 **Proxy ports.** In mihomo YAML, setting `mixed-port`, `port` or `socks-port`
 to `0` disables just that listener. The daemon still requires at least one
-inbound. Enabled listeners bind to `127.0.0.1` whenever `allow-lan` is false
+inbound. These three ports bind to `127.0.0.1` whenever `allow-lan` is false
 or omitted, even with an explicit `bind-address`. With `allow-lan: true`,
 these listeners use `bind-address`
 (default `0.0.0.0` for an omitted address or `'*'`). The switch has no effect
 on the control API. Native TOML proxy listeners keep their explicit `listen`
 addresses.
 
-xudao cannot enforce top-level mihomo `authentication`, `lan-allowed-ips` or
-`lan-disallowed-ips`. With any of these proxy ports configured, an active
-setting fails validation with `[mihomo-inbound-access]`, even on loopback.
-Omitted keys, `null` and `[]` are inactive. Keep the proxy on loopback and
-put the required authentication or IP filtering in front of it before removing
-these settings. The Android VPN loader discards desktop proxy listeners and
-the controller before checking access.
+**Custom listeners.** Mihomo YAML `listeners` accepts up to 64 plain `http`,
+`socks` or `mixed` entries. Each requires `name` (1–128 bytes, unique ignoring
+ASCII case), `type` and an integer `port` from 1 to 65535. An omitted `listen`
+inherits the proxy bind address. **An explicit `listen` must be a literal IP
+and takes precedence even with `allow-lan: false`.** Only `socks` and `mixed`
+accept the boolean `udp` (default `true`). Duplicate address and port pairs,
+TLS options, per-listener routing and unknown fields fail validation with
+`[mihomo-inbound-access]`.
+
+**Proxy access.** Top-level YAML policy applies to all nontransparent proxy
+listeners, including TOML replacements in an overlay. It leaves controller
+authentication and transparent capture unchanged.
+
+- `lan-disallowed-ips` takes precedence over `lan-allowed-ips`. Omit the allow
+  list to permit any source outside the deny list. **`lan-allowed-ips: []`
+  denies all sources.** IPv4-mapped IPv6 addresses are checked as IPv4.
+  `skip-auth-prefixes` exempts admitted sources from authentication only.
+  Each list accepts up to 1024 CIDRs.
+- `authentication` takes a list of credential strings. The first colon separates
+  the username from the passphrase. Custom listeners inherit this list unless
+  `users` supplies a replacement list of credential mappings. `users: []`
+  disables authentication on that listener. Each list accepts up to 256 users.
+  Each field must be 1–255 bytes without control characters. Usernames must
+  be unique and cannot contain a colon.
+- HTTP uses proxy Basic authentication, including for `CONNECT`. SOCKS5 uses
+  RFC 1929 before `CONNECT` or `UDP ASSOCIATE`. Neither protects credentials
+  in transit. Use these listeners only over trusted or protected links.
+
+With an access policy or `udp: false`, at most 64 nontransparent listeners
+can be active. Android VPN imports discard desktop listeners and the controller.
+Private loads that retain a protected proxy listener fail validation.
 
 An invalid reload leaves the running configuration in place. Restart the daemon
-after changing a listen address or the API secret.
+after changing a listen address, API secret, proxy access policy or listener UDP setting.
 [ADR 0042](adr/0042-controller-and-inbound-access.md) · [zh-CN](i18n/zh-CN/config.md)
 
 ### Linux TCP admission
@@ -1827,8 +1859,8 @@ covers:
   `external-controller-cors`, `secret`, `profile`, `geodata-mode`,
   `geodata-loader`, `geo-auto-update`, `geo-update-interval`, and `geox-url`;
 - `proxies` and the supported proxy types;
-- `proxy-providers` with local files, HTTP subscription caches, `exclude-type`,
-  and `override.udp`;
+- `proxy-providers` with local files, HTTP subscription caches, inline payloads,
+  `exclude-type`, name prefixes and suffixes, and `override.udp`;
 - `proxy-groups` with `use`, `filter`, `exclude-filter`, `exclude-type`,
   `include-all`, `include-all-proxies`, `include-all-providers`,
   `empty-fallback`, `default-selected`, `hidden`, and health-check settings;
@@ -1844,7 +1876,7 @@ covers:
   `require`, `max_rules`) as described in [section 4.1](#41-ebpf-fast-path).
 - `sniffer` (enable, DNS mapping, protocol ports and overrides, address and
   domain exclusions and the xudao DNS question extension in section 5.3);
-- `listeners` is not implemented and remains an error when non-empty.
+- plain `listeners` and [proxy access controls](#controller-and-proxy-access).
 
 Compatibility rules:
 
@@ -2168,9 +2200,12 @@ Proxy-provider `path` values follow the same rule: `type: file` resolves against
 the data directory as an input, while `type: http` caches below `/var/lib/xudao`
 when `-d /etc/xudao` is used.
 
-Provider `filter`/`exclude-filter` match node names before the prefix is
-applied. Group filters match the prefixed names and apply only to automatically
-included nodes, never to explicit `proxies`. Members are explicit proxies in
+Provider `filter`/`exclude-filter` match the original node name. The provider
+then adds `override.additional-prefix` and `override.additional-suffix`
+(1024 bytes combined). The final names must avoid `DIRECT`, `REJECT` and
+existing outbound names, ignoring ASCII case. A provider allows up to 100,000
+nodes and 8 MiB of resulting names. Group filters apply to the final names of
+automatically included nodes only. Members are explicit proxies in
 declaration order, then automatic top-level proxy nodes sorted by name, then
 provider nodes in provider order (explicit `use` order, or provider name
 order for automatic inclusion) and node order. Exact duplicate names keep the
@@ -2180,8 +2215,7 @@ fallback fails validation. A missing `default-selected` produces a warning and
 selects the first member. An unknown `use` provider fails validation only when
 `use` is retained, as in ordinary groups and `include-all-proxies` groups.
 `include-all` and `include-all-providers` replace `use`, so unknown names in
-the original list are not checked. A duplicate resulting node name fails
-validation.
+the original list are not checked.
 
 `include-all` adds every usable top-level proxy node (not proxy groups) and
 every proxy provider, replacing `use` with all providers. `include-all-proxies`
@@ -2258,7 +2292,7 @@ without binding listeners. `system` is accepted as a DNS server value. The
 upstreams; `use-system-hosts` reads `/etc/hosts` when enabled.
 
 See [controller and proxy access](#controller-and-proxy-access) for listener
-addresses, API secrets and unsupported inbound controls. `tcp-concurrent`,
+addresses, API secrets and inbound access policy. `tcp-concurrent`,
 `keep-alive-idle`, `keep-alive-interval`, and `unified-delay` drive outbound
 TCP dialing and health-check measurement (5.9). Linux supports an explicit
 [outbound interface](#linux-outbound-interface) with or without TUN capture.
@@ -2722,12 +2756,14 @@ domains and bypass sniffing.
   forwards the ClientHello or HTTP request unchanged. A timeout or parse
   failure falls back to normal routing.
 
-The mixed inbound also accepts plain HTTP forward-proxy requests in absolute
-form (`GET http://host[:port]/... HTTP/1.1`). The default port is 80. The
-request head and body are relayed unchanged, so the origin receives the
-absolute-form request that RFC 9112 requires servers to accept. TLS still uses
-`CONNECT`; an `https://` absolute URI is rejected with `400 Bad Request` rather
-than being forwarded in clear text.
+HTTP and mixed inbounds accept absolute-form requests such as
+`GET http://host[:port]/... HTTP/1.1` (default port 80). With an access policy,
+including authentication exemptions, or when the request carries proxy
+credentials, xudao strips `Proxy-Authorization` and hop-by-hop headers and
+forwards one request per connection. The body requires a single `Content-Length`
+of at most 1 MiB. `Transfer-Encoding` and `Expect` are rejected. Other plain
+HTTP requests pass through unchanged. Use `CONNECT` for TLS. An absolute
+`https://` URI returns `400 Bad Request`.
 
 ### 5.4 UDP relay
 
@@ -2780,11 +2816,10 @@ VLESS XUDP routes can also feed the per-host fallback cache. On explicit proxy
 routes these events never trigger a retry, retire, migrate or replay the session,
 or change `udpQuality`. Explicit `DIRECT` and isolated paths are excluded.
 
-SOCKS-enabled inbounds (mixed or SOCKS-only) also accept `UDP ASSOCIATE`
-(command 0x03). At startup every inbound that enables `socks` binds one UDP
-relay socket on the same listen address and port as its TCP listener; HTTP-only
-inbounds do not bind UDP and keep rejecting SOCKS handshakes. The TCP control
-connection stays open for the association lifetime and is closed with the
+SOCKS-enabled inbounds accept `UDP ASSOCIATE` (command 0x03) and bind a UDP
+relay socket on the TCP listener's address and port. A custom `udp: false`
+disables both, even without authentication. HTTP-only listeners never bind UDP.
+The TCP control connection stays open for the association lifetime and closes with the
 association when it ends, when the client closes it, or after 60 seconds
 without a datagram in either direction. The relay parses the RFC 1928 UDP
 header (`RSV`, `FRAG`, `ATYP`, address, port) and drops fragmented datagrams
@@ -3022,7 +3057,8 @@ and flow retention.
 An invalid reload keeps the previous snapshot and logs the error. The daemon
 rejects changes to `max_tcp_connections` and the following settings until restart.
 
-- the set, names, listen addresses, or protocols of non-transparent inbounds;
+- the set, names, listen addresses, protocols, UDP settings or
+  [access policy](#controller-and-proxy-access) of non-transparent inbounds
 - the set, names, listen addresses, or `block_quic` of transparent inbounds;
 - any `tun` change;
 - any `[ebpf]` change (`enable`, `interfaces`, `local_tcp`, `udp_socket`,
@@ -3088,8 +3124,10 @@ or `expected` values and raw queries longer than 8 KiB return 400.
   omitted `expected` accepts any 2xx status.
 
 `GET /providers/proxies/<name>` and `GET /providers/rules/<name>` return the
-same metadata as the list endpoints. PUT on either URL waits for the named
-update and returns 204 on success. `GET /providers/proxies/<name>/healthcheck`
+same metadata as the list endpoints. GET and PUT prefer exact provider names,
+then the first ASCII case-insensitive match in sorted name order. PUT returns
+204 after a successful update. For `vehicleType: Inline` it returns 204 without
+changing data. `GET /providers/proxies/<name>/healthcheck`
 waits for an explicit check of the provider's nodes. Enabled schedules also
 probe nodes outside any group. Lazy schedules start on first use. A group can
 reuse compatible provider results as described in section 4. [Live provider updates](provider-live-updates.md)
