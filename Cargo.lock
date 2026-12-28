@@ -4271,11 +4271,11 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.2.18"
+version = "0.2.19"
 
 [[package]]
 name = "xudao"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "anyhow",
  "clap",
@@ -4292,7 +4292,7 @@ dependencies = [
 
 [[package]]
 name = "xudao-android"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "async-trait",
  "futures-executor",
@@ -4318,7 +4318,7 @@ dependencies = [
 
 [[package]]
 name = "xudao-api"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "axum",
  "base64",
@@ -4339,7 +4339,7 @@ dependencies = [
 
 [[package]]
 name = "xudao-common"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "http",
  "socket2",
@@ -4351,7 +4351,7 @@ dependencies = [
 
 [[package]]
 name = "xudao-config"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "base64",
  "criterion",
@@ -4387,7 +4387,7 @@ dependencies = [
 
 [[package]]
 name = "xudao-core"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4417,7 +4417,7 @@ dependencies = [
 
 [[package]]
 name = "xudao-datapath"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "async-trait",
  "aya",
@@ -4441,7 +4441,7 @@ dependencies = [
 
 [[package]]
 name = "xudao-dns"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4468,7 +4468,7 @@ dependencies = [
 
 [[package]]
 name = "xudao-ebpf"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "aya",
  "aya-ebpf",
@@ -4476,7 +4476,7 @@ dependencies = [
 
 [[package]]
 name = "xudao-netstack"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "atomic-waker",
  "rand 0.8.8",
@@ -4487,7 +4487,7 @@ dependencies = [
 
 [[package]]
 name = "xudao-proxy"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -4535,7 +4535,7 @@ dependencies = [
 
 [[package]]
 name = "xudao-rules"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "criterion",
  "ipnet",
