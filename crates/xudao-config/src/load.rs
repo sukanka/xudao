@@ -18,7 +18,7 @@ use crate::native;
 use crate::provider_files::{
     CACHE_PUBLICATION, DirectSeedFetcher, DirectSeedResponseFetcher, ObservedProviders,
     PENDING_ROUTE, ProviderFiles, ProviderSeedFetcher, ProviderSeedResponseFetcher, SeedFetcher,
-    SelectionLoader, publish_seeds,
+    SelectionLoader, cache_conflicts_with_input, cache_target, publish_seeds,
 };
 use crate::provider_update::{ProviderInputs, ProviderSource};
 use crate::refresh::{ProviderCacheStatus, ProviderRefreshError, store_provider_cache};
@@ -149,6 +149,13 @@ impl ProviderCachePublication {
         #[cfg(target_os = "linux")]
         if let Some(geo) = &prepared.geo {
             geo.verify()?;
+        }
+        if let Some(source) = &prepared.loaded.config.provider_source {
+            for path in prepared.seeds.keys() {
+                source
+                    .check_cache_path(path)
+                    .map_err(|error| ConfigError::Invalid(format!("{error} [{}]", error.code())))?;
+            }
         }
         publish_seeds(&prepared.seeds)?;
         prepared
@@ -485,33 +492,6 @@ impl NativeOverlay {
     }
 }
 
-fn cache_target(path: &Path) -> std::io::Result<PathBuf> {
-    // Publication creates missing directories. Resolve symlinks before each
-    // `..` and account for a directory that will only exist at that point.
-    match path.canonicalize() {
-        Err(error)
-            if error.kind() == std::io::ErrorKind::NotFound
-                && path
-                    .components()
-                    .any(|part| part == std::path::Component::ParentDir) => {}
-        result => return result,
-    }
-    let mut target = PathBuf::new();
-    for part in std::path::absolute(path)?.components() {
-        if part == std::path::Component::ParentDir {
-            match target.canonicalize() {
-                Ok(real) => target = real,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-            target.pop();
-        } else {
-            target.push(part);
-        }
-    }
-    target.canonicalize()
-}
-
 /// Original source for repeatable validation of provider cache candidates.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ProviderConfigSource {
@@ -524,6 +504,7 @@ pub struct ProviderConfigSource {
     pub(crate) inputs: ProviderInputs,
     options: ConfigLoadOptions,
     pub(crate) private: Option<PrivateFiles>,
+    public_inputs: Option<Vec<PathBuf>>,
     geo: GeoDescriptors,
     #[cfg(target_os = "linux")]
     pub(crate) managed_geo: Option<ManagedGeo>,
@@ -600,6 +581,13 @@ impl ProviderConfigSource {
         Ok(())
     }
 
+    /// Retained raw public input paths for publication-time alias checks.
+    pub(crate) fn cache_exclusions(&self) -> Option<Arc<[PathBuf]>> {
+        self.public_inputs
+            .as_ref()
+            .map(|paths| Arc::from(paths.as_slice()))
+    }
+
     fn new(
         text: impl Into<Arc<str>>,
         format: ConfigFormat,
@@ -614,6 +602,7 @@ impl ProviderConfigSource {
             base: base.map(Path::to_owned),
             options,
             private,
+            public_inputs: None,
             inputs: ProviderInputs::default(),
             geo: GeoDescriptors::default(),
             #[cfg(target_os = "linux")]
@@ -626,9 +615,21 @@ impl ProviderConfigSource {
         path: &Path,
         read: impl FnOnce(&Path) -> Result<String, ConfigError>,
     ) -> Result<Self, ConfigError> {
-        if self.format == ConfigFormat::Toml
-            && let Some(include) = native::include_path(&self.text, path)?
-        {
+        let include = if self.format == ConfigFormat::Toml {
+            native::include_path(&self.text, path)?
+        } else {
+            None
+        };
+        if self.private.is_none() && self.options.allow_network {
+            let absolute =
+                |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+            let mut inputs = vec![absolute(path)];
+            if let Some(include) = &include {
+                inputs.push(absolute(include));
+            }
+            self.public_inputs = Some(inputs);
+        }
+        if let Some(include) = include {
             let yaml = read(&include)?;
             let cache_exclusions = if self.private.is_none() && self.options.allow_network {
                 let canonical = |path: &Path| {
@@ -653,7 +654,9 @@ impl ProviderConfigSource {
     }
 
     pub(crate) fn files<'a>(&self, bootstrap: Option<SeedFetcher<'a>>) -> ProviderFiles<'a> {
-        ProviderFiles::with_options(bootstrap, self.options, self.private.clone())
+        let mut files = ProviderFiles::with_options(bootstrap, self.options, self.private.clone());
+        files.set_input_paths(self.public_inputs.clone());
+        files
     }
 
     fn load(
@@ -798,6 +801,24 @@ impl ProviderConfigSource {
         if let Some(overlay) = &self.overlay {
             overlay.check_cache_path(path)?;
         }
+        if let Some(inputs) = &self.public_inputs {
+            match cache_conflicts_with_input(path, inputs) {
+                Ok(true) => {
+                    return Err(ProviderRefreshError::new(
+                        "provider-cache-path",
+                        "HTTP provider cache would overwrite a configuration file",
+                    ));
+                }
+                Ok(false) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    return Err(ProviderRefreshError::new(
+                        "provider-cache-path",
+                        "cannot resolve HTTP provider cache path",
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -862,6 +883,7 @@ impl ProviderConfigSource {
         let bytes = seeds.get(path).ok_or_else(|| {
             ProviderRefreshError::new("provider-cache-missing", "no staged provider payload")
         })?;
+        self.check_cache_path(path)?;
         store_provider_cache("provider", "", path, bytes)
     }
 
@@ -2974,6 +2996,251 @@ proxy-providers:
             assert_eq!(std::fs::read_to_string(&outer).expect("TOML"), toml);
             assert_eq!(std::fs::read_to_string(&profile).expect("YAML"), yaml);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn include_preflight_rejects_a_derived_http_cache_alias() {
+        use crate::fetch::{HttpCacheKind, default_http_cache_relative};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let url = "https://example.invalid/rules.yaml";
+        let relative = default_http_cache_relative(HttpCacheKind::Rule, url);
+        let target = dir.path().join(&relative);
+        std::fs::create_dir_all(target.parent().expect("cache parent")).expect("cache dir");
+        let profile = format!(
+            "mixed-port: 7890\nrule-providers:\n  names: {{type: http, behavior: domain, url: '{url}'}}\nrules: ['MATCH,DIRECT']\n"
+        );
+        std::fs::write(&target, &profile).expect("profile");
+        std::os::unix::fs::symlink(&target, dir.path().join("alias.yaml")).expect("alias");
+        let outer = dir.path().join("config.toml");
+        std::fs::write(&outer, "version = 1\ninclude = 'alias.yaml'\n").expect("TOML");
+
+        let error = load_from_path_with_base(&outer, dir.path()).expect_err("derived alias");
+        assert!(
+            error.to_string().contains("[provider-cache-path]"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standalone_yaml_input_alias_is_rejected_on_load() {
+        use crate::fetch::{HttpCacheKind, default_http_cache_relative};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let url = "https://example.invalid/rules.yaml";
+        let target = dir
+            .path()
+            .join(default_http_cache_relative(HttpCacheKind::Rule, url));
+        std::fs::create_dir_all(target.parent().expect("cache parent")).expect("cache dir");
+        let profile = format!(
+            "mixed-port: 7890\nrule-providers:\n  names: {{type: http, behavior: domain, url: '{url}'}}\nrules: ['MATCH,DIRECT']\n"
+        );
+        std::fs::write(&target, &profile).expect("profile");
+        std::os::unix::fs::symlink(&target, dir.path().join("config.yaml")).expect("alias");
+
+        let error = load_from_path_with_base(&dir.path().join("config.yaml"), dir.path())
+            .expect_err("standalone alias");
+        assert!(
+            error.to_string().contains("[provider-cache-path]"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standalone_input_alias_is_rechecked_after_a_move() {
+        use crate::fetch::{HttpCacheKind, default_http_cache_relative};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let url = "https://example.invalid/rules.yaml";
+        let cache = dir
+            .path()
+            .join(default_http_cache_relative(HttpCacheKind::Rule, url));
+        std::fs::create_dir_all(cache.parent().expect("cache parent")).expect("cache dir");
+        std::fs::write(&cache, "payload:\n  - '+.ads.example'\n").expect("cache");
+        let profile = format!(
+            "mixed-port: 7890\nrule-providers:\n  names: {{type: http, behavior: domain, url: '{url}'}}\nrules:\n  - RULE-SET,names,DIRECT\n  - MATCH,DIRECT\n"
+        );
+        let config_path = dir.path().join("config.yaml");
+        std::fs::write(&config_path, &profile).expect("config");
+        let loaded = load_from_path_with_base(&config_path, dir.path()).expect("initial load");
+
+        std::fs::rename(&config_path, dir.path().join("moved.yaml")).expect("move config");
+        std::os::unix::fs::symlink(&cache, &config_path).expect("moved alias");
+        let error = loaded
+            .config
+            .prepare_provider_update(
+                &loaded.config.rules,
+                crate::provider_update::ProviderSource::Rule,
+                "names",
+                Some(b"payload:\n  - '+.ads.example'\n".to_vec()),
+            )
+            .err()
+            .expect("refresh alias");
+        assert_eq!(error.code(), "provider-cache-path");
+    }
+
+    #[cfg(unix)]
+    fn standalone_provider_fixture() -> (tempfile::TempDir, PathBuf, PathBuf, Vec<u8>) {
+        use crate::fetch::{HttpCacheKind, default_http_cache_relative};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let url = "https://example.invalid/rules.yaml";
+        let cache = dir
+            .path()
+            .join(default_http_cache_relative(HttpCacheKind::Rule, url));
+        std::fs::create_dir_all(cache.parent().expect("cache parent")).expect("cache dir");
+        let body = b"payload:\n  - '+.ads.example'\n".to_vec();
+        std::fs::write(&cache, &body).expect("cache");
+        let profile = format!(
+            "mixed-port: 7890\nrule-providers:\n  names: {{type: http, behavior: domain, url: '{url}'}}\nrules:\n  - RULE-SET,names,DIRECT\n  - MATCH,DIRECT\n"
+        );
+        let config_path = dir.path().join("config.yaml");
+        std::fs::write(&config_path, profile).expect("config");
+        (dir, config_path, cache, body)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_changed_update_rejects_aliases_after_config_is_taken() {
+        let (dir, config_path, cache, body) = standalone_provider_fixture();
+        let loaded = load_from_path_with_base(&config_path, dir.path()).expect("load");
+        let update = loaded
+            .config
+            .prepare_provider_update(
+                &loaded.config.rules,
+                crate::provider_update::ProviderSource::Rule,
+                "names",
+                Some(b"payload:\n  - '+.ads.example'\n  - extra.example\n".to_vec()),
+            )
+            .expect("stage");
+        let mut update = update;
+        assert!(update.config.take().is_some());
+        std::fs::rename(&config_path, dir.path().join("moved.yaml")).expect("move");
+        std::os::unix::fs::symlink(&cache, &config_path).expect("alias");
+        let error = update
+            .publish(|| panic!("install must not run for an aliased profile"))
+            .expect_err("aliased publish");
+        assert_eq!(error.code(), "provider-cache-path");
+        assert_eq!(std::fs::read(&cache).expect("cache"), body);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_unchanged_update_rejects_aliases_after_config_is_taken() {
+        let (dir, config_path, cache, body) = standalone_provider_fixture();
+        let loaded = load_from_path_with_base(&config_path, dir.path()).expect("load");
+        let mut update = loaded
+            .config
+            .prepare_provider_update(
+                &loaded.config.rules,
+                crate::provider_update::ProviderSource::Rule,
+                "names",
+                Some(body.clone()),
+            )
+            .expect("stage");
+        assert!(update.config.is_none());
+        update.config.take();
+        std::fs::rename(&config_path, dir.path().join("moved.yaml")).expect("move");
+        std::os::unix::fs::symlink(&cache, &config_path).expect("alias");
+        let error = update
+            .publish(|| panic!("install must not run for an aliased profile"))
+            .expect_err("aliased publish");
+        assert_eq!(error.code(), "provider-cache-path");
+        assert_eq!(std::fs::read(&cache).expect("cache"), body);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_update_rejects_an_aliased_included_yaml() {
+        use crate::fetch::{HttpCacheKind, default_http_cache_relative};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let url = "https://example.invalid/rules.yaml";
+        let cache = dir
+            .path()
+            .join(default_http_cache_relative(HttpCacheKind::Rule, url));
+        std::fs::create_dir_all(cache.parent().expect("cache parent")).expect("cache dir");
+        let body = b"payload:\n  - '+.ads.example'\n".to_vec();
+        std::fs::write(&cache, &body).expect("cache");
+        let profile_path = dir.path().join("profile.yaml");
+        std::fs::write(
+            &profile_path,
+            format!(
+                "mixed-port: 7890\nrule-providers:\n  names: {{type: http, behavior: domain, url: '{url}'}}\nrules:\n  - RULE-SET,names,DIRECT\n  - MATCH,DIRECT\n"
+            ),
+        )
+        .expect("profile");
+        let toml_path = dir.path().join("config.toml");
+        std::fs::write(&toml_path, "version = 1\ninclude = 'profile.yaml'\n").expect("toml");
+        let loaded = load_from_path_with_base(&toml_path, dir.path()).expect("load");
+        let mut update = loaded
+            .config
+            .prepare_provider_update(
+                &loaded.config.rules,
+                crate::provider_update::ProviderSource::Rule,
+                "names",
+                Some(b"payload:\n  - '+.ads.example'\n  - extra.example\n".to_vec()),
+            )
+            .expect("stage");
+        update.config.take();
+        std::fs::rename(&profile_path, dir.path().join("moved.yaml")).expect("move include");
+        std::os::unix::fs::symlink(&cache, &profile_path).expect("include alias");
+        let error = update
+            .publish(|| panic!("install must not run for an aliased include"))
+            .expect_err("aliased include");
+        assert_eq!(error.code(), "provider-cache-path");
+        assert_eq!(std::fs::read(&cache).expect("cache"), body);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_candidate_rechecks_alias_after_verify_callback() {
+        let (dir, config_path, cache, body) = standalone_provider_fixture();
+        let loaded = load_from_path_with_base(&config_path, dir.path()).expect("load");
+        let source = loaded
+            .config
+            .provider_source
+            .clone()
+            .expect("tracked source");
+        let changed = b"payload:\n  - '+.ads.example'\n  - changed.example\n".to_vec();
+        let error = source
+            .publish_candidate(&cache, changed, |_| {
+                std::fs::rename(&config_path, dir.path().join("moved.yaml")).expect("move");
+                std::os::unix::fs::symlink(&cache, &config_path).expect("alias");
+                Ok(())
+            })
+            .expect_err("aliased candidate");
+        assert_eq!(error.code(), "provider-cache-path");
+        assert_eq!(std::fs::read(&cache).expect("cache"), body);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seed_publication_rechecks_alias_after_load() {
+        let (dir, config_path, cache, body) = standalone_provider_fixture();
+        let loaded = load_from_path_with_base(&config_path, dir.path()).expect("load");
+        std::fs::rename(&config_path, dir.path().join("moved.yaml")).expect("move");
+        std::os::unix::fs::symlink(&cache, &config_path).expect("alias");
+        let prepared = PreparedConfig {
+            loaded,
+            selections: BTreeMap::new(),
+            selection_load_failed: false,
+            ignored_group_defaults: BTreeSet::new(),
+            seeds: BTreeMap::from([(cache.clone(), b"payload:\n  - changed.example\n".to_vec())]),
+            observed: ObservedProviders::new(None),
+            #[cfg(target_os = "linux")]
+            geo: None,
+        };
+        let publication = ProviderCachePublication::for_loaded(None).expect("publication");
+        let error = publication.publish(prepared).expect_err("aliased seed");
+        assert!(
+            error.to_string().contains("[provider-cache-path]"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&cache).expect("cache"), body);
     }
 
     #[cfg(unix)]

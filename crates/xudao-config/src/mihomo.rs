@@ -13,7 +13,7 @@ use crate::dns_conf::{
     parse_fake_ip_filter_mode, parse_hosts, parse_servers, resolve_cache_size,
 };
 use crate::error::ConfigError;
-use crate::fetch::{resolve_http_cache_path, resolve_path};
+use crate::fetch::{HttpCacheKind, http_provider_cache_path, resolve_path};
 use crate::filter::CompiledFilter;
 use crate::hysteria2::{Hysteria2PortHopping, Hysteria2Scalar};
 use crate::model::{
@@ -845,18 +845,19 @@ pub(crate) fn parse_with_files(
     // Check every effective declaration before opening even the first provider.
     let proxies = raw
         .proxy_providers
-        .values()
-        .map(|p| (&p.kind, &p.url, &p.path));
+        .iter()
+        .map(|(name, p)| (HttpCacheKind::Proxy, name, &p.kind, &p.url, &p.path));
     let rules = raw
         .rule_providers
-        .values()
-        .map(|p| (&p.kind, &p.url, &p.path));
-    for (kind, url, path) in proxies.chain(rules) {
+        .iter()
+        .map(|(name, p)| (HttpCacheKind::Rule, name, &p.kind, &p.url, &p.path));
+    for (cache_kind, name, kind, url, path) in proxies.chain(rules) {
         files.check_definition(kind, url.is_some())?;
-        if let (Some(overlay), Some(path)) = (overlay, path)
+        if let Some(overlay) = overlay
             && kind.eq_ignore_ascii_case("http")
         {
-            let cache = resolve_http_cache_path(base, Path::new(path))?;
+            let cache =
+                http_provider_cache_path(base, cache_kind, path.as_deref(), url.as_deref(), name)?;
             overlay
                 .check_cache_path(&cache)
                 .map_err(|error| ConfigError::Invalid(format!("{error} [{}]", error.code())))?;
@@ -2443,17 +2444,25 @@ fn convert_proxy_providers(
             kind,
             provider.proxy.as_deref(),
         )?;
-        let path = provider.path.as_deref().ok_or_else(|| {
-            ConfigError::Invalid(format!("proxy provider `{name}` is missing path"))
-        })?;
-        if path.trim().is_empty() {
-            return Err(ConfigError::Invalid(format!(
-                "proxy provider `{name}` path must not be empty"
-            )));
-        }
         let resolved = match kind {
-            ProxyProviderKind::Http => resolve_http_cache_path(base, Path::new(path))?,
-            ProxyProviderKind::File => resolve_path(base, Path::new(path)),
+            ProxyProviderKind::Http => http_provider_cache_path(
+                base,
+                HttpCacheKind::Proxy,
+                provider.path.as_deref(),
+                provider.url.as_deref(),
+                &name,
+            )?,
+            ProxyProviderKind::File => {
+                let path = provider.path.as_deref().ok_or_else(|| {
+                    ConfigError::Invalid(format!("proxy provider `{name}` is missing path"))
+                })?;
+                if path.trim().is_empty() {
+                    return Err(ConfigError::Invalid(format!(
+                        "proxy provider `{name}` path must not be empty"
+                    )));
+                }
+                resolve_path(base, Path::new(path))
+            }
         };
         let headers = normalize_headers(provider.header);
 
@@ -4089,6 +4098,75 @@ rules:
                 .iter()
                 .any(|warning| warning.contains("interval is ignored"))
         );
+    }
+
+    #[test]
+    fn derives_default_http_proxy_provider_cache_path() {
+        use crate::fetch::{HttpCacheKind, default_http_cache_relative};
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let url = "https://example.invalid/feed.yaml?x=1";
+        let relative = default_http_cache_relative(HttpCacheKind::Proxy, url);
+        let cache = directory.path().join(&relative);
+        std::fs::create_dir_all(cache.parent().expect("cache parent")).expect("cache dir");
+        std::fs::write(&cache, "proxies:\n  - {name: n1, type: direct}\n").expect("cache");
+
+        for path in ["", "    \n    path: ''"] {
+            let config = format!(
+                r#"
+mixed-port: 7890
+proxy-providers:
+  feed:
+    type: http
+    url: '{url}'
+    {path}
+proxy-groups:
+  - {{name: exit, type: select, use: [feed]}}
+rules: ['MATCH,exit']
+"#
+            );
+            let result = parse_with_base(&config, directory.path());
+            assert_eq!(result.config.proxy_providers["feed"].path, cache);
+            assert_eq!(result.config.proxy_providers["feed"].nodes, ["n1"]);
+        }
+    }
+
+    #[test]
+    fn derives_default_http_rule_provider_cache_path() {
+        use crate::fetch::{HttpCacheKind, default_http_cache_relative};
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let url = "https://example.invalid/rules.yaml";
+        let relative = default_http_cache_relative(HttpCacheKind::Rule, url);
+        let cache = directory.path().join(&relative);
+        std::fs::create_dir_all(cache.parent().expect("cache parent")).expect("cache dir");
+        std::fs::write(
+            &cache,
+            "payload:\n  - '+.ads.example'\n  - tracker.example\n",
+        )
+        .expect("cache");
+
+        let config = format!(
+            r#"
+mixed-port: 7890
+rule-providers:
+  ads:
+    type: http
+    behavior: domain
+    url: '{url}'
+rules:
+  - RULE-SET,ads,REJECT
+  - MATCH,DIRECT
+"#
+        );
+        let result = parse_with_base(&config, directory.path());
+        assert_eq!(
+            result.config.rule_provider_caches["ads"].path,
+            directory
+                .path()
+                .join("rules/5d606798ff54efae1f162b68771c8268")
+        );
+        assert_eq!(result.config.rule_providers["ads"].rule_count, 2);
     }
 
     #[test]

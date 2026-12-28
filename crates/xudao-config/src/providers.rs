@@ -7,7 +7,7 @@ use serde::Deserialize;
 use xudao_rules::{DomainMatcher, IpMatcher, Rule, RuleSetBehavior, RuleSetMatcher};
 
 use crate::error::ConfigError;
-use crate::fetch::{resolve_http_cache_path, resolve_path};
+use crate::fetch::{HttpCacheKind, http_provider_cache_path, resolve_path};
 use crate::model::{ProxyProviderKind, RuleProvider, RuleProviderCache};
 use crate::provider_files::ProviderFiles;
 use crate::refresh::MIN_PROVIDER_REFRESH_INTERVAL_SECS;
@@ -203,21 +203,18 @@ impl ProviderSet {
                      mrs supports domain or ipcidr [rule-provider-format]"
                 )));
             }
-            let path = provider.path.as_deref().ok_or_else(|| {
-                ConfigError::Invalid(format!("rule provider `{name}` is missing path"))
-            })?;
-            if path.trim().is_empty() {
-                return Err(ConfigError::Invalid(format!(
-                    "rule provider `{name}` path must not be empty"
-                )));
-            }
-            let path = Path::new(path);
             let headers = normalize_headers(provider.header);
             let (kind, resolved) = if provider.kind.eq_ignore_ascii_case("http") {
-                let resolved = resolve_http_cache_path(base, path)?;
                 let url = provider.url.as_deref().ok_or_else(|| {
                     ConfigError::Invalid(format!("rule provider `{name}` is missing url"))
                 })?;
+                let resolved = http_provider_cache_path(
+                    base,
+                    HttpCacheKind::Rule,
+                    provider.path.as_deref(),
+                    provider.url.as_deref(),
+                    &name,
+                )?;
                 files.open_http(
                     "rule provider",
                     &name,
@@ -228,6 +225,14 @@ impl ProviderSet {
                 )?;
                 (ProxyProviderKind::Http, resolved)
             } else if provider.kind.eq_ignore_ascii_case("file") {
+                let path = provider.path.as_deref().ok_or_else(|| {
+                    ConfigError::Invalid(format!("rule provider `{name}` is missing path"))
+                })?;
+                if path.trim().is_empty() {
+                    return Err(ConfigError::Invalid(format!(
+                        "rule provider `{name}` path must not be empty"
+                    )));
+                }
                 crate::provider_routes::validate_selector(
                     "rule provider",
                     &name,
@@ -239,7 +244,7 @@ impl ProviderSet {
                         "rule provider `{name}` sets url on a file provider; url is ignored"
                     ));
                 }
-                (ProxyProviderKind::File, resolve_path(base, path))
+                (ProxyProviderKind::File, resolve_path(base, Path::new(path)))
             } else {
                 return Err(ConfigError::Unsupported(format!(
                     "rule provider `{name}` uses unsupported type `{}`; expected http or file",

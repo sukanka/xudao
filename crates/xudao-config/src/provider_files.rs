@@ -27,6 +27,51 @@ pub(crate) const PENDING_ROUTE: &str = "provider-route-pending";
 
 pub(crate) static CACHE_PUBLICATION: Mutex<()> = Mutex::new(());
 
+/// Resolve a cache or input path, including paths whose final component is
+/// created only during publication.
+pub(crate) fn cache_target(path: &Path) -> std::io::Result<PathBuf> {
+    // Publication creates missing directories. Resolve symlinks before each
+    // `..` and account for a directory that will only exist at that point.
+    match path.canonicalize() {
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && path
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir) => {}
+        result => return result,
+    }
+    let mut target = PathBuf::new();
+    for part in std::path::absolute(path)?.components() {
+        if part == std::path::Component::ParentDir {
+            match target.canonicalize() {
+                Ok(real) => target = real,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            target.pop();
+        } else {
+            target.push(part);
+        }
+    }
+    target.canonicalize()
+}
+
+/// Whether publishing `path` would overwrite one of the raw configuration
+/// inputs. Inputs are re-resolved here so a symlink created or moved after the
+/// initial load is still caught.
+pub(crate) fn cache_conflicts_with_input(path: &Path, inputs: &[PathBuf]) -> std::io::Result<bool> {
+    let cache = cache_target(path)?;
+    for input in inputs {
+        match cache_target(input) {
+            Ok(target) if target == cache => return Ok(true),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
 /// Metadata used to detect changes between provider polls and during publication.
 #[derive(PartialEq, Eq)]
 pub struct ProviderFileIdentity {
@@ -205,6 +250,7 @@ pub(crate) struct ProviderFiles<'a> {
     staged_bytes: Cell<u64>,
     observed: RefCell<ObservedProviders>,
     pub(crate) inputs: RefCell<ProviderInputs>,
+    input_paths: Option<Vec<PathBuf>>,
 }
 
 impl<'a> ProviderFiles<'a> {
@@ -240,7 +286,12 @@ impl<'a> ProviderFiles<'a> {
             staged_bytes: Cell::new(0),
             inputs: RefCell::default(),
             observed: RefCell::new(ObservedProviders::new(private)),
+            input_paths: None,
         }
+    }
+
+    pub(crate) fn set_input_paths(&mut self, paths: Option<Vec<PathBuf>>) {
+        self.input_paths = paths;
     }
 
     pub(crate) fn with_candidate(
@@ -348,6 +399,24 @@ impl<'a> ProviderFiles<'a> {
         self.check_definition("http", true)?;
         validate_http_url(url, kind, name)?;
         validate_headers(headers, kind, name)?;
+        if let Some(inputs) = &self.input_paths {
+            match cache_conflicts_with_input(path, inputs) {
+                Ok(true) => {
+                    return Err(ConfigError::Invalid(
+                        "HTTP provider cache would overwrite a configuration file \
+                         [provider-cache-path]"
+                            .into(),
+                    ));
+                }
+                Ok(false) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    return Err(ConfigError::Invalid(
+                        "cannot resolve HTTP provider cache path [provider-cache-path]".into(),
+                    ));
+                }
+            }
+        }
         let routed = if let Some(selector) = selector {
             validate_selector(kind, name, ProxyProviderKind::Http, Some(selector))?;
             Some((selector, routed_request(kind, name, url, headers)?))

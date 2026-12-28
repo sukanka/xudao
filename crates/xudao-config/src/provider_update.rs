@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use xudao_common::subscription::{ProviderDownload, SubscriptionInfo};
 use xudao_rules::Rule;
 
-use crate::provider_files::{CACHE_PUBLICATION, ObservedProviders};
+use crate::provider_files::{CACHE_PUBLICATION, ObservedProviders, cache_conflicts_with_input};
 use crate::providers::{ProviderBehavior, ProviderFormat, parse_provider};
 use crate::refresh::store_provider_cache;
 use crate::subscription_cache::SubscriptionCache;
@@ -242,6 +242,7 @@ pub struct PreparedProviderUpdate {
     download: Option<ProviderDownload>,
     subscription: Option<SubscriptionCommit>,
     observed: ObservedProviders,
+    input_paths: Option<Arc<[PathBuf]>>,
 }
 
 /// Staged metadata committed only after the cache write succeeds. A changed
@@ -275,6 +276,24 @@ impl PreparedProviderUpdate {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.observed.verify().map_err(|_| conflict())?;
+        if let Some(inputs) = &self.input_paths {
+            match cache_conflicts_with_input(&self.path, inputs) {
+                Ok(true) => {
+                    return Err(ProviderRefreshError::new(
+                        "provider-cache-path",
+                        "HTTP provider cache would overwrite a configuration file",
+                    ));
+                }
+                Ok(false) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    return Err(ProviderRefreshError::new(
+                        "provider-cache-path",
+                        "cannot resolve HTTP provider cache path",
+                    ));
+                }
+            }
+        }
         let cache = match &self.download {
             Some(download) => store_provider_cache("provider", "", &self.path, &download.body)?,
             None => ProviderCacheStatus::Unchanged,
@@ -478,6 +497,7 @@ impl Config {
             }),
             subscription,
             observed,
+            input_paths: original.cache_exclusions(),
         })
     }
 
