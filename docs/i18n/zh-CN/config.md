@@ -140,13 +140,24 @@ conflicting_metadata = "REJECT"
 
 **共享 IP（默认行为）。** 无论是否配置 `[routing]`，当一个目标 IP 对应多个有效的 DNS 域名时，只有所有候选都选中同一首匹配策略才会应用该策略一次，且不声称具体域名。否则依次应用 `ambiguous_domain`、`unknown_domain`，再回落到无需域名的普通规则。更早出现的、与域名无关的确定规则仍然优先。这取代了此前最后写入者胜出的做法，后者会在共享 IP 上悄悄选中一个域名。
 
-**缺失与冲突的域名。** 仅当保守的三值匹配无法在未知域名下证明唯一目标时，缺失的域名才使用 `unknown_domain`。参与判断的有 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、域名类 `RULE-SET`、`GEOSITE` 以及 `AND`、`OR`、`NOT`。更早的确定匹配仍然优先，否则流量落到 `unknown_domain`，未设置时则使用普通规则。冲突指已接受的 HTTP `Host`、TLS SNI 或 QUIC SNI 域名不在当前、未截断且非空的 DNS 集合中，DNS 问题不参与冲突判断。默认以嗅探结果为准。配置 `conflicting_metadata` 后，冲突会抑制任何目标改写，按原始连接进行路由，只有该判断仍未确定时才应用所配置的兜底。
+**缺失与冲突的域名。** 仅当保守的三值匹配无法在未知域名下证明唯一目标时，缺失的域名才使用 `unknown_domain`。参与判断的有 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-WILDCARD`、域名类 `RULE-SET`、`GEOSITE` 以及 `AND`、`OR`、`NOT`。更早的确定匹配仍然优先，否则流量落到 `unknown_domain`，未设置时则使用普通规则。冲突指已接受的 HTTP `Host`、TLS SNI 或 QUIC SNI 域名不在当前、未截断且非空的 DNS 集合中，DNS 问题不参与冲突判断。默认以嗅探结果为准。配置 `conflicting_metadata` 后，冲突会抑制任何目标改写，按原始连接进行路由，只有该判断仍未确定时才应用所配置的兜底。
 
 **严格模式。** `strict = true` 会把记录历史之外的未知域名也视为风险。单个不确定域名使用 `unknown_domain`，多个域名（包括全体一致）先使用 `ambiguous_domain`，再使用 `unknown_domain`。只有策略对所有域名都成立，包括未见过的域名，流量才正常路由。规则顺序仍具有语义，这些回退只在没有确定的首次匹配后生效。
 
 **限制。** 每个真实地址最多保留 8 个域名，每个域名最多 253 字节，按应答 TTL 保留且最长 1 小时，地址总数最多 8192 个。集合已满或溢出时可能保守地多报歧义，证据随 TTL 过期。路由决策按流进行，新流取一次快照，之后 DNS 变化不会改变已建立的流。
 
 此处的 `strict` 与 [`dns.strict`](#严格-dns) 无关，后者强制 DNS 经代理转发。[ADR 0061](../../adr/0061-linux-domain-routing.md) · [English](../../config.md#linux-domain-routing)
+
+# mihomo 路由规则
+
+`DOMAIN-WILDCARD,*.example.com,proxy` 匹配整个主机名，忽略 ASCII 大小写。`*` 匹配零个或
+多个字节，`?` 匹配一个字节，两者都能匹配点号。因此 `a.b.example.com` 匹配此模式，
+`example.com` 则不匹配。模式长度须为 1 至 253 字节，超过 253 字节的主机名不会匹配。
+在逻辑规则中用作条件时省略目标。
+
+逻辑规则最多嵌套 32 层。含多个条件的嵌套表达式可写成 `(OR,(DOMAIN,a.test),(DOMAIN,b.test))`
+或 `(OR,((DOMAIN,a.test),(DOMAIN,b.test)))`。顶层规则和单个条件的列表须保留外层括号。
+`NOT` 只能有一个条件。[English](../../config.md#routing-rules)
 
 # 隔离路径策略
 
@@ -812,11 +823,13 @@ UDP 和 DoQ 需要支持 UDP 的出站。
 | `direct_nameservers`       | `direct-nameserver`       | 仅非严格模式用于解析 `DIRECT` 目标，不用于引导解析。 |
 | `fake_ip_filter`           | `fake-ip-filter`          | 在 Fake-IP 模式下决定哪些域名使用合成应答。          |
 
-例如，`default_nameservers = ["9.9.9.9"]` 显式允许直连引导解析。严格模式下，本地引导解析
-DNS 服务器域名时，先从 `default_nameservers`、再从 `proxy_server_nameservers` 中选用
-直连的明文 UDP/TCP IP 地址或显式指定的 `system`。代理 DoQ 和通过 VLESS XUDP 传输的 DNS
-需要数字地址，因此会先解析 DNS 服务器域名，再建立传输通道。接受域名的代理也可在远端解析。
-引导解析结果会缓存。
+本地引导解析 DNS 服务器域名时，按顺序尝试 `default_nameservers`，严格模式下还会接着尝试
+`proxy_server_nameservers`。两种模式均可使用以 IP 地址指定的直连 UDP、TCP 或 DoT 上游，
+包括显式标注 `#DIRECT` 的上游。DoT 证书必须与该 IP 地址匹配。显式指定 `system` 时，系统
+解析器列表只展开一次。引导解析会跳过经代理的上游和用域名指定的 DoT 上游。
+
+代理 DoQ 和通过 VLESS XUDP 传输的 DNS 需要数字地址，因此会先解析 DNS 服务器域名，
+再建立传输通道。接受域名的代理也可在远端解析。引导解析结果会缓存。
 
 代理节点解析还会在独立缓存中保留已验证的正向 A 和 AAAA 应答。应答按 TTL 过期，
 最长 60 秒。缓存最多 256 项。只有不超过 16 个地址的应答才缓存，超出时仍照常返回完整结果。
@@ -829,8 +842,9 @@ DNS 服务器域名时，先从 `default_nameservers`、再从 `proxy_server_nam
 严格模式不会用常规上游解析代理节点，也不会用基础设施列表解析客户端查询或目标域名，
 更不会隐式添加公共 DNS。缺少必要的引导解析路径时，查询失败。非严格模式下，代理节点解析
 可回退到常规列表的直连上游；`nameservers` 为空时使用 `default_nameservers`，若也为空则使用
-`1.1.1.1` 和 `8.8.8.8`。非严格模式下，若 `default_nameservers` 中没有可用的明文直连 IP
-上游，本地引导解析 DNS 服务器域名也会使用这两个公共解析器。
+`1.1.1.1` 和 `8.8.8.8`。非严格模式下，仅当 `default_nameservers` 未设置或为空时，本地引导
+解析 DNS 服务器域名才会默认使用这两个公共解析器。若非空列表中没有可用上游或所有尝试
+都失败，引导解析就会失败。
 
 原生 TOML 还接受表中各键、`respect_rules` 和 `fake_ip_filter_mode` 的连字符写法，前三个
 服务器列表也接受单数形式。常规列表必须写 **`nameservers`**，不能写 `nameserver`。
@@ -847,6 +861,7 @@ YAML `dns.ipv6` 控制解析代理节点和直连目标时是否查询 AAAA，�
 
 `fake_ip_filter_mode`（YAML 为 `fake-ip-filter-mode`）默认是 `blacklist`：匹配
 `fake_ip_filter`（如 `+.lan`）的域名走真实解析；`whitelist` 则只给匹配的域名分配虚拟 IP。
+`fake-ip-filter` 中单独的 `*` 只匹配 `printer` 或 `PRINTER.` 这样的单标签名称，不匹配 `printer.example`。
 真实解析仍遵循严格 DNS。对于符合合成条件的域名，AAAA、HTTPS 和 SVCB 查询返回空 NOERROR 应答，
 客户端无法利用这些记录中的真实地址提示绕过合成映射，也不会从这些应答获得基于记录的
 ECH 或 ALPN。其他记录类型照常转发；被过滤的域名仍解析真实地址，redir-host 行为不变。

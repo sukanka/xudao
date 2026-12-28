@@ -1636,9 +1636,9 @@ silently picked one name for a shared IP.
 
 **Missing and conflicting names.** A missing name uses `unknown_domain` only
 when conservative three-valued matching cannot prove one target across unseen
-names (`DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, domain `RULE-SET`,
-`GEOSITE`, and `AND`/`OR`/`NOT`). A definite earlier match still wins; otherwise
-the flow falls to `unknown_domain`, or to ordinary rules when it is unset. A
+names (`DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `DOMAIN-WILDCARD`, domain
+`RULE-SET`, `GEOSITE`, and `AND`/`OR`/`NOT`). A definite earlier match wins.
+Otherwise the flow uses `unknown_domain`, or ordinary rules when it is unset. A
 conflict is an accepted HTTP `Host`, TLS SNI, or QUIC SNI name absent from the
 live, untruncated, non-empty DNS set; DNS questions are excluded. The sniff wins
 by default. When `conflicting_metadata` is configured, a conflict suppresses any
@@ -1901,11 +1901,11 @@ uses the corresponding `http`, `h2`, and `grpc` tables with the same
 
 ### Routing rules
 
-Supported rule types are `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`,
-`IP-CIDR6`, `SRC-IP-CIDR`, `SRC-IP-CIDR6`, `DST-PORT`, `SRC-PORT`, `IN-PORT`,
-`IN-NAME`, `NETWORK`, `PROCESS-NAME`, `PROCESS-PATH`, `UID`, `MATCH`, `GEOIP`,
-`GEOSITE`, and the logical `AND`/`OR`/`NOT` groups. Logical rules use mihomo's
-parenthesized condition syntax:
+Supported rule types are `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`,
+`DOMAIN-WILDCARD`, `IP-CIDR`, `IP-CIDR6`, `SRC-IP-CIDR`, `SRC-IP-CIDR6`,
+`DST-PORT`, `SRC-PORT`, `IN-PORT`, `IN-NAME`, `NETWORK`, `PROCESS-NAME`,
+`PROCESS-PATH`, `UID`, `MATCH`, `GEOIP`, `GEOSITE`, and the logical
+`AND`/`OR`/`NOT` groups. Logical rules use mihomo's parenthesized condition syntax:
 
 ```yaml
 rules:
@@ -1914,7 +1914,18 @@ rules:
   - MATCH,DIRECT
 ```
 
-Native TOML expresses the same conditions with a `rules` array:
+In mihomo rules, `DOMAIN-WILDCARD,*.example.com,proxy` matches the entire
+hostname, ignoring ASCII case. `*` matches zero or more bytes and `?` matches
+one byte. Both can match dots, so `a.b.example.com` matches this pattern but
+`example.com` does not. Patterns must be 1–253 bytes. Hostnames over 253 bytes
+never match. Omit the target when using this condition inside a logical rule.
+
+Logical rules allow up to 32 levels. A nested condition with multiple operands
+can use `(OR,(DOMAIN,a.test),(DOMAIN,b.test))` or
+`(OR,((DOMAIN,a.test),(DOMAIN,b.test)))`. Keep the outer list parentheses for
+top-level rules and single operands. `NOT` takes exactly one condition.
+
+Native TOML expresses the first `AND` example with a `rules` array:
 
 ```toml
 [[rules]]
@@ -2391,11 +2402,14 @@ following TOML and YAML keys take lists of strings (default `[]`):
 | `direct_nameservers`       | `direct-nameserver`       | Resolve `DIRECT` targets only outside strict mode. Not bootstrap. |
 | `fake_ip_filter`           | `fake-ip-filter`          | Select which names receive synthetic answers in fake-IP mode.     |
 
-For example, `default_nameservers = ["9.9.9.9"]` explicitly permits direct
-bootstrap. In strict mode local DNS server bootstrap tries direct plain UDP/TCP
-IP entries or explicit `system` from `default_nameservers`, then
-`proxy_server_nameservers`. Proxied DoQ and DNS over VLESS XUDP need a numeric
-peer, so xudao resolves the DNS server before opening that path. A proxy that
+Local DNS server bootstrap uses `default_nameservers` in order. Strict mode
+also tries `proxy_server_nameservers` afterward. Both modes accept direct
+UDP, TCP or DoT endpoints with literal IP addresses, including `#DIRECT`.
+For DoT the certificate must cover that IP. An explicit `system` expands the
+system resolver list once. Proxied endpoints and DoT hostnames are skipped.
+
+Proxied DoQ and DNS over VLESS XUDP need a numeric peer, so xudao resolves
+the DNS server before opening that path. A proxy that
 accepts a hostname can instead resolve it remotely. Bootstrap answers are cached.
 
 Proxy-node lookups also keep validated positive A and AAAA answers in a separate
@@ -2418,9 +2432,9 @@ required bootstrap fails the lookup.
 
 Outside strict mode, proxy nodes can fall back to direct entries in the regular
 list. If `nameservers` is empty, xudao uses `default_nameservers` or, if that
-list is also empty, `1.1.1.1` and `8.8.8.8`. Without usable direct UDP/TCP IP
-entries in `default_nameservers`, local DNS server bootstrap also defaults to
-those public resolvers.
+list is also empty, `1.1.1.1` and `8.8.8.8`. Local DNS server bootstrap uses
+those public defaults only when `default_nameservers` is absent or empty.
+If a nonempty list has no usable server or all attempts fail, bootstrap fails.
 
 Native TOML also accepts hyphenated aliases for these keys, `respect_rules` and
 `fake_ip_filter_mode`, and singular forms of the three infrastructure/target
@@ -2493,7 +2507,9 @@ Resolution behavior:
   first host address, bounded at 64k entries) with a TTL-bounded reverse map.
   `fake_ip_filter_mode` (YAML `fake-ip-filter-mode`) defaults to `blacklist`:
   matches such as `+.lan` use real DNS. With `whitelist` only matches get fake
-  IPs. Real lookups still obey strict DNS. A answers use a 1-second TTL (clamped
+  IPs. In `fake-ip-filter`, a bare `*` matches only single-label names such as
+  `printer` or `PRINTER.`. A name such as `printer.example` does not match.
+  Real lookups still obey strict DNS. A answers use a 1-second TTL (clamped
   to 1-60). For names eligible for a synthetic A answer, AAAA, HTTPS, and SVCB
   queries return empty NOERROR responses, so clients cannot use real-IP hints
   from those records to bypass the synthetic mapping; such clients also do not
