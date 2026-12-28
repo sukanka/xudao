@@ -227,6 +227,10 @@ struct MihomoProxyProvider {
     health_check: Option<MihomoHealthCheck>,
     #[serde(default)]
     proxy: Option<String>,
+    // Chains every member through another outbound; distinct from `proxy`,
+    // which selects how the subscription itself is downloaded.
+    #[serde(default)]
+    dialer_proxy: Option<serde_yaml_ng::Value>,
     #[serde(default)]
     payload: Option<Vec<MihomoProxy>>,
     #[serde(default, rename = "override")]
@@ -244,6 +248,13 @@ struct MihomoProviderOverride {
     additional_suffix: Option<String>,
     #[serde(default)]
     udp: Option<bool>,
+    // Kept untyped so a malformed value fails with a stable message that never
+    // echoes the configured text. Only the reference spelling is recognized;
+    // insecure variants stay warned and never weaken verification.
+    #[serde(default)]
+    skip_cert_verify: Option<serde_yaml_ng::Value>,
+    #[serde(default)]
+    dialer_proxy: Option<serde_yaml_ng::Value>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -2040,6 +2051,186 @@ fn parse_controller_addr(value: &str) -> Result<SocketAddr, ConfigError> {
     Ok(address)
 }
 
+/// Explicit false, empty text, or numeric zero leave behaviour unchanged.
+fn option_is_active(value: &serde_yaml_ng::Value) -> bool {
+    match value {
+        serde_yaml_ng::Value::Null => false,
+        serde_yaml_ng::Value::Bool(flag) => *flag,
+        serde_yaml_ng::Value::String(text) => !text.trim().is_empty(),
+        serde_yaml_ng::Value::Number(number) => {
+            number.as_i64().is_some_and(|n| n != 0) || number.as_f64().is_some_and(|n| n != 0.0)
+        }
+        serde_yaml_ng::Value::Sequence(items) => !items.is_empty(),
+        serde_yaml_ng::Value::Mapping(map) => !map.is_empty(),
+        _ => true,
+    }
+}
+
+/// Provider `dialer-proxy` chains every member through another outbound before
+/// the override runs. xudao cannot honor that chain, so it is refused before
+/// any file, cache or network read. An explicit empty override clears it, which
+/// the reference applies after the chain and is safe to honor.
+fn reject_provider_dialer_chain(provider: &MihomoProxyProvider) -> Result<(), ConfigError> {
+    let chain_error = || {
+        ConfigError::Unsupported(
+            "proxy provider dialer-proxy chain is unsupported [provider-dialer-proxy]".to_string(),
+        )
+    };
+    // The underscore spellings are not recognized by the reference, so they are
+    // never accepted as a neutral form. A nonempty value at either level is an
+    // explicit chain requirement and must not be reduced to a warning, and it
+    // must never clear or mask a canonical chain.
+    let underscore_chain = |extra: &BTreeMap<String, serde_yaml_ng::Value>| {
+        extra.get("dialer_proxy").is_some_and(|value| {
+            !matches!(value, serde_yaml_ng::Value::Null)
+                && !matches!(value, serde_yaml_ng::Value::String(text) if text.is_empty())
+        })
+    };
+    if underscore_chain(&provider.extra)
+        || provider
+            .override_config
+            .as_ref()
+            .is_some_and(|config| underscore_chain(&config.extra))
+    {
+        return Err(chain_error());
+    }
+    // Validate the base declaration before any clear can be honored. Only an
+    // absent value, null, an empty string, or a valid non-empty string is a real
+    // declaration; a boolean, number, list or map must be refused even when an
+    // override would otherwise ask to clear the chain.
+    let base_chain = match provider.dialer_proxy.as_ref() {
+        None | Some(serde_yaml_ng::Value::Null) => false,
+        // An explicitly empty string is neutral; whitespace is not a usable
+        // chain name and is refused before any clear can be honored.
+        Some(serde_yaml_ng::Value::String(text)) if text.is_empty() => false,
+        Some(serde_yaml_ng::Value::String(text)) if text.trim().is_empty() => {
+            return Err(chain_error());
+        }
+        Some(serde_yaml_ng::Value::String(_)) => true,
+        Some(_) => return Err(chain_error()),
+    };
+    // Only the canonical override spelling with an explicitly empty string may
+    // clear a validated chain; the reference applies that override after the
+    // chain. Any other value is a chain requirement or an invalid type.
+    match provider
+        .override_config
+        .as_ref()
+        .and_then(|config| config.dialer_proxy.as_ref())
+    {
+        None | Some(serde_yaml_ng::Value::Null) => {}
+        Some(serde_yaml_ng::Value::String(text)) if text.is_empty() => return Ok(()),
+        Some(_) => return Err(chain_error()),
+    }
+    if base_chain {
+        Err(chain_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Why a node with an unenforceable security option must be skipped.
+///
+/// The node is dropped like any other unsupported node, so it can never route;
+/// its references stay unknown and are rejected only when used. Diagnostics name
+/// the option only, never node names or configured values.
+fn unsupported_security_option(proxy: &MihomoProxy, kind: &str) -> Option<ConfigError> {
+    let present = |names: &[&str]| {
+        names
+            .iter()
+            .any(|field| proxy.extra.get(*field).is_some_and(option_is_active))
+    };
+    for (names, label) in [
+        (&["dialer-proxy", "dialer_proxy"][..], "dialer-proxy"),
+        (&["interface-name", "interface_name"][..], "interface-name"),
+        (&["routing-mark", "routing_mark"][..], "routing-mark"),
+    ] {
+        if present(names) {
+            return Some(ConfigError::Unsupported(format!(
+                "proxy option `{label}` is unsupported [proxy-unsupported-option]"
+            )));
+        }
+    }
+    for (names, label) in [
+        (
+            &["pinned-peer-cert-sha256", "pinned_peer_cert_sha256"][..],
+            "pinned-peer-cert-sha256",
+        ),
+        (
+            &["certificate-fingerprint", "certificate_fingerprint"][..],
+            "certificate-fingerprint",
+        ),
+        (&["ca", "ca-str", "ca_str"][..], "ca"),
+        (&["certificate"][..], "certificate"),
+        (&["client-cert", "client_cert"][..], "client-cert"),
+        (&["client-key", "client_key"][..], "client-key"),
+        (&["private-key", "private_key"][..], "private-key"),
+        (&["public-key", "public_key"][..], "public-key"),
+    ] {
+        if present(names) {
+            return Some(ConfigError::Unsupported(format!(
+                "proxy option `{label}` is unsupported [proxy-unsupported-option]"
+            )));
+        }
+    }
+    if let Some(preference) = proxy.ip_version.as_deref() {
+        match preference.trim().to_ascii_lowercase().as_str() {
+            "" | "dual" | "ipv4-prefer" | "ipv6-prefer" => {}
+            _ => {
+                return Some(ConfigError::Unsupported(
+                    "proxy option `ip-version` is unsupported [proxy-unsupported-option]"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+    let name_cert_verify = present(&["name-cert-verify", "name_cert_verify"]);
+    if name_cert_verify {
+        // Hysteria2 reports a pin conflict itself with its own stable error.
+        let pinned = proxy
+            .fingerprint
+            .as_ref()
+            .and_then(|value| value.as_str())
+            .is_some_and(|text| !text.trim().is_empty());
+        if !(kind == "hysteria2" && pinned) {
+            return Some(ConfigError::Unsupported(
+                "proxy option `name-cert-verify` is unsupported [proxy-unsupported-option]"
+                    .to_string(),
+            ));
+        }
+    }
+    let pinned = proxy
+        .fingerprint
+        .as_ref()
+        .and_then(|value| value.as_str())
+        .is_some_and(|text| !text.trim().is_empty());
+    // VLESS keeps its own stable pin rejection and warning.
+    if kind != "hysteria2" && kind != "vless" && pinned {
+        return Some(ConfigError::Unsupported(
+            "proxy option `fingerprint` certificate pin is unsupported for this proxy type [proxy-unsupported-option]"
+                .to_string(),
+        ));
+    }
+    if kind != "vless" {
+        let encryption_active = proxy
+            .extra
+            .get("encryption")
+            .is_some_and(|value| match value {
+                serde_yaml_ng::Value::String(text) => {
+                    let text = text.trim();
+                    !text.is_empty() && !text.eq_ignore_ascii_case("none")
+                }
+                other => option_is_active(other),
+            });
+        if encryption_active {
+            return Some(ConfigError::Unsupported(
+                "proxy option `encryption` is unsupported for this proxy type [proxy-unsupported-option]"
+                    .to_string(),
+            ));
+        }
+    }
+    None
+}
+
 fn convert_proxy(
     mut proxy: MihomoProxy,
     key_file_base: Option<&Path>,
@@ -2111,6 +2302,10 @@ fn convert_proxy(
         })
     {
         stats.skip(vless::unsupported_option(field));
+        return Ok(None);
+    }
+    if let Some(reason) = unsupported_security_option(&proxy, &kind) {
+        stats.skip(reason.to_string());
         return Ok(None);
     }
     for key in proxy.extra.keys() {
@@ -2918,6 +3113,12 @@ fn convert_proxy_providers(
 ) -> Result<BTreeMap<String, ProxyProvider>, ConfigError> {
     let mut providers = BTreeMap::new();
 
+    // Preflight every declaration before any provider is read or fetched, so a
+    // later blocked declaration can never allow an earlier fetch.
+    for provider in raw.values() {
+        reject_provider_dialer_chain(provider)?;
+    }
+
     for (name, provider) in raw {
         require_proxy_name(&name, "proxy provider")?;
         warn_extra(
@@ -3018,24 +3219,116 @@ fn convert_proxy_providers(
             None => HealthCheckConfig::default(),
         };
 
-        let (additional_prefix, additional_suffix, override_udp, override_warnings) =
-            match provider.override_config {
-                Some(override_config) => {
-                    let mut nested = Vec::new();
-                    warn_extra(
-                        &mut nested,
-                        &format!("proxy provider `{name}` override"),
-                        &override_config.extra,
-                    );
-                    (
-                        override_config.additional_prefix,
-                        override_config.additional_suffix,
-                        override_config.udp,
-                        nested,
-                    )
+        let (
+            additional_prefix,
+            additional_suffix,
+            override_udp,
+            override_skip_cert_verify,
+            override_hints,
+            override_warnings,
+            override_error,
+        ) = match provider.override_config {
+            Some(override_config) => {
+                // Boolean TLS verification goes through the typed converter.
+                // Only explicitly recognized active security-sensitive fields
+                // fail closed; harmless hints and unknown keys keep the legacy
+                // warning so existing profiles behave as before.
+                let mut nested = Vec::new();
+                let override_skip_cert_verify = match override_config.skip_cert_verify {
+                    None | Some(serde_yaml_ng::Value::Null) => None,
+                    Some(serde_yaml_ng::Value::Bool(flag)) => Some(flag),
+                    Some(_) => {
+                        return Err(ConfigError::Invalid(
+                                "proxy provider override skip-cert-verify must be a boolean [provider-override-invalid]"
+                                    .to_string(),
+                            ));
+                    }
+                };
+                let mut hints = Vec::new();
+                let mut security = Vec::new();
+                let mut unknown = BTreeMap::new();
+                for (field, value) in &override_config.extra {
+                    let normalized = field.replace('_', "-").to_ascii_lowercase();
+                    let active = option_is_active(value);
+                    match normalized.as_str() {
+                        "tfo" | "mptcp" | "udp-over-tcp" | "up" | "down" => {
+                            if active {
+                                hints.push(normalized);
+                            }
+                        }
+                        "ip-version" => match value
+                            .as_str()
+                            .map(str::trim)
+                            .map(str::to_ascii_lowercase)
+                            .as_deref()
+                        {
+                            Some("ipv4-prefer" | "ipv6-prefer" | "dual") => {
+                                warnings.push(
+                                    "proxy provider override ip-version preference is ignored"
+                                        .to_string(),
+                                );
+                            }
+                            _ if active => security.push(normalized),
+                            _ => {
+                                unknown.insert(field.clone(), value.clone());
+                            }
+                        },
+                        "name-cert-verify"
+                        | "interface-name"
+                        | "routing-mark"
+                        | "proxy-name"
+                        | "override-expr"
+                        | "fingerprint"
+                        | "pinned-peer-cert-sha256"
+                        | "certificate-fingerprint"
+                        | "ca"
+                        | "ca-str"
+                        | "certificate"
+                        | "client-cert"
+                        | "client-key"
+                        | "private-key"
+                        | "public-key" => {
+                            if active {
+                                security.push(normalized);
+                            } else {
+                                // Neutral value: treat as an ordinary ignored key.
+                                unknown.insert(field.clone(), value.clone());
+                            }
+                        }
+                        _ => {
+                            unknown.insert(field.clone(), value.clone());
+                        }
+                    }
                 }
-                None => (None, None, None, Vec::new()),
-            };
+                warn_extra(
+                    &mut nested,
+                    &format!("proxy provider `{name}` override"),
+                    &unknown,
+                );
+                let error = (!security.is_empty()).then(|| {
+                    ConfigError::Unsupported(format!(
+                        "proxy provider override uses unsupported security fields: {} [provider-override-unsupported]",
+                        security.join(", ")
+                    ))
+                });
+                (
+                    override_config.additional_prefix,
+                    override_config.additional_suffix,
+                    override_config.udp,
+                    override_skip_cert_verify,
+                    hints,
+                    nested,
+                    error,
+                )
+            }
+            None => (None, None, None, None, Vec::new(), Vec::new(), None),
+        };
+        if let Some(error) = override_error {
+            return Err(error);
+        }
+        for hint in override_hints {
+            warnings.push(format!("proxy provider override hint `{hint}` is ignored"));
+        }
         warnings.extend(override_warnings);
         let override_bytes = additional_prefix.as_deref().map_or(0, str::len)
             + additional_suffix.as_deref().map_or(0, str::len);
@@ -3158,6 +3451,11 @@ fn convert_proxy_providers(
             }
 
             proxy.name = final_name.clone();
+            if let Some(skip) = override_skip_cert_verify {
+                // Explicit true or false replaces the node value; pins and
+                // REALITY are still enforced by the typed converter.
+                proxy.skip_cert_verify = Some(skip);
+            }
             if let Some(udp) = override_udp {
                 proxy.udp = Some(udp);
             }
@@ -5531,6 +5829,388 @@ rules: ['MATCH,tr']
                 .iter()
                 .any(|warning| warning.contains("skip-cert-verify"))
         );
+    }
+
+    #[test]
+    fn provider_override_skip_cert_verify_is_typed_and_reversible() {
+        let directory = tempfile::tempdir().expect("temp");
+        std::fs::write(
+            directory.path().join("nodes.yaml"),
+            "proxies:\n  - {name: west, type: trojan, server: 192.0.2.1, port: 443, password: fixture, sni: example.invalid}\n  - {name: pinned, type: trojan, server: 192.0.2.2, port: 443, password: fixture, sni: example.invalid, skip-cert-verify: true}\n",
+        )
+        .expect("write nodes");
+        for (value, expected) in [("true", true), ("false", false)] {
+            let config = format!(
+                "mixed-port: 7890\nproxy-providers:\n  p: {{type: file, path: nodes.yaml, override: {{skip-cert-verify: {value}}}}}\nproxy-groups:\n  - {{name: all, type: select, use: [p]}}\nrules: ['MATCH,all']\n"
+            );
+            let result = parse_at(&config, Some(directory.path())).expect("parse");
+            match result.config.resolve_outbound("west") {
+                Some(Outbound::Trojan(settings)) => assert_eq!(settings.skip_cert_verify, expected),
+                other => panic!("expected trojan, got {other:?}"),
+            }
+            match result.config.resolve_outbound("pinned") {
+                Some(Outbound::Trojan(settings)) => assert_eq!(settings.skip_cert_verify, expected),
+                other => panic!("expected trojan, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn provider_override_security_fields_fail_closed_and_hints_warn() {
+        let directory = tempfile::tempdir().expect("temp");
+        std::fs::write(
+            directory.path().join("nodes.yaml"),
+            "proxies:\n  - {name: west, type: trojan, server: 192.0.2.1, port: 443, password: fixture, sni: example.invalid}\n",
+        )
+        .expect("write nodes");
+        let rejected = "mixed-port: 7890\nproxy-providers:\n  p: {type: file, path: nodes.yaml, override: {name-cert-verify: true}}\nproxy-groups:\n  - {name: all, type: select, use: [p]}\nrules: ['MATCH,all']\n";
+        let error = parse_at(rejected, Some(directory.path())).expect_err("must fail closed");
+        assert!(
+            format!("{error}").contains("[provider-override-unsupported]"),
+            "{error}"
+        );
+        let hinted = "mixed-port: 7890\nproxy-providers:\n  p: {type: file, path: nodes.yaml, override: {tfo: true}}\nproxy-groups:\n  - {name: all, type: select, use: [p]}\nrules: ['MATCH,all']\n";
+        let result = parse_at(hinted, Some(directory.path())).expect("hint tolerated");
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("override hint `tfo`"))
+        );
+    }
+
+    #[test]
+    fn proxy_security_options_skip_the_node_without_echoing_values() {
+        for (field, value) in [
+            ("dialer-proxy", "upstream"),
+            ("interface-name", "wan0"),
+            ("routing-mark", "1234"),
+            ("name-cert-verify", "true"),
+            ("encryption", "mlkem768x25519plus"),
+            (
+                "fingerprint",
+                "abababababababababababababababababababababababababababababababababab",
+            ),
+        ] {
+            // Unreferenced: the node is dropped with the usual aggregate warning.
+            let unused = format!(
+                "mixed-port: 7890\nproxies:\n  - name: tr\n    type: trojan\n    server: 192.0.2.1\n    port: 443\n    password: fixture\n    sni: example.invalid\n    {field}: {value}\nrules: ['MATCH,DIRECT']\n"
+            );
+            let result = parse(&unused).unwrap_or_else(|error| panic!("{field}: {error}"));
+            let warning = result
+                .warnings
+                .iter()
+                .find(|warning| warning.contains("[proxy-unsupported-option]"))
+                .unwrap_or_else(|| panic!("{field}: missing skip warning: {:?}", result.warnings));
+            assert!(
+                warning.contains("skipped 1 proxy node(s)"),
+                "{field}: {warning}"
+            );
+            assert!(!warning.contains("192.0.2.1"), "{field}: {warning}");
+            assert!(!warning.contains(value), "{field}: {warning}");
+
+            // The dropped node is not an outbound, so it can never route and any
+            // reference to it stays unknown for the engine to reject on use.
+            assert!(
+                result.config.resolve_outbound("tr").is_none(),
+                "{field} must not route"
+            );
+        }
+        let hinted = "mixed-port: 7890\nproxies:\n  - {name: tr, type: trojan, server: 192.0.2.1, port: 443, password: fixture, sni: example.invalid, tfo: true}\nrules: ['MATCH,tr']\n";
+        assert!(parse(hinted).is_ok(), "optional hints stay non-fatal");
+    }
+
+    #[test]
+    fn provider_override_keeps_only_canonical_tls_spelling() {
+        let directory = tempfile::tempdir().expect("temp");
+        std::fs::write(
+            directory.path().join("nodes.yaml"),
+            "proxies:\n  - {name: west, type: trojan, server: 192.0.2.1, port: 443, password: fixture, sni: example.invalid}\n",
+        )
+        .expect("write nodes");
+        let base = "mixed-port: 7890\nproxy-providers:\n  p: {type: file, path: nodes.yaml, override: {%KEY%}}\nproxy-groups:\n  - {name: all, type: select, use: [p]}\nrules: ['MATCH,all']\n";
+        for insecure in [
+            "skip_cert_verify: true",
+            "allow-insecure: true",
+            "allow_insecure: true",
+        ] {
+            let config = base.replace("%KEY%", insecure);
+            let result =
+                parse_at(&config, Some(directory.path())).expect("non-canonical tolerated");
+            match result.config.resolve_outbound("west") {
+                Some(Outbound::Trojan(settings)) => assert!(
+                    !settings.skip_cert_verify,
+                    "`{insecure}` must not weaken verification"
+                ),
+                other => panic!("expected trojan, got {other:?}"),
+            }
+            assert!(
+                result
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("override has unsupported keys"))
+            );
+        }
+        for malformed in ["'sensitive-marker'", "[true]"] {
+            let config = base.replace("%KEY%", &format!("skip-cert-verify: {malformed}"));
+            let error = parse_at(&config, Some(directory.path())).expect_err("malformed");
+            let text = format!("{error}");
+            assert!(text.contains("[provider-override-invalid]"), "{text}");
+            assert!(!text.contains("sensitive-marker"), "{text}");
+        }
+    }
+
+    #[test]
+    fn provider_dialer_chain_is_refused_before_any_read() {
+        let directory = tempfile::tempdir().expect("temp");
+        // Missing file proves the refusal happens before the provider read.
+        let file = "mixed-port: 7890\nproxy-providers:\n  p: {type: file, path: missing.yaml, dialer-proxy: upstream}\nproxy-groups:\n  - {name: all, type: select, use: [p]}\nrules: ['MATCH,all']\n";
+        let error = parse_at(file, Some(directory.path())).expect_err("file chain");
+        assert!(
+            format!("{error}").contains("[provider-dialer-proxy]"),
+            "{error}"
+        );
+        let http = "mixed-port: 7890\nproxy-providers:\n  p: {type: http, url: 'http://192.0.2.1/s.yaml', dialer-proxy: upstream}\nproxy-groups:\n  - {name: all, type: select, use: [p]}\nrules: ['MATCH,all']\n";
+        let error = parse(http).expect_err("http chain");
+        assert!(
+            format!("{error}").contains("[provider-dialer-proxy]"),
+            "{error}"
+        );
+        let inline = "mixed-port: 7890\nproxy-providers:\n  p:\n    type: inline\n    dialer-proxy: upstream\n    payload:\n      - {name: west, type: trojan, server: 192.0.2.1, port: 443, password: fixture, sni: example.invalid}\nproxy-groups:\n  - {name: all, type: select, use: [p]}\nrules: ['MATCH,all']\n";
+        let error = parse(inline).expect_err("inline chain");
+        assert!(
+            format!("{error}").contains("[provider-dialer-proxy]"),
+            "{error}"
+        );
+        // Explicit empty override clears the chain, matching the reference order.
+        let cleared = "mixed-port: 7890\nproxy-providers:\n  p: {type: inline, dialer-proxy: '', payload: [{name: west, type: trojan, server: 192.0.2.1, port: 443, password: fixture, sni: example.invalid}]}\nproxy-groups:\n  - {name: all, type: select, use: [p]}\nrules: ['MATCH,all']\n";
+        assert!(parse(cleared).is_ok(), "neutral provider chain is honored");
+        let cleared_by_override = "mixed-port: 7890\nproxy-providers:\n  p: {type: inline, dialer-proxy: upstream, override: {dialer-proxy: ''}, payload: [{name: west, type: trojan, server: 192.0.2.1, port: 443, password: fixture, sni: example.invalid}]}\nproxy-groups:\n  - {name: all, type: select, use: [p]}\nrules: ['MATCH,all']\n";
+        assert!(
+            parse(cleared_by_override).is_ok(),
+            "empty override clears the chain"
+        );
+    }
+
+    #[test]
+    fn provider_override_tls_material_fails_closed_and_inert_keys_warn() {
+        let directory = tempfile::tempdir().expect("temp");
+        std::fs::write(
+            directory.path().join("nodes.yaml"),
+            "proxies:\n  - {name: west, type: trojan, server: 192.0.2.1, port: 443, password: fixture, sni: example.invalid}\n",
+        )
+        .expect("write nodes");
+        let base = "mixed-port: 7890\nproxy-providers:\n  p: {type: file, path: nodes.yaml, override: {%KEY%}}\nproxy-groups:\n  - {name: all, type: select, use: [p]}\nrules: ['MATCH,all']\n";
+        for field in [
+            "pinned-peer-cert-sha256: abc123",
+            "certificate-fingerprint: abc123",
+            "fingerprint: abc123",
+            "certificate: cert.pem",
+            "ca: ca.pem",
+            "client-cert: cert.pem",
+            "client-key: key.pem",
+            "private-key: key.pem",
+            "public-key: key.pem",
+        ] {
+            let error =
+                parse_at(&base.replace("%KEY%", field), Some(directory.path())).expect_err(field);
+            let text = format!("{error}");
+            assert!(
+                text.contains("[provider-override-unsupported]"),
+                "{field}: {text}"
+            );
+            assert!(!text.contains("abc123"), "{field}: {text}");
+            assert!(!text.contains("pem"), "{field}: {text}");
+        }
+        let inert = parse_at(
+            &base.replace("%KEY%", "unknown-inert: 1"),
+            Some(directory.path()),
+        )
+        .expect("inert key warns");
+        assert!(
+            inert
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("override has unsupported keys: unknown-inert"))
+        );
+    }
+
+    #[test]
+    fn provider_chain_clear_requires_the_canonical_empty_string() {
+        let config = |chain: &str, override_clause: &str| {
+            format!(
+                "mixed-port: 7890\nproxy-providers:\n  p: {{type: inline, dialer-proxy: {chain}, override: {override_clause}, payload: [{{name: west, type: trojan, server: 192.0.2.1, port: 443, password: fixture, sni: example.invalid}}]}}\nproxy-groups:\n  - {{name: all, type: select, use: [p]}}\nrules: ['MATCH,all']\n"
+            )
+        };
+        for (chain, clause) in [("''", "{}"), ("up", "{dialer-proxy: ''}")] {
+            assert!(parse(&config(chain, clause)).is_ok(), "{chain}/{clause}");
+        }
+        // Standalone nonempty underscore spellings are chain requirements too.
+        for underscore in [
+            "{dialer_proxy: hop}",
+            "{dialer_proxy: ' '}",
+            "{dialer_proxy: true}",
+        ] {
+            let error = parse(&config("''", underscore)).expect_err("override underscore");
+            assert!(
+                format!("{error}").contains("[provider-dialer-proxy]"),
+                "{underscore}: {error}"
+            );
+        }
+        let provider_underscore = "mixed-port: 7890\nproxy-providers:\n  p: {type: inline, dialer_proxy: hop, payload: [{name: west, type: trojan, server: 192.0.2.1, port: 443, password: fixture, sni: example.invalid}]}\nproxy-groups:\n  - {name: all, type: select, use: [p]}\nrules: ['MATCH,all']\n";
+        let error = parse(provider_underscore).expect_err("provider underscore");
+        assert!(
+            format!("{error}").contains("[provider-dialer-proxy]"),
+            "{error}"
+        );
+        // An empty underscore value stays harmless and never clears a chain.
+        let empty_underscore = "mixed-port: 7890\nproxy-providers:\n  p: {type: inline, dialer_proxy: '', override: {dialer_proxy: ''}, payload: [{name: west, type: trojan, server: 192.0.2.1, port: 443, password: fixture, sni: example.invalid}]}\nproxy-groups:\n  - {name: all, type: select, use: [p]}\nrules: ['MATCH,all']\n";
+        assert!(parse(empty_underscore).is_ok(), "empty underscore is inert");
+        for (chain, clause) in [
+            ("up", "{}"),
+            ("' '", "{}"),
+            ("true", "{}"),
+            ("up", "{dialer-proxy: false}"),
+            ("up", "{dialer-proxy: 0}"),
+            ("up", "{dialer-proxy: []}"),
+            ("up", "{dialer-proxy: {}}"),
+            ("up", "{dialer-proxy: ' '}"),
+            ("up", "{dialer_proxy: ''}"),
+            // A canonical clear must never mask a malformed base value.
+            ("false", "{dialer-proxy: ''}"),
+            ("0", "{dialer-proxy: ''}"),
+            ("[marker]", "{dialer-proxy: ''}"),
+            ("{nested: true}", "{dialer-proxy: ''}"),
+            ("' '", "{dialer-proxy: ''}"),
+            // Nor a nonempty underscore spelling at either level.
+            ("up", "{dialer_proxy: hop, dialer-proxy: ''}"),
+            ("{dialer_proxy: hop}", "{dialer-proxy: ''}"),
+        ] {
+            let error = parse(&config(chain, clause)).expect_err("chain must be refused");
+            assert!(
+                format!("{error}").contains("[provider-dialer-proxy]"),
+                "{chain}/{clause}: {error}"
+            );
+        }
+        // Preflight across declarations: a later blocked provider must not allow
+        // an earlier fetch.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("addr").port();
+        let ordered = format!(
+            "mixed-port: 7890\nproxy-providers:\n  first: {{type: http, url: 'http://127.0.0.1:{port}/a.yaml'}}\n  second: {{type: inline, dialer-proxy: upstream, payload: []}}\nproxy-groups:\n  - {{name: all, type: select, use: [first, second]}}\nrules: ['MATCH,all']\n"
+        );
+        let error = parse(&ordered).expect_err("preflight");
+        assert!(
+            format!("{error}").contains("[provider-dialer-proxy]"),
+            "{error}"
+        );
+        assert!(
+            listener.accept().is_err(),
+            "no provider fetch may happen before the preflight decision"
+        );
+    }
+
+    #[test]
+    fn provider_override_ip_version_preferences_warn_and_hard_values_fail() {
+        let directory = tempfile::tempdir().expect("temp");
+        std::fs::write(
+            directory.path().join("nodes.yaml"),
+            "proxies:\n  - {name: west, type: trojan, server: 192.0.2.1, port: 443, password: fixture, sni: example.invalid}\n",
+        )
+        .expect("write nodes");
+        for preference in ["ipv4-prefer", "ipv6-prefer", "dual"] {
+            let config = format!(
+                "mixed-port: 7890\nproxy-providers:\n  p: {{type: file, path: nodes.yaml, override: {{ip-version: {preference}}}}}\nproxy-groups:\n  - {{name: all, type: select, use: [p]}}\nrules: ['MATCH,all']\n"
+            );
+            let result = parse_at(&config, Some(directory.path())).expect("preference tolerated");
+            assert!(
+                result
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("ip-version preference is ignored"))
+            );
+        }
+        for hard in ["ipv4", "ipv6"] {
+            let config = format!(
+                "mixed-port: 7890\nproxy-providers:\n  p: {{type: file, path: nodes.yaml, override: {{ip-version: {hard}}}}}\nproxy-groups:\n  - {{name: all, type: select, use: [p]}}\nrules: ['MATCH,all']\n"
+            );
+            let error = parse_at(&config, Some(directory.path())).expect_err("hard family");
+            assert!(format!("{error}").contains("[provider-override-unsupported]"));
+        }
+    }
+
+    #[test]
+    fn provider_override_neutral_values_warn_and_active_security_fails() {
+        let directory = tempfile::tempdir().expect("temp");
+        std::fs::write(
+            directory.path().join("nodes.yaml"),
+            "proxies:\n  - {name: west, type: trojan, server: 192.0.2.1, port: 443, password: fixture, sni: example.invalid}\n",
+        )
+        .expect("write nodes");
+        let neutral = "mixed-port: 7890\nproxy-providers:\n  p: {type: file, path: nodes.yaml, override: {interface-name: '', routing-mark: 0, unsupported-flag: 1}}\nproxy-groups:\n  - {name: all, type: select, use: [p]}\nrules: ['MATCH,all']\n";
+        let result = parse_at(neutral, Some(directory.path())).expect("neutral values tolerated");
+        assert!(result.warnings.iter().any(|warning| {
+            warning.contains("proxy provider `p` override has unsupported keys:")
+                && warning.contains("unsupported-flag")
+        }));
+        let active = "mixed-port: 7890\nproxy-providers:\n  p: {type: file, path: nodes.yaml, override: {routing-mark: 1}}\nproxy-groups:\n  - {name: all, type: select, use: [p]}\nrules: ['MATCH,all']\n";
+        let error = parse_at(active, Some(directory.path())).expect_err("active binding");
+        assert!(format!("{error}").contains("[provider-override-unsupported]"));
+    }
+
+    #[test]
+    fn node_tls_material_and_zero_mark_are_handled_explicitly() {
+        let neutral = "mixed-port: 7890\nproxies:\n  - {name: tr, type: trojan, server: 192.0.2.1, port: 443, password: fixture, sni: example.invalid, routing-mark: 0, routing_mark: 0}\nrules: ['MATCH,tr']\n";
+        assert!(parse(neutral).is_ok(), "numeric zero mark is neutral");
+        let insecure = "mixed-port: 7890\nproxies:\n  - {name: tr, type: trojan, server: 192.0.2.1, port: 443, password: fixture, sni: example.invalid, insecure: true}\nrules: ['MATCH,tr']\n";
+        let result = parse(insecure).expect("insecure stays a warning, verification on");
+        assert!(result.config.resolve_outbound("tr").is_some());
+        for (field, value) in [
+            ("pinned-peer-cert-sha256", "abc123"),
+            ("certificate-fingerprint", "abc123"),
+            ("ca", "cafile.pem"),
+            ("client-key", "key.pem"),
+            ("private-key", "key.pem"),
+            ("encryption", "true"),
+            ("encryption", "[active]"),
+        ] {
+            let config = format!(
+                "mixed-port: 7890\nproxies:\n  - name: tr\n    type: trojan\n    server: 192.0.2.1\n    port: 443\n    password: fixture\n    sni: example.invalid\n    {field}: {value}\nrules: ['MATCH,DIRECT']\n"
+            );
+            let result = parse(&config).unwrap_or_else(|error| panic!("{field}: {error}"));
+            assert!(
+                result.config.resolve_outbound("tr").is_none(),
+                "{field} must not route"
+            );
+            assert!(
+                result
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("[proxy-unsupported-option]")),
+                "{field}: {:?}",
+                result.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn provider_override_never_weakens_a_pin() {
+        let directory = tempfile::tempdir().expect("temp");
+        let digest = "ab".repeat(32);
+        std::fs::write(
+            directory.path().join("nodes.yaml"),
+            format!("proxies:\n  - {{name: hy, type: hysteria2, server: 192.0.2.3, port: 8443, password: fixture, sni: example.invalid, fingerprint: '{digest}'}}\n"),
+        )
+        .expect("write nodes");
+        let config = "mixed-port: 7890\nproxy-providers:\n  p: {type: file, path: nodes.yaml, override: {skip-cert-verify: true}}\nproxy-groups:\n  - {name: all, type: select, use: [p]}\nrules: ['MATCH,all']\n";
+        let result = parse_at(config, Some(directory.path())).expect("parse");
+        match result.config.resolve_outbound("hy") {
+            Some(Outbound::Hysteria2(settings)) => {
+                assert!(settings.fingerprint.is_some());
+            }
+            other => panic!("expected hysteria2, got {other:?}"),
+        }
     }
 
     #[test]
