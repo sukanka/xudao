@@ -630,11 +630,10 @@ fn parse_yaml(name: &str, path: &Path, text: &str) -> Result<Vec<String>, Config
         payload: Vec<String>,
     }
 
-    let document: ProviderDocument = serde_yaml_ng::from_str(text).map_err(|error| {
+    let document: ProviderDocument = crate::yaml::load(text).map_err(|error| {
         ConfigError::Invalid(format!(
-            "rule provider `{name}` failed to parse {}{}",
-            path.display(),
-            crate::error::yaml_location(&error)
+            "rule provider `{name}` failed to parse {}: {error}",
+            path.display()
         ))
     })?;
     Ok(document.payload)

@@ -787,13 +787,12 @@ pub(crate) fn parse_with_files(
     base: Option<&Path>,
     files: &mut ProviderFiles<'_>,
 ) -> Result<(BuildResult, Vec<MihomoGroup>), ConfigError> {
-    let mut raw: MihomoConfig = serde_yaml_ng::from_str(text).map_err(|error| match overlay {
+    let mut raw: MihomoConfig = crate::yaml::load(text).map_err(|error| match overlay {
         Some(overlay) => ConfigError::Invalid(format!(
-            "failed to parse included YAML config {}{} [config-parse]",
-            overlay.include_path.display(),
-            crate::error::yaml_location(&error)
+            "failed to parse included YAML config {}: {error} [config-parse]",
+            overlay.include_path.display()
         )),
-        None => ConfigError::Yaml(error),
+        None => error.into_config_error(),
     })?;
     let mut warnings = Vec::new();
     let yaml_names = raw.proxy_groups.iter().map(|group| &group.name);
@@ -2533,10 +2532,9 @@ fn convert_proxy_providers(
             }
         };
 
-        let document: MihomoProviderDocument = serde_yaml_ng::from_str(&text).map_err(|error| {
-            let location = crate::error::yaml_location(&error);
+        let document: MihomoProviderDocument = crate::yaml::load(&text).map_err(|error| {
             ConfigError::Invalid(format!(
-                "proxy provider `{name}` failed to parse provider document{location}"
+                "proxy provider `{name}` failed to parse provider document: {error}"
             ))
         })?;
         if document.proxies.len() > MAX_PROVIDER_PROXIES {
@@ -2630,7 +2628,7 @@ pub(crate) fn replace_proxy_provider(
     config: &mut Config,
     warnings: &mut Vec<String>,
 ) -> Result<(Vec<MihomoGroup>, BTreeMap<String, AutoMemberUsage>), ConfigError> {
-    let mut raw: MihomoConfig = serde_yaml_ng::from_str(&source.text)?;
+    let mut raw: MihomoConfig = crate::yaml::load(&source.text)?;
     let definition = raw.proxy_providers.remove(name).ok_or_else(|| {
         ConfigError::Invalid(format!(
             "proxy provider `{name}` is absent from the loaded source"
