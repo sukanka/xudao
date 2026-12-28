@@ -15,8 +15,8 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use xudao_proxy::{
-    ConnectionMeta, InboundOptions, MAX_UDP_DATAGRAM, Protocols, ProxyError, Target, TargetHost,
-    TrafficHandler, UdpFlow, serve_with_options,
+    ConnectionMeta, InboundAccess, InboundAuthenticator, InboundOptions, MAX_UDP_DATAGRAM,
+    Protocols, ProxyError, Target, TargetHost, TrafficHandler, UdpFlow, serve_with_options,
 };
 
 /// A traffic handler that sends each flow's datagrams to its target and
@@ -37,43 +37,95 @@ impl TrafficHandler for EchoHandler {
     async fn handle_udp(
         &self,
         flow: UdpFlow,
-        mut packets: mpsc::Receiver<Vec<u8>>,
+        packets: mpsc::Receiver<Vec<u8>>,
         replies: mpsc::Sender<Vec<u8>>,
     ) -> xudao_proxy::Result<()> {
-        let TargetHost::Ip(ip) = flow.target.host else {
-            return Err(ProxyError::Unsupported(
-                "the test echo handler needs an IP target".to_string(),
-            ));
-        };
-        let bind: SocketAddr = match ip {
-            IpAddr::V4(_) => "0.0.0.0:0".parse().expect("ipv4 bind"),
-            IpAddr::V6(_) => "[::]:0".parse().expect("ipv6 bind"),
-        };
-        let socket = UdpSocket::bind(bind).await?;
-        socket
-            .connect(SocketAddr::new(ip, flow.target.port))
-            .await?;
-        let mut buffer = vec![0u8; MAX_UDP_DATAGRAM];
-        loop {
-            tokio::select! {
-                packet = packets.recv() => {
-                    let Some(payload) = packet else {
-                        return Ok(());
-                    };
-                    socket.send(&payload).await?;
-                }
-                result = socket.recv(&mut buffer) => {
-                    let length = result?;
-                    if replies.send(buffer[..length].to_vec()).await.is_err() {
-                        return Ok(());
-                    }
+        echo_udp(flow, packets, replies).await
+    }
+}
+
+async fn echo_udp(
+    flow: UdpFlow,
+    mut packets: mpsc::Receiver<Vec<u8>>,
+    replies: mpsc::Sender<Vec<u8>>,
+) -> xudao_proxy::Result<()> {
+    let TargetHost::Ip(ip) = flow.target.host else {
+        return Err(ProxyError::Unsupported(
+            "the test echo handler needs an IP target".to_string(),
+        ));
+    };
+    let bind: SocketAddr = match ip {
+        IpAddr::V4(_) => "0.0.0.0:0".parse().expect("ipv4 bind"),
+        IpAddr::V6(_) => "[::]:0".parse().expect("ipv6 bind"),
+    };
+    let socket = UdpSocket::bind(bind).await?;
+    socket
+        .connect(SocketAddr::new(ip, flow.target.port))
+        .await?;
+    let mut buffer = vec![0u8; MAX_UDP_DATAGRAM];
+    loop {
+        tokio::select! {
+            packet = packets.recv() => {
+                let Some(payload) = packet else {
+                    return Ok(());
+                };
+                socket.send(&payload).await?;
+            }
+            result = socket.recv(&mut buffer) => {
+                let length = result?;
+                if replies.send(buffer[..length].to_vec()).await.is_err() {
+                    return Ok(());
                 }
             }
         }
     }
 }
 
+struct TestAuthenticator;
+
+impl InboundAuthenticator for TestAuthenticator {
+    fn verify(&self, user: &[u8], password: &[u8]) -> bool {
+        user == b"u" && password == b"p"
+    }
+}
+
+struct ProtectedEchoHandler;
+
+#[async_trait]
+impl TrafficHandler for ProtectedEchoHandler {
+    fn inbound_access(&self, _inbound: &str, _source: IpAddr) -> InboundAccess {
+        InboundAccess::Authenticate(Arc::new(TestAuthenticator))
+    }
+
+    async fn handle_tcp(
+        &self,
+        _target: Target,
+        _stream: xudao_proxy::BoxedPeekableStream,
+        _meta: ConnectionMeta,
+    ) -> xudao_proxy::Result<()> {
+        Ok(())
+    }
+
+    async fn handle_udp(
+        &self,
+        flow: UdpFlow,
+        packets: mpsc::Receiver<Vec<u8>>,
+        replies: mpsc::Sender<Vec<u8>>,
+    ) -> xudao_proxy::Result<()> {
+        echo_udp(flow, packets, replies).await
+    }
+}
+
 async fn spawn_inbound(protocols: Protocols, with_udp: bool, idle: Duration) -> SocketAddr {
+    spawn_inbound_with(protocols, with_udp, idle, Arc::new(EchoHandler)).await
+}
+
+async fn spawn_inbound_with(
+    protocols: Protocols,
+    with_udp: bool,
+    idle: Duration,
+    handler: Arc<dyn TrafficHandler>,
+) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind tcp");
     let address = listener.local_addr().expect("tcp address");
     let udp = if with_udp {
@@ -81,7 +133,6 @@ async fn spawn_inbound(protocols: Protocols, with_udp: bool, idle: Duration) -> 
     } else {
         None
     };
-    let handler: Arc<dyn TrafficHandler> = Arc::new(EchoHandler);
     tokio::spawn(async move {
         let _ = serve_with_options(
             listener,
@@ -400,6 +451,243 @@ async fn idle_association_closes_the_control_connection() {
             read.expect("control read"),
             0,
             "the control connection must close after the idle timeout"
+        );
+    })
+    .await
+    .expect("test timed out");
+}
+
+async fn socks_auth_greeting(control: &mut TcpStream) {
+    control
+        .write_all(&[0x05, 0x01, 0x02])
+        .await
+        .expect("SOCKS auth greeting");
+    let mut reply = [0u8; 2];
+    control
+        .read_exact(&mut reply)
+        .await
+        .expect("SOCKS method reply");
+    assert_eq!(reply, [0x05, 0x02]);
+    control
+        .write_all(&[0x01, 0x01, b'u', 0x01, b'p'])
+        .await
+        .expect("SOCKS credentials");
+    let mut reply = [0u8; 2];
+    control
+        .read_exact(&mut reply)
+        .await
+        .expect("SOCKS auth reply");
+    assert_eq!(reply, [0x01, 0x00]);
+}
+
+#[tokio::test]
+async fn protected_portless_association_pins_the_first_client_endpoint() {
+    timeout(Duration::from_secs(10), async {
+        let inbound = spawn_inbound_with(
+            Protocols {
+                socks: true,
+                http: false,
+            },
+            true,
+            Duration::from_secs(60),
+            Arc::new(ProtectedEchoHandler),
+        )
+        .await;
+        let mut control = TcpStream::connect(inbound).await.expect("control connect");
+        socks_auth_greeting(&mut control).await;
+        let relay = udp_associate(&mut control).await;
+        let target = udp_echo().await;
+
+        let first = UdpSocket::bind("127.0.0.1:0").await.expect("first bind");
+        let second = UdpSocket::bind("127.0.0.1:0").await.expect("second bind");
+        assert_ne!(
+            first.local_addr().expect("first address"),
+            second.local_addr().expect("second address")
+        );
+
+        assert_eq!(
+            roundtrip(&first, relay, target, b"first").await,
+            b"first",
+            "the first client endpoint must be admitted"
+        );
+
+        // Same /32, different source port: the protected association must not
+        // accept a second endpoint.
+        second
+            .send_to(&datagram(target, b"cross-port"), relay)
+            .await
+            .expect("send cross-port datagram");
+        let mut buffer = vec![0u8; MAX_UDP_DATAGRAM];
+        let unexpected = timeout(Duration::from_millis(300), second.recv_from(&mut buffer)).await;
+        assert!(
+            unexpected.is_err(),
+            "a protected port-less association must drop other client ports"
+        );
+
+        assert_eq!(
+            roundtrip(&first, relay, target, b"still pinned").await,
+            b"still pinned",
+            "the pinned endpoint must keep working"
+        );
+        drop(control);
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn protected_portless_malformed_first_does_not_claim_the_endpoint() {
+    timeout(Duration::from_secs(10), async {
+        let inbound = spawn_inbound_with(
+            Protocols {
+                socks: true,
+                http: false,
+            },
+            true,
+            Duration::from_secs(60),
+            Arc::new(ProtectedEchoHandler),
+        )
+        .await;
+        let mut control = TcpStream::connect(inbound).await.expect("control connect");
+        socks_auth_greeting(&mut control).await;
+        let relay = udp_associate(&mut control).await;
+        let target = udp_echo().await;
+
+        let rejected = UdpSocket::bind("127.0.0.1:0").await.expect("rejected bind");
+        let legitimate = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("legitimate bind");
+
+        // Malformed (fragmented) datagram must not claim the endpoint.
+        let mut malformed = datagram(target, b"malformed");
+        malformed[2] = 0x01;
+        rejected
+            .send_to(&malformed, relay)
+            .await
+            .expect("send malformed");
+        let mut buffer = vec![0u8; MAX_UDP_DATAGRAM];
+        assert!(
+            timeout(Duration::from_millis(300), rejected.recv_from(&mut buffer))
+                .await
+                .is_err(),
+            "malformed datagrams must not be answered"
+        );
+
+        // The first valid admitted endpoint is a different client port.
+        assert_eq!(
+            roundtrip(&legitimate, relay, target, b"legitimate").await,
+            b"legitimate"
+        );
+
+        // The port that sent malformed traffic must not inherit the pin.
+        rejected
+            .send_to(&datagram(target, b"rejected"), relay)
+            .await
+            .expect("send rejected datagram");
+        assert!(
+            timeout(Duration::from_millis(300), rejected.recv_from(&mut buffer))
+                .await
+                .is_err(),
+            "another source port must not be admitted after the pin"
+        );
+        drop(control);
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn protected_portless_pin_survives_a_second_portless_control() {
+    timeout(Duration::from_secs(10), async {
+        let inbound = spawn_inbound_with(
+            Protocols {
+                socks: true,
+                http: false,
+            },
+            true,
+            Duration::from_secs(60),
+            Arc::new(ProtectedEchoHandler),
+        )
+        .await;
+        let mut first_control = TcpStream::connect(inbound).await.expect("first control");
+        socks_auth_greeting(&mut first_control).await;
+        let relay = udp_associate(&mut first_control).await;
+        let target = udp_echo().await;
+
+        let first = UdpSocket::bind("127.0.0.1:0").await.expect("first bind");
+        assert_eq!(roundtrip(&first, relay, target, b"first").await, b"first");
+
+        // A second protected port-less control shares the IP and must not
+        // displace the already promoted exact registration.
+        let mut second_control = TcpStream::connect(inbound).await.expect("second control");
+        socks_auth_greeting(&mut second_control).await;
+        let second_relay = udp_associate(&mut second_control).await;
+        let second = UdpSocket::bind("127.0.0.1:0").await.expect("second bind");
+        assert_eq!(
+            roundtrip(&second, second_relay, target, b"second").await,
+            b"second"
+        );
+        assert_eq!(
+            roundtrip(&first, relay, target, b"still first").await,
+            b"still first"
+        );
+
+        // A third port on the shared IP matches neither exact registration.
+        let other = UdpSocket::bind("127.0.0.1:0").await.expect("other bind");
+        other
+            .send_to(&datagram(target, b"other"), relay)
+            .await
+            .expect("send other datagram");
+        let mut buffer = vec![0u8; MAX_UDP_DATAGRAM];
+        assert!(
+            timeout(Duration::from_millis(300), other.recv_from(&mut buffer))
+                .await
+                .is_err(),
+            "an unrelated source port must not be admitted"
+        );
+        drop(first_control);
+        drop(second_control);
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn protected_portless_malformed_traffic_does_not_extend_idle() {
+    timeout(Duration::from_secs(10), async {
+        let inbound = spawn_inbound_with(
+            Protocols {
+                socks: true,
+                http: false,
+            },
+            true,
+            Duration::from_millis(500),
+            Arc::new(ProtectedEchoHandler),
+        )
+        .await;
+        let mut control = TcpStream::connect(inbound).await.expect("control connect");
+        socks_auth_greeting(&mut control).await;
+        let relay = udp_associate(&mut control).await;
+        let target = udp_echo().await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.expect("client bind");
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let mut malformed = datagram(target, b"malformed");
+        malformed[2] = 0x01;
+        client
+            .send_to(&malformed, relay)
+            .await
+            .expect("send malformed");
+
+        // Without the malformed reset the association closes at ~500 ms; a
+        // reset would keep it open until ~750 ms.
+        let mut byte = [0u8; 1];
+        let read = timeout(Duration::from_millis(650), control.read(&mut byte)).await;
+        assert_eq!(
+            read.expect("association should have expired")
+                .expect("read"),
+            0,
+            "the control connection must close on the original deadline"
         );
     })
     .await

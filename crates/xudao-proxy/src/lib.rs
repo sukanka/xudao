@@ -59,6 +59,7 @@ pub use ws::WsOptions;
 pub use xudao_common::http_transport::{
     GrpcOptions, H2Options, Http2Options, HttpCamouflageOptions,
 };
+pub use xudao_common::inbound::{InboundAccess, InboundAuthenticator};
 pub use xudao_common::vless::{ClientFingerprint, VlessTlsProfile, VlessUdpMode};
 
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}

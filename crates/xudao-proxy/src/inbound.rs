@@ -15,6 +15,9 @@ use crate::http;
 use crate::socks5_udp::{Registration, Relay, RelayHandle};
 use crate::target::{Target, TargetHost};
 use crate::udp::{UDP_IDLE_TIMEOUT, UdpFlow};
+use xudao_common::inbound::{InboundAccess, InboundAuthenticator};
+
+mod secure_http;
 
 #[cfg(test)]
 mod tests;
@@ -111,6 +114,15 @@ pub trait TrafficHandler: Send + Sync {
     /// retain their existing admission and handshake behavior by default.
     fn tcp_admission(&self) -> Option<Arc<TcpAdmission>> {
         None
+    }
+
+    /// Decide whether a newly accepted connection may proceed.
+    ///
+    /// The engine evaluates its current snapshot (LAN CIDRs, skip-auth
+    /// prefixes) and returns the decision. The default keeps the zero-cost
+    /// no-policy path for existing handlers.
+    fn inbound_access(&self, _inbound: &str, _source: IpAddr) -> InboundAccess {
+        InboundAccess::Allow
     }
 
     /// Handle one terminated TCP stream.
@@ -349,12 +361,38 @@ async fn handle_connection(
     options: InboundOptions,
     deadline: Option<(Arc<TcpAdmission>, Instant)>,
 ) -> Result<()> {
-    let handshake = handshake(&mut stream, protocols, relay, meta.source.ip());
+    let (auth, exempt) =
+        match handler.inbound_access(&meta.inbound, meta.source.ip().to_canonical()) {
+            InboundAccess::Allow => (None, false),
+            InboundAccess::Exempt => (None, true),
+            // A denial is a routing decision, not a transport fault: close
+            // before reading or parsing any client bytes.
+            InboundAccess::Deny => return Ok(()),
+            InboundAccess::Authenticate(auth) => (Some(auth), true),
+        };
+    let handshake = handshake(
+        &mut stream,
+        protocols,
+        relay,
+        meta.source.ip(),
+        auth.as_deref(),
+        exempt,
+    );
     match complete_handshake(handshake, deadline).await? {
         Request::Closed => Ok(()),
         Request::Connect(target, inbound_type) => {
             handler
                 .handle_tcp_with_inbound_type(target, Box::new(stream), meta, inbound_type)
+                .await
+        }
+        Request::ConnectPrefixed(target, inbound_type, prefix, body_length) => {
+            let stream: BoxedPeekableStream = Box::new(secure_http::PrefixedStream::new(
+                stream,
+                prefix,
+                body_length,
+            ));
+            handler
+                .handle_tcp_with_inbound_type(target, stream, meta, inbound_type)
                 .await
         }
         Request::UdpAssociate(registration) => {
@@ -368,6 +406,8 @@ async fn handle_connection(
 enum Request {
     Closed,
     Connect(Target, InboundType),
+    /// Authenticated plain HTTP: the sanitized, bounded request prefix.
+    ConnectPrefixed(Target, InboundType, Vec<u8>, usize),
     UdpAssociate(Registration),
 }
 
@@ -394,6 +434,8 @@ async fn handshake(
     protocols: Protocols,
     relay: Option<RelayHandle>,
     source: IpAddr,
+    auth: Option<&dyn InboundAuthenticator>,
+    exempt: bool,
 ) -> Result<Request> {
     let mut first = [0u8; 1];
     if stream.peek(&mut first).await? == 0 {
@@ -406,8 +448,13 @@ async fn handshake(
                 "HTTP is disabled on this inbound".to_string(),
             ));
         }
-        let (target, inbound_type) = http_handshake(stream).await?;
-        return Ok(Request::Connect(target, inbound_type));
+        let (target, inbound_type, prefix) = http_handshake(stream, auth, exempt).await?;
+        return Ok(match prefix {
+            Some((prefix, body_length)) => {
+                Request::ConnectPrefixed(target, inbound_type, prefix, body_length)
+            }
+            None => Request::Connect(target, inbound_type),
+        });
     }
 
     if !protocols.socks {
@@ -415,13 +462,14 @@ async fn handshake(
             "SOCKS is disabled on this inbound".to_string(),
         ));
     }
-    socks5_handshake(stream, relay, source).await
+    socks5_handshake(stream, relay, source, auth).await
 }
 
 async fn socks5_handshake(
     stream: &mut TcpStream,
     relay: Option<RelayHandle>,
     source: IpAddr,
+    auth: Option<&dyn InboundAuthenticator>,
 ) -> Result<Request> {
     let mut header = [0u8; 2];
     stream.read_exact(&mut header).await?;
@@ -440,13 +488,54 @@ async fn socks5_handshake(
     }
     let mut methods = vec![0u8; method_count];
     stream.read_exact(&mut methods).await?;
-    if !methods.contains(&0x00) {
-        let _ = stream.write_all(&[0x05, 0xff]).await;
-        return Err(ProxyError::Unsupported(
-            "SOCKS authentication is not implemented; no-auth required".to_string(),
-        ));
+    match auth {
+        // Username/password is mandatory when access control is
+        // active: never select or accept the no-auth method as a downgrade.
+        Some(authenticator) => {
+            if !methods.contains(&0x02) {
+                let _ = stream.write_all(&[0x05, 0xff]).await;
+                return Err(ProxyError::Unsupported(
+                    "SOCKS client did not offer username/password authentication".to_string(),
+                ));
+            }
+            stream.write_all(&[0x05, 0x02]).await?;
+            let mut version = [0u8; 1];
+            stream.read_exact(&mut version).await?;
+            if version[0] != 0x01 {
+                return Err(ProxyError::Protocol(
+                    "invalid SOCKS username/password version".to_string(),
+                ));
+            }
+            let mut length = [0u8; 1];
+            stream.read_exact(&mut length).await?;
+            if length[0] == 0 {
+                return Err(ProxyError::Protocol("empty SOCKS username".to_string()));
+            }
+            let mut user = vec![0u8; length[0] as usize];
+            stream.read_exact(&mut user).await?;
+            stream.read_exact(&mut length).await?;
+            if length[0] == 0 {
+                return Err(ProxyError::Protocol("empty SOCKS password".to_string()));
+            }
+            let mut password = vec![0u8; length[0] as usize];
+            stream.read_exact(&mut password).await?;
+            if authenticator.verify(&user, &password) {
+                stream.write_all(&[0x01, 0x00]).await?;
+            } else {
+                let _ = stream.write_all(&[0x01, 0x01]).await;
+                return Err(ProxyError::Rejected);
+            }
+        }
+        None => {
+            if !methods.contains(&0x00) {
+                let _ = stream.write_all(&[0x05, 0xff]).await;
+                return Err(ProxyError::Unsupported(
+                    "SOCKS authentication is not implemented; no-auth required".to_string(),
+                ));
+            }
+            stream.write_all(&[0x05, 0x00]).await?;
+        }
     }
-    stream.write_all(&[0x05, 0x00]).await?;
 
     let mut request = [0u8; 4];
     stream.read_exact(&mut request).await?;
@@ -491,7 +580,9 @@ async fn socks5_handshake(
                 ));
             };
             let local = stream.local_addr().ok();
-            let registration = relay.associate(stream, source, port, local).await?;
+            let registration = relay
+                .associate(stream, source, port, local, auth.is_some())
+                .await?;
             Ok(Request::UdpAssociate(registration))
         }
         other => {
@@ -547,7 +638,11 @@ async fn socks5_reply(stream: &mut TcpStream, code: u8) {
         .await;
 }
 
-async fn http_handshake(stream: &mut TcpStream) -> Result<(Target, InboundType)> {
+async fn http_handshake(
+    stream: &mut TcpStream,
+    auth: Option<&dyn InboundAuthenticator>,
+    exempt: bool,
+) -> Result<(Target, InboundType, Option<(Vec<u8>, usize)>)> {
     let mut head = match http::peek_head(stream, 16 * 1024, http::HEAD_TIMEOUT).await {
         Ok(head) => head,
         Err(error) => {
@@ -570,6 +665,9 @@ async fn http_handshake(stream: &mut TcpStream) -> Result<(Target, InboundType)>
         // tunnel payload queued for the relay.
         let parsed = Target::parse_authority(request.target);
         stream.read_exact(&mut head).await?;
+        if auth.is_some() {
+            secure_http::authorize_connect(stream, &head, auth).await?;
+        }
         let target = match parsed {
             Ok(target) => target,
             Err(error) => {
@@ -580,13 +678,23 @@ async fn http_handshake(stream: &mut TcpStream) -> Result<(Target, InboundType)>
         stream
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await?;
-        return Ok((target, InboundType::Https));
+        return Ok((target, InboundType::Https, None));
     }
 
-    // Absolute-form requests are valid for a proxy. Leave the head in the
-    // socket: the relay forwards it, and any body, to the origin unchanged.
+    // Absolute-form requests are valid for a proxy. Without a policy and
+    // without proxy credentials the head is forwarded exactly as before. A
+    // skip-auth request that still carries credentials is sanitized so they can
+    // never reach the origin.
+    let sanitize = auth.is_some() || exempt || secure_http::carries_credentials(&head);
     match http::parse_forward_target(request.target) {
-        Ok(target) => Ok((target, InboundType::Http)),
+        Ok(target) => {
+            let prefix = if sanitize {
+                Some(secure_http::authorize_absolute(stream, &head, auth).await?)
+            } else {
+                None
+            };
+            Ok((target, InboundType::Http, prefix))
+        }
         Err(error) => {
             http::write_status(stream, "400 Bad Request").await?;
             Err(error)

@@ -446,7 +446,7 @@ async fn udp_ack_at_deadline_and_blocked_success_reply_both_unregister() {
         let handshake = async {
             handle
                 .clone()
-                .associate(&mut control, source.ip(), 0, None)
+                .associate(&mut control, source.ip(), 0, None, false)
                 .await
                 .map(Request::UdpAssociate)
         };
@@ -542,4 +542,663 @@ async fn default_handler_keeps_unbounded_peek_and_socks_but_times_out_http_heads
     sleep(Duration::from_millis(10)).await;
     elapse(11).await;
     expect_bytes(&mut http, b"HTTP/1.1 400 Bad Request\r\n").await;
+}
+
+struct Verifier;
+
+impl InboundAuthenticator for Verifier {
+    fn verify(&self, user: &[u8], password: &[u8]) -> bool {
+        user == b"alice" && password == b"secret"
+    }
+}
+
+fn authenticated() -> InboundAccess {
+    InboundAccess::Authenticate(Arc::new(Verifier))
+}
+
+struct PolicyEcho(InboundAccess);
+
+#[async_trait]
+impl TrafficHandler for PolicyEcho {
+    fn inbound_access(&self, _inbound: &str, _source: IpAddr) -> InboundAccess {
+        self.0.clone()
+    }
+
+    async fn handle_tcp(
+        &self,
+        _target: Target,
+        stream: BoxedPeekableStream,
+        _meta: ConnectionMeta,
+    ) -> Result<()> {
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        tokio::io::copy(&mut reader, &mut writer).await?;
+        Ok(())
+    }
+}
+
+struct PolicyRecorder {
+    policy: InboundAccess,
+    captured: mpsc::UnboundedSender<Vec<u8>>,
+}
+
+#[async_trait]
+impl TrafficHandler for PolicyRecorder {
+    fn inbound_access(&self, _inbound: &str, _source: IpAddr) -> InboundAccess {
+        self.policy.clone()
+    }
+
+    async fn handle_tcp(
+        &self,
+        _target: Target,
+        mut stream: BoxedPeekableStream,
+        _meta: ConnectionMeta,
+    ) -> Result<()> {
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).await?;
+        let _ = self.captured.send(bytes);
+        Ok(())
+    }
+}
+
+fn basic_header(user: &str, password: &str) -> String {
+    use base64::Engine as _;
+    format!(
+        "Proxy-Authorization: Basic {}\r\n",
+        base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"))
+    )
+}
+
+fn content_length_lines(head: &str) -> Vec<&str> {
+    head.split("\r\n")
+        .filter(|line| {
+            line.split_once(':')
+                .is_some_and(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        })
+        .collect()
+}
+
+async fn read_response_head(stream: &mut TcpStream) -> Vec<u8> {
+    let mut head = Vec::new();
+    timeout(WAIT, async {
+        loop {
+            let mut byte = [0u8; 1];
+            stream.read_exact(&mut byte).await?;
+            head.push(byte[0]);
+            if head.ends_with(b"\r\n\r\n") {
+                return Ok::<(), std::io::Error>(());
+            }
+        }
+    })
+    .await
+    .expect("response timeout")
+    .expect("read response");
+    head
+}
+
+fn socks_connect(host: &str) -> Vec<u8> {
+    let mut request = vec![5, 1, 0, 3, host.len() as u8];
+    request.extend_from_slice(host.as_bytes());
+    request.extend_from_slice(&[0, 80]);
+    request
+}
+
+#[tokio::test]
+async fn deny_closes_before_reading_client_bytes() {
+    let (address, _task) = listen(Arc::new(PolicyEcho(InboundAccess::Deny)), false).await;
+    let client = TcpStream::connect(address).await.unwrap();
+    expect_closed(client).await;
+}
+
+#[tokio::test]
+async fn socks5_requires_rfc1929_without_downgrade() {
+    let (address, _task) = listen(Arc::new(PolicyEcho(authenticated())), false).await;
+
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client.write_all(&[5, 1, 0]).await.unwrap();
+    expect_bytes(&mut client, &[5, 0xff]).await;
+    drop(client);
+
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client.write_all(&[5, 2, 0, 2]).await.unwrap();
+    expect_bytes(&mut client, &[5, 2]).await;
+    client
+        .write_all(&[
+            1, 5, b'a', b'l', b'i', b'c', b'e', 6, b's', b'e', b'c', b'r', b'e', b't',
+        ])
+        .await
+        .unwrap();
+    expect_bytes(&mut client, &[1, 0]).await;
+    client
+        .write_all(&socks_connect("example.test"))
+        .await
+        .unwrap();
+    expect_bytes(&mut client, &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+    client.write_all(b"ping").await.unwrap();
+    expect_bytes(&mut client, b"ping").await;
+}
+
+#[tokio::test]
+async fn socks5_rejects_wrong_credentials() {
+    let (address, _task) = listen(Arc::new(PolicyEcho(authenticated())), false).await;
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client.write_all(&[5, 1, 2]).await.unwrap();
+    expect_bytes(&mut client, &[5, 2]).await;
+    client
+        .write_all(&[
+            1, 5, b'a', b'l', b'i', b'c', b'e', 5, b'w', b'r', b'o', b'n', b'g',
+        ])
+        .await
+        .unwrap();
+    expect_bytes(&mut client, &[1, 1]).await;
+    expect_closed(client).await;
+}
+
+#[tokio::test]
+async fn authenticated_udp_associate_needs_auth_and_a_bound_udp_listener() {
+    let (address, _task) = listen(Arc::new(PolicyEcho(authenticated())), false).await;
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client.write_all(&[5, 1, 2]).await.unwrap();
+    expect_bytes(&mut client, &[5, 2]).await;
+    client
+        .write_all(&[
+            1, 5, b'a', b'l', b'i', b'c', b'e', 6, b's', b'e', b'c', b'r', b'e', b't',
+        ])
+        .await
+        .unwrap();
+    expect_bytes(&mut client, &[1, 0]).await;
+    client.write_all(UDP_ASSOCIATE).await.unwrap();
+    expect_bytes(&mut client, &[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+    expect_closed(client).await;
+}
+
+#[tokio::test]
+async fn http_connect_requires_basic_credentials() {
+    let (address, _task) = listen(Arc::new(PolicyEcho(authenticated())), false).await;
+
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client.write_all(CONNECT).await.unwrap();
+    let head = read_response_head(&mut client).await;
+    assert!(head.starts_with(b"HTTP/1.1 407 "), "{head:?}");
+    expect_closed(client).await;
+
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "CONNECT example.test:443 HTTP/1.1\r\n{}\r\n",
+                basic_header("alice", "wrong")
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let head = read_response_head(&mut client).await;
+    assert!(head.starts_with(b"HTTP/1.1 403 "), "{head:?}");
+    drop(client);
+
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "CONNECT example.test:443 HTTP/1.1\r\n{}\r\n",
+                basic_header("alice", "secret")
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    expect_bytes(&mut client, ESTABLISHED).await;
+    client.write_all(b"ping").await.unwrap();
+    expect_bytes(&mut client, b"ping").await;
+}
+
+#[tokio::test]
+async fn authenticated_absolute_form_is_sanitized_and_bounded() {
+    let (sender, mut captured) = mpsc::unbounded_channel();
+    let (address, _task) = listen(
+        Arc::new(PolicyRecorder {
+            policy: authenticated(),
+            captured: sender,
+        }),
+        false,
+    )
+    .await;
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "GET http://origin.test/path HTTP/1.1\r\nHost: origin.test\r\n\
+                 Connection: keep-alive, X-Hop\r\nX-Hop: secret-hop\r\n\
+                 {}Content-Length: 3\r\n\r\nabc",
+                basic_header("alice", "secret")
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    // A pipelined request after the declared body must never be forwarded.
+    client
+        .write_all(b"GET /evil HTTP/1.1\r\nHost: origin.test\r\n\r\n")
+        .await
+        .unwrap();
+    let bytes = timeout(WAIT, captured.recv())
+        .await
+        .expect("capture timeout")
+        .expect("capture");
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(
+        text.starts_with("GET http://origin.test/path HTTP/1.1\r\n"),
+        "{text:?}"
+    );
+    assert!(
+        !text.to_ascii_lowercase().contains("proxy-authorization"),
+        "{text:?}"
+    );
+    assert!(text.contains("Connection: close\r\n"), "{text:?}");
+    assert!(text.ends_with("\r\n\r\nabc"), "{text:?}");
+    assert!(!text.contains("evil"), "{text:?}");
+    assert!(!text.contains("secret-hop"), "{text:?}");
+    assert!(!text.contains("X-Hop"), "{text:?}");
+    assert_eq!(content_length_lines(&text), ["Content-Length: 3"]);
+}
+
+#[tokio::test]
+async fn skip_auth_absolute_form_still_strips_credentials() {
+    let (sender, mut captured) = mpsc::unbounded_channel();
+    let (address, _task) = listen(
+        Arc::new(PolicyRecorder {
+            policy: InboundAccess::Allow,
+            captured: sender,
+        }),
+        false,
+    )
+    .await;
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "GET http://origin.test/path HTTP/1.1\r\nHost: origin.test\r\n{}\r\n",
+                basic_header("alice", "secret")
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let bytes = timeout(WAIT, captured.recv())
+        .await
+        .expect("capture timeout")
+        .expect("capture");
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(
+        !text.to_ascii_lowercase().contains("proxy-authorization"),
+        "{text:?}"
+    );
+    assert!(text.ends_with("Connection: close\r\n\r\n"), "{text:?}");
+}
+
+#[tokio::test]
+async fn exempt_absolute_form_sanitizes_one_request_without_credentials() {
+    let (sender, mut captured) = mpsc::unbounded_channel();
+    let (address, _task) = listen(
+        Arc::new(PolicyRecorder {
+            policy: InboundAccess::Exempt,
+            captured: sender,
+        }),
+        false,
+    )
+    .await;
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client
+        .write_all(
+            b"GET http://origin.test/first HTTP/1.1\r\nHost: origin.test\r\n\r\n\
+              GET http://origin.test/second HTTP/1.1\r\n\
+              Proxy-Authorization: Basic YWxpY2U6c2VjcmV0\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let bytes = timeout(WAIT, captured.recv())
+        .await
+        .expect("capture timeout")
+        .expect("capture");
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(
+        text.starts_with("GET http://origin.test/first HTTP/1.1\r\n"),
+        "{text:?}"
+    );
+    assert!(!text.contains("second"), "{text:?}");
+    assert!(
+        !text.to_ascii_lowercase().contains("proxy-authorization"),
+        "{text:?}"
+    );
+    assert!(text.ends_with("Connection: close\r\n\r\n"), "{text:?}");
+}
+
+#[tokio::test]
+async fn authenticated_absolute_form_rejects_transfer_encoding() {
+    let (address, _task) = listen(Arc::new(PolicyEcho(authenticated())), false).await;
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "POST http://origin.test/path HTTP/1.1\r\nHost: origin.test\r\n{}Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+                basic_header("alice", "secret")
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let head = read_response_head(&mut client).await;
+    assert!(head.starts_with(b"HTTP/1.1 400 "), "{head:?}");
+}
+
+#[tokio::test]
+async fn unauthenticated_absolute_form_keeps_previous_passthrough() {
+    let (sender, mut captured) = mpsc::unbounded_channel();
+    let (address, _task) = listen(
+        Arc::new(PolicyRecorder {
+            policy: InboundAccess::Allow,
+            captured: sender,
+        }),
+        false,
+    )
+    .await;
+    let request = b"GET http://origin.test/path HTTP/1.1\r\nHost: origin.test\r\n\r\n";
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client.write_all(request).await.unwrap();
+    client.shutdown().await.unwrap();
+    let bytes = timeout(WAIT, captured.recv())
+        .await
+        .expect("capture timeout")
+        .expect("capture");
+    assert_eq!(bytes, request);
+}
+
+#[tokio::test]
+async fn authenticated_absolute_form_rejects_malformed_request_line() {
+    let (address, _task) = listen(Arc::new(PolicyEcho(authenticated())), false).await;
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "GET  http://origin.test/path HTTP/1.1\r\nHost: origin.test\r\n{}\r\n",
+                basic_header("alice", "secret")
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let head = read_response_head(&mut client).await;
+    assert!(head.starts_with(b"HTTP/1.1 400 "), "{head:?}");
+}
+
+#[tokio::test]
+async fn authenticated_absolute_form_rejects_bad_credentials() {
+    let (address, _task) = listen(Arc::new(PolicyEcho(authenticated())), false).await;
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "GET http://origin.test/path HTTP/1.1\r\nHost: origin.test\r\n{}\r\n",
+                basic_header("alice", "wrong")
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let head = read_response_head(&mut client).await;
+    assert!(head.starts_with(b"HTTP/1.1 403 "), "{head:?}");
+}
+
+struct PeekRecorder {
+    captured: mpsc::UnboundedSender<Vec<u8>>,
+    peeked: mpsc::UnboundedSender<Vec<u8>>,
+}
+
+#[async_trait]
+impl TrafficHandler for PeekRecorder {
+    fn inbound_access(&self, _inbound: &str, _source: IpAddr) -> InboundAccess {
+        authenticated()
+    }
+
+    async fn handle_tcp(
+        &self,
+        _target: Target,
+        mut stream: BoxedPeekableStream,
+        _meta: ConnectionMeta,
+    ) -> Result<()> {
+        let mut buffer = vec![0u8; 16 * 1024];
+        let length =
+            std::future::poll_fn(|cx| std::pin::Pin::new(&mut *stream).poll_peek(cx, &mut buffer))
+                .await?;
+        let _ = self.peeked.send(buffer[..length].to_vec());
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).await?;
+        let _ = self.captured.send(bytes);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn authenticated_absolute_form_rejects_expect_before_body() {
+    let (address, _task) = listen(Arc::new(PolicyEcho(authenticated())), false).await;
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "POST http://origin.test/upload HTTP/1.1\r\nHost: origin.test\r\n\
+                 Expect: 100-continue\r\nContent-Length: 5\r\n{}\r\n",
+                basic_header("alice", "secret")
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let head = read_response_head(&mut client).await;
+    assert!(head.starts_with(b"HTTP/1.1 417 "), "{head:?}");
+    expect_closed(client).await;
+}
+
+#[tokio::test]
+async fn authenticated_absolute_form_rejects_oversized_body_before_reading_it() {
+    let (address, _task) = listen(Arc::new(PolicyEcho(authenticated())), false).await;
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "POST http://origin.test/upload HTTP/1.1\r\nHost: origin.test\r\n\
+                 Content-Length: {}\r\n{}\r\n",
+                (1024 * 1024) + 1,
+                basic_header("alice", "secret")
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let head = read_response_head(&mut client).await;
+    assert!(head.starts_with(b"HTTP/1.1 400 "), "{head:?}");
+    expect_closed(client).await;
+}
+
+#[tokio::test]
+async fn authenticated_absolute_form_streams_one_maximal_body() {
+    const BODY: usize = 1024 * 1024;
+    let (sender, mut captured) = mpsc::unbounded_channel();
+    let (peek_sender, mut peeked) = mpsc::unbounded_channel();
+    let (address, _task) = listen(
+        Arc::new(PeekRecorder {
+            captured: sender,
+            peeked: peek_sender,
+        }),
+        false,
+    )
+    .await;
+    let mut client = TcpStream::connect(address).await.unwrap();
+    let body = vec![b'x'; BODY];
+    client
+        .write_all(
+            format!(
+                "POST http://origin.test/upload HTTP/1.1\r\nHost: origin.test\r\n\
+                 Content-Length: {BODY}\r\n{}\r\n",
+                basic_header("alice", "secret")
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    client.write_all(&body).await.unwrap();
+    // A coalesced pipelined request after the declared body must not be read.
+    client
+        .write_all(b"GET /evil HTTP/1.1\r\nHost: origin.test\r\n\r\n")
+        .await
+        .unwrap();
+
+    let peek = timeout(WAIT, peeked.recv())
+        .await
+        .expect("peek timeout")
+        .expect("peek");
+    let peek = String::from_utf8_lossy(&peek);
+    assert!(
+        peek.starts_with("POST http://origin.test/upload HTTP/1.1\r\n"),
+        "{peek:?}"
+    );
+    assert!(
+        !peek.to_ascii_lowercase().contains("proxy-authorization"),
+        "{peek:?}"
+    );
+    assert!(!peek.contains("evil"), "{peek:?}");
+    assert!(peek.contains("Content-Length: 1048576\r\n"), "{peek:?}");
+
+    let bytes = timeout(WAIT, captured.recv())
+        .await
+        .expect("capture timeout")
+        .expect("capture");
+    let split = bytes
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("head end");
+    let (head, forwarded_body) = bytes.split_at(split + 4);
+    let head = String::from_utf8_lossy(head);
+    assert!(
+        !head.to_ascii_lowercase().contains("proxy-authorization"),
+        "{head:?}"
+    );
+    assert!(head.contains("Connection: close\r\n"), "{head:?}");
+    assert_eq!(content_length_lines(&head), ["Content-Length: 1048576"]);
+    assert_eq!(forwarded_body, body.as_slice());
+    assert!(!bytes.windows(4).any(|window| window == b"evil"));
+}
+
+#[tokio::test]
+async fn authenticated_absolute_form_sends_one_zero_length_header() {
+    let (sender, mut captured) = mpsc::unbounded_channel();
+    let (address, _task) = listen(
+        Arc::new(PolicyRecorder {
+            policy: authenticated(),
+            captured: sender,
+        }),
+        false,
+    )
+    .await;
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "POST http://origin.test/empty HTTP/1.1\r\nHost: origin.test\r\n\
+                 Content-Length: 0\r\n{}\r\n",
+                basic_header("alice", "secret")
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let bytes = timeout(WAIT, captured.recv())
+        .await
+        .expect("capture timeout")
+        .expect("capture");
+    let text = String::from_utf8_lossy(&bytes);
+    assert_eq!(content_length_lines(&text), ["Content-Length: 0"]);
+    assert!(text.ends_with("\r\n\r\n"), "{text:?}");
+    assert!(
+        !text.to_ascii_lowercase().contains("proxy-authorization"),
+        "{text:?}"
+    );
+}
+
+#[tokio::test]
+async fn exempt_absolute_form_sends_one_normalized_length_header() {
+    let (sender, mut captured) = mpsc::unbounded_channel();
+    let (address, _task) = listen(
+        Arc::new(PolicyRecorder {
+            policy: InboundAccess::Exempt,
+            captured: sender,
+        }),
+        false,
+    )
+    .await;
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client
+        .write_all(
+            b"POST http://origin.test/exempt HTTP/1.1\r\nHost: origin.test\r\n\
+              Content-Length: 4\r\n\r\ndata",
+        )
+        .await
+        .unwrap();
+    let bytes = timeout(WAIT, captured.recv())
+        .await
+        .expect("capture timeout")
+        .expect("capture");
+    let text = String::from_utf8_lossy(&bytes);
+    assert_eq!(content_length_lines(&text), ["Content-Length: 4"]);
+    assert!(text.ends_with("\r\n\r\ndata"), "{text:?}");
+}
+
+struct EofRecorder {
+    captured: mpsc::UnboundedSender<Option<std::io::ErrorKind>>,
+}
+
+#[async_trait]
+impl TrafficHandler for EofRecorder {
+    fn inbound_access(&self, _inbound: &str, _source: IpAddr) -> InboundAccess {
+        authenticated()
+    }
+
+    async fn handle_tcp(
+        &self,
+        _target: Target,
+        mut stream: BoxedPeekableStream,
+        _meta: ConnectionMeta,
+    ) -> Result<()> {
+        let mut bytes = Vec::new();
+        let kind = stream
+            .read_to_end(&mut bytes)
+            .await
+            .err()
+            .map(|error| error.kind());
+        let _ = self.captured.send(kind);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn authenticated_absolute_form_truncated_body_is_unexpected_eof() {
+    let (sender, mut captured) = mpsc::unbounded_channel();
+    let (address, _task) = listen(Arc::new(EofRecorder { captured: sender }), false).await;
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "POST http://origin.test/truncated HTTP/1.1\r\nHost: origin.test\r\n\
+                 Content-Length: 10\r\n{}\r\nabc",
+                basic_header("alice", "secret")
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    client.shutdown().await.unwrap();
+    let kind = timeout(WAIT, captured.recv())
+        .await
+        .expect("capture timeout")
+        .expect("capture");
+    assert_eq!(kind, Some(std::io::ErrorKind::UnexpectedEof));
 }

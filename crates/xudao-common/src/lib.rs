@@ -2,6 +2,7 @@
 
 pub mod fast_path;
 pub mod http_transport;
+pub mod inbound;
 pub mod log_bus;
 pub mod logging;
 #[cfg(unix)]
