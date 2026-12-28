@@ -23,6 +23,9 @@ pub enum ProxyError {
     Tls(String, #[source] Arc<io::Error>),
     #[error("protocol error: {0}")]
     Protocol(String),
+    /// A known VLESS XUDP peer terminal error frame with static display text.
+    #[error("protocol error: XUDP peer reported an error [vless-xudp-closed]")]
+    XudpPeerError,
     #[error("unsupported: {0}")]
     Unsupported(String),
     #[error("connection rejected")]

@@ -513,6 +513,7 @@ enum ConnectFailure {
     Tls(String, Arc<io::Error>),
     Message(fn(String) -> ProxyError, String),
     Rejected,
+    XudpPeerError,
 }
 
 impl From<ProxyError> for ConnectFailure {
@@ -532,6 +533,7 @@ impl From<ProxyError> for ConnectFailure {
             ProxyError::Connect(message) => Self::Message(ProxyError::Connect, message),
             ProxyError::Timeout(message) => Self::Message(ProxyError::Timeout, message),
             ProxyError::Rejected => Self::Rejected,
+            ProxyError::XudpPeerError => Self::XudpPeerError,
         }
     }
 }
@@ -553,6 +555,7 @@ impl ConnectFailure {
             Self::Tls(context, error) => ProxyError::Tls(context.clone(), Arc::clone(error)),
             Self::Message(kind, message) => kind(message.clone()),
             Self::Rejected => ProxyError::Rejected,
+            Self::XudpPeerError => ProxyError::XudpPeerError,
         }
     }
 }

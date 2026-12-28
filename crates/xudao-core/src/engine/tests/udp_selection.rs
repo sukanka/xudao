@@ -1360,13 +1360,29 @@ async fn relay_only_penalizes_typed_transient_transport_errors() {
             Arc::new(ErrorKind::ConnectionReset.into()),
         ),
         ProxyError::Timeout("send".into()),
+        ProxyError::XudpPeerError,
     ] {
         route(&state, "auto").udp.unwrap().on_relay_error(&error);
         assert_eq!(route(&state, "auto").outbound_name, "b", "{error}");
         advance(Duration::from_secs(30)).await;
         assert_eq!(route(&state, "auto").outbound_name, "a");
     }
-    assert_eq!(engine.tracker().udp_quality_snapshot().relay_failures, 4);
+    assert_eq!(engine.tracker().udp_quality_snapshot().relay_failures, 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn known_xudp_peer_error_cools_once_even_after_a_reply() {
+    let engine = Engine::new(config("  - {name: auto, type: url-test, proxies: [a, b]}")).unwrap();
+    let state = engine.current();
+    let udp = route(&state, "auto").udp.unwrap();
+    udp.on_reply();
+    udp.on_relay_error(&ProxyError::XudpPeerError);
+    assert_eq!(route(&state, "auto").outbound_name, "b");
+    let quality = engine.tracker().udp_quality_snapshot();
+    assert_eq!(quality.first_replies, 1);
+    assert_eq!(quality.relay_failures, 1);
+    advance(Duration::from_secs(30)).await;
+    assert_eq!(route(&state, "auto").outbound_name, "a");
 }
 
 #[tokio::test(start_paused = true)]

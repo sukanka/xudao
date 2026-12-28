@@ -175,7 +175,8 @@ impl udp::UdpObserver for Feedback<'_> {
     }
 
     fn on_relay_error(&self, error: &ProxyError) {
-        if transient_transport_error(error) {
+        // A known XUDP peer error counts as an application UDP/443 relay failure.
+        if matches!(error, ProxyError::XudpPeerError) || transient_transport_error(error) {
             self.fail(Failure::Relay);
         }
     }

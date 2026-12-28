@@ -4938,7 +4938,7 @@ impl fmt::Display for TcpError<'_> {
             ProxyError::Tls(_, error) => write!(f, "TLS error: {}", error.kind()),
             ProxyError::Protect(_) => f.write_str("socket protection failed"),
             ProxyError::Dns { .. } => f.write_str("DNS resolution failed"),
-            ProxyError::Protocol(_) => f.write_str("protocol error"),
+            ProxyError::Protocol(_) | ProxyError::XudpPeerError => f.write_str("protocol error"),
             ProxyError::Unsupported(_) => f.write_str("unsupported operation"),
             ProxyError::Connect(_) => f.write_str("connection error"),
             ProxyError::Timeout(_) => f.write_str("timed out"),
@@ -8191,6 +8191,8 @@ proxy-groups:
         }
         let protocol = ProxyError::Protocol("WebSocket upgrade returned `secret`".into());
         assert_eq!(TcpError(&protocol).to_string(), "protocol error");
+        let xudp = ProxyError::XudpPeerError;
+        assert_eq!(TcpError(&xudp).to_string(), "protocol error");
         let io = ProxyError::Io(std::io::Error::new(
             std::io::ErrorKind::ConnectionReset,
             "secret",

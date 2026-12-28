@@ -64,7 +64,13 @@ pub(super) async fn read_metadata(
     if header[..2] != [0, 0] {
         return Err(invalid("unexpected XUDP session ID"));
     }
+    // Only a fully read terminal refusal (session zero, status END, option
+    // exactly ERROR, length four) is the known peer error. Clean END, mixed
+    // flags, extra metadata and malformed frames stay generic protocol errors.
     if header[3] & ERROR != 0 {
+        if header[2] == END && header[3] == ERROR && length == BASE_HEADER {
+            return Err(ProxyError::XudpPeerError);
+        }
         return Err(ProxyError::Protocol(
             "XUDP peer reported an error [vless-xudp-closed]".into(),
         ));
