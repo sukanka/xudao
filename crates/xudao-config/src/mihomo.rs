@@ -653,6 +653,9 @@ impl MihomoConfig {
     }
 
     fn overlay_dns(&mut self, dns: native::NativeDns) {
+        if self.dns.is_none() && !dns.has_values() {
+            return;
+        }
         // An existing YAML dns section defaults to enabled. A native section
         // without a YAML counterpart retains the native disabled default.
         let yaml = self.dns.get_or_insert_with(|| MihomoDns {
@@ -661,6 +664,13 @@ impl MihomoConfig {
             // native default unless the overlay sets a size explicitly.
             cache_max_size: Some(NATIVE_DNS_CACHE_DEFAULT as i64),
             ..MihomoDns::default()
+        });
+        let native_cache_max_size = dns.cache_max_size.map(|value| {
+            if value == 0 {
+                NATIVE_DNS_CACHE_DEFAULT as i64
+            } else {
+                value
+            }
         });
         yaml.enable = dns.enable.or(yaml.enable);
         yaml.strict = dns.strict.unwrap_or(yaml.strict);
@@ -675,7 +685,7 @@ impl MihomoConfig {
         yaml.use_hosts = dns.use_hosts.or(yaml.use_hosts);
         yaml.use_system_hosts = dns.use_system_hosts.or(yaml.use_system_hosts);
         yaml.cache_algorithm = dns.cache_algorithm.or(yaml.cache_algorithm.take());
-        yaml.cache_max_size = dns.cache_max_size.or(yaml.cache_max_size.take());
+        yaml.cache_max_size = native_cache_max_size.or(yaml.cache_max_size.take());
         if let Some(servers) = dns.nameservers {
             yaml.nameserver = servers;
         }
@@ -3260,6 +3270,7 @@ fn convert_dns(
     let hosts = parse_hosts(raw_hosts, "hosts")?;
     let Some(dns) = dns else {
         return Ok(DnsConfig {
+            cache_max_size: MIHOMO_DNS_CACHE_DEFAULT,
             hosts: hosts.addresses,
             host_aliases: hosts.aliases,
             ..DnsConfig::default()
@@ -3595,6 +3606,14 @@ rules: ['MATCH,DIRECT']
 
     #[test]
     fn parses_dns_cache_size_defaults_and_aliases() {
+        for yaml in [
+            "mixed-port: 7890\nrules: ['MATCH,DIRECT']\n",
+            "mixed-port: 7890\ndns: {}\nrules: ['MATCH,DIRECT']\n",
+        ] {
+            let loaded = crate::parse_mihomo(yaml).expect("config should parse");
+            assert_eq!(loaded.config.dns.cache_max_size, 4096, "{yaml}");
+        }
+
         for (settings, expected) in [
             ("", 4096),
             ("cache-size: 0", 4096),

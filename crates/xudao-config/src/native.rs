@@ -689,6 +689,29 @@ pub(crate) struct NativeDns {
     extra: BTreeMap<String, serde::de::IgnoredAny>,
 }
 
+impl NativeDns {
+    pub(crate) fn has_values(&self) -> bool {
+        self.enable.is_some()
+            || self.strict.is_some()
+            || self.respect_rules.is_some()
+            || self.listen.is_some()
+            || self.mode.is_some()
+            || self.nameservers.is_some()
+            || self.fallback.is_some()
+            || self.default_nameservers.is_some()
+            || self.proxy_server_nameservers.is_some()
+            || self.direct_nameservers.is_some()
+            || self.fake_ip_range.is_some()
+            || self.fake_ip_filter.is_some()
+            || self.fake_ip_filter_mode.is_some()
+            || self.use_hosts.is_some()
+            || self.use_system_hosts.is_some()
+            || self.cache_algorithm.is_some()
+            || self.cache_max_size.is_some()
+            || !self.hosts.is_empty()
+    }
+}
+
 #[cfg(test)]
 fn parse(text: &str) -> Result<BuildResult, ConfigError> {
     parse_at(text, None)

@@ -2198,6 +2198,26 @@ fake_ip_filter_mode = 'WHITELIST'
         assert!(load_from_path(&path).is_err());
     }
 
+    #[test]
+    fn include_native_zero_dns_cache_size_uses_native_default() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "version = 1\ninclude = 'profile.yaml'\n[inbounds.local]\nlisten = '127.0.0.1:7890'\n[dns]\ncache_max_size = 0\n",
+        )
+        .expect("write TOML");
+        for profile in [
+            "rules: ['MATCH,DIRECT']\n",
+            "dns: {nameserver: [1.1.1.1]}\nrules: ['MATCH,DIRECT']\n",
+            "dns: {nameserver: [1.1.1.1], cache-max-size: 4096}\nrules: ['MATCH,DIRECT']\n",
+        ] {
+            std::fs::write(directory.path().join("profile.yaml"), profile).expect("write YAML");
+            let loaded = load_from_path(&path).expect("composed DNS cache default");
+            assert_eq!(loaded.config.dns.cache_max_size, 8192, "{profile}");
+        }
+    }
+
     #[cfg(any(target_os = "android", target_os = "linux"))]
     #[test]
     fn private_profiles_default_ebpf_off_on_linux_hosts() {
