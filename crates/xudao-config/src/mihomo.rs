@@ -9,8 +9,8 @@ use xudao_common::vless::VlessUdpMode;
 use xudao_rules::Rule;
 
 use crate::dns_conf::{
-    HostsValue, MIHOMO_DNS_CACHE_DEFAULT, NATIVE_DNS_CACHE_DEFAULT, parse_fake_ip_filter_mode,
-    parse_hosts, parse_servers, resolve_cache_size,
+    HostsValue, MIHOMO_DNS_CACHE_DEFAULT, NATIVE_DNS_CACHE_DEFAULT, expand_nameserver_policy,
+    parse_fake_ip_filter_mode, parse_hosts, parse_servers, resolve_cache_size,
 };
 use crate::error::ConfigError;
 use crate::fetch::{resolve_http_cache_path, resolve_path};
@@ -3317,6 +3317,7 @@ fn convert_dns(
         let servers = parse_servers(&values.into_vec(), &format!("dns.nameserver-policy.{key}"))?;
         nameserver_policy.insert(key, servers);
     }
+    let nameserver_policy = expand_nameserver_policy(nameserver_policy, warnings)?;
 
     let cache_algorithm = match dns.cache_algorithm.as_deref() {
         Some(value) => CacheAlgorithm::parse(value).ok_or_else(|| {
@@ -3624,6 +3625,90 @@ rules: ['MATCH,DIRECT']
         )
         .expect_err("conflicting aliases");
         assert!(error.to_string().contains("cache"), "{error}");
+    }
+
+    #[test]
+    fn expands_compound_nameserver_policy_keys_for_dns_geosites() {
+        let loaded = crate::parse_mihomo(
+            r#"
+mixed-port: 7890
+dns:
+  enable: true
+  listen: 127.0.0.1:1053
+  nameserver: [1.1.1.1]
+  nameserver-policy:
+    "geosite:cn,private,apple": [223.5.5.5]
+    "www.baidu.com,+.google.cn": [114.114.114.114]
+rules: ['MATCH,DIRECT']
+"#,
+        )
+        .expect("config should parse");
+        assert_eq!(
+            loaded
+                .config
+                .dns
+                .nameserver_policy
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "geosite:cn",
+                "geosite:private",
+                "geosite:apple",
+                "www.baidu.com",
+                "+.google.cn"
+            ]
+        );
+        assert_eq!(
+            loaded.config.dns.geosite_codes(),
+            ["apple", "cn", "private"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        );
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    }
+
+    #[test]
+    fn warns_and_keeps_first_on_conflicting_compound_policy_keys() {
+        let loaded = crate::parse_mihomo(
+            r#"
+mixed-port: 7890
+dns:
+  enable: true
+  listen: 127.0.0.1:1053
+  nameserver: [1.1.1.1]
+  nameserver-policy:
+    "a.test,b.test": [1.1.1.1]
+    "b.test": [8.8.8.8]
+rules: ['MATCH,DIRECT']
+"#,
+        )
+        .expect("config should parse");
+        assert_eq!(
+            loaded.config.dns.nameserver_policy["b.test"][0].value,
+            "1.1.1.1"
+        );
+        assert_eq!(loaded.warnings.len(), 1);
+        assert!(loaded.warnings[0].contains("b.test"));
+        assert!(!loaded.warnings[0].contains("8.8.8.8"));
+    }
+
+    #[test]
+    fn rejects_empty_compound_nameserver_policy_patterns() {
+        let error = crate::parse_mihomo(
+            r#"
+mixed-port: 7890
+dns:
+  enable: true
+  nameserver: [1.1.1.1]
+  nameserver-policy:
+    "a.test,,b.test": [223.5.5.5]
+rules: ['MATCH,DIRECT']
+"#,
+        )
+        .expect_err("empty pattern");
+        assert!(error.to_string().contains("empty pattern"), "{error}");
     }
 
     #[test]
