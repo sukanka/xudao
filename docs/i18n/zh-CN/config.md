@@ -401,8 +401,10 @@ HTTP 健康检查判为存活的节点。对经过 `url-test` 或 `fallback` 组
 继续轮换。其他 UDP 端口的排序不变。
 [ADR 0057](../../adr/0057-url-test-udp-443.md)
 
-应用 UDP/443 还将首次应答后的 QUIC 停滞和瞬时中继错误计为失败。每个出站的应用流量
-有独立的 30 秒冷却期，只有每个会话的首次失败会触发或重置它，任何应答都无法提前解除。
+对于应用 UDP/443，自动组还将首次应答后的 QUIC 停滞和瞬时中继错误计为失败。无论在首次
+应答前还是应答后，收到 VLESS XUDP 对端发来的带 `ERROR` 标志的有效 `END` 帧都计为中继失败。
+普通 `END` 和格式错误的帧不计入。每个出站的应用流量有独立的 30 秒冷却期，只有每个会话的
+首次失败会触发或重置它，任何应答都无法提前解除。
 
 对应用 UDP/443，只有第一轮选出的就绪代理仍处于应用冷却期时，才进行第二轮选择。
 这一轮仅对代理节点排序，按应用冷却期判断是否就绪，只采信晚于最近一次失败的首次应答。
@@ -430,9 +432,9 @@ UDP 建连时，超时、协商被拒和瞬时 I/O 或 TLS 传输错误均计为
 
 以上事件只在 debug 级别输出，记录已知域名、传输类型、入站类型和出站、可用字节计数以及
 重试判断，不包含载荷或凭据。自动组仍会更新 `udpQuality` 和路径健康状态。启用
-[`adaptive_quic`](../../config.md#adaptive-quic-fallback) 后，匹配的显式 Hysteria2 路由
-还会把事件写入按主机划分的回退缓存。该事件仍不会关闭、迁移或重放会话。其余显式
-UDP/443 代理只记录事件，不会触发重试或改变计数。显式 `DIRECT` 和隔离路径不在观测范围内。
+[`adaptive_quic`](../../config.md#adaptive-quic-fallback) 后，匹配的显式 Hysteria2 和
+VLESS XUDP 路由还会把事件写入按主机划分的回退缓存。在显式代理路由上，这些事件不会
+触发重试、关闭、迁移或重放会话，也不会改变 `udpQuality`。显式 `DIRECT` 和隔离路径不在观测范围内。
 
 # 自适应 QUIC 回退
 
@@ -442,19 +444,24 @@ UDP/443 代理只记录事件，不会触发重试或改变计数。显式 `DIRE
 或在 mihomo YAML 顶层设置 `adaptive-quic: true`。两者默认均为 `false`。该设置需手动开启，
 只作用于新建的应用流。
 
-路由首先仍由常规选路、健康检查和备选选择决定。只有当选中的叶子节点为 Hysteria2，且路由名称
-来自以下任一时，UDP/443 上的新建 QUIC v1/v2 客户端 Initial 才进入回退：显式域名、
-fake-IP 映射、已接受的 QUIC SNI，或 `[routing] strict` 为 false 时唯一的 Linux DNS 关联。
+路由首先仍由常规选路、健康检查和备选选择决定。只有选中的叶子节点使用 Hysteria2 或
+VLESS XUDP 时，UDP/443 上的新建 QUIC v1/v2 客户端 Initial 才进入回退。普通 VLESS UDP
+（命令 2）不在范围内。路由名称必须来自显式域名、fake-IP 映射、已接受的 QUIC SNI，
+或 `[routing] strict` 为 false 时唯一的 Linux DNS 关联。
 仅由 Android DNS 关联或 Linux 严格 DNS 历史得出的名称不符合条件，未知或冲突的名称也不符合条件。
 DNS、控制面流量和隔离的 `xudao exec` 流不在范围内。需要关闭透明 `block_quic`，让这些
 Initial 到达中继。
 
 引擎按快照维护一个有界且会过期的缓存，以规范化路由名称和选中叶子为键，每个快照最多
 1024 个键。替换快照从空开始。每个符合条件的失败会话只按其最先检测到的原因计一次，
-即使处于冷却期也计数。原因包括首应答后的疑似停滞，以及重传后仍无应答的 Initial。
-两个不同会话间隔小于 60 秒即构成一对。一对会话启动 60 秒冷却。冷却到期后，若再出现
-一对间隔小于 60 秒的会话，冷却依次延长到 300 秒，最高 900 秒。冷却到期或最后一次
-新失败之后保持安静 15 分钟，引擎才在逻辑上遗忘该键，一次单独失败也会推迟遗忘时间。
+即使处于冷却期也计数。两种传输都计入 Initial 重传到期仍无应答和首次应答后疑似停滞这两种情况。
+对于 VLESS XUDP，若中继成功发送 Initial 后，在首次应答前收到对端发来的带 `ERROR` 标志的
+有效 `END` 帧，也会立即计为失败，无需等待重传。
+
+对于同一主机和同一选中叶子节点，两个不同会话的失败间隔小于 60 秒就会启动 60 秒冷却，
+即使失败原因不同也能触发。每次冷却到期后，若再出现一对这样的失败会话，冷却期依次
+延长到 300 秒、最高 900 秒。冷却到期或最后一次新失败之后保持安静 15 分钟，引擎才在
+逻辑上遗忘该键，一次单独失败也会推迟遗忘时间。
 缓存满时，淘汰会保护仍在生效的冷却。`suppressedInitials` 按连接尝试计数，不统计同一次
 连接尝试中的重传 Initial。挂起的连接尝试会在缓存到期前丢弃重传且不再计数；新流的立即拒绝
 不会建立 ID 过滤，因此后续独立尝试可以再次计数。抑制不会延长冷却。
@@ -479,8 +486,8 @@ Fake-IP 流会被立即拒绝，而被抑制的替代尝试只丢弃当前数据
 剩余的原准入时限用完前丢弃该四元组上的所有数据报；更早的重试时限优先。整个过程不会重放
 数据报。
 
-`block_quic` 在透明入站丢弃全部 UDP/443。`adaptive_quic` 只影响某个已知主机和 Hysteria2
-叶子上的匹配 Initial，并且同样覆盖显式路由与自动组选出的节点。
+`block_quic` 在透明入站丢弃全部 UDP/443。`adaptive_quic` 只影响与已知主机和选中叶子节点
+匹配的 Initial，并且同样覆盖显式路由与自动组选出的节点。
 [自动恢复偏好](#自动组稳定性)保持独立。聚合计数见
 [仪表盘连接和内存快照](#仪表盘连接和内存快照)中 `/connections` 的 `quicFallback`。
 
@@ -998,17 +1005,17 @@ Linux 两种透明 UDP 路径以及 Android VPN 的 TCP 和 UDP 均为 `Tun`。�
 | `setupFailures`      | 建连时发生瞬时传输错误或 UDP 协商被拒                |
 | `unansweredInitials` | QUIC Initial 重传到期仍无应答，即使会话未关闭也计数  |
 | `quicStalls`         | 首次应答后疑似停滞，每个会话最多一次                 |
-| `relayFailures`      | 首次应答前后发生的瞬时收发错误，含发送超时           |
+| `relayFailures`      | 首次应答前后的瞬时收发错误、发送超时或 XUDP 对端报错 |
 
 同一会话可先后记录应答、停滞和中继错误，因此计数之和不代表独立连接数。
 这些计数独立于 Linux 的 `udpQueues`，无法证明发生了丢包或 QUIC 内的 HTTP 传输有进展。
 
-所有 `/connections` 快照还包含顶层对象 `quicFallback`，其字段为 `enabled`、
-`activeCooldowns`、`maxRemainingMs`、`quicStalls`、`unansweredInitials` 和
-`suppressedInitials`。`enabled` 反映 [`adaptive_quic`](../../config.md#adaptive-quic-fallback)
+所有 `/connections` 快照还包含顶层对象 `quicFallback`。
+`enabled` 反映 [`adaptive_quic`](../../config.md#adaptive-quic-fallback)
 的取值。`activeCooldowns` 统计当前处于冷却期的键数，`maxRemainingMs` 为最长剩余冷却时间，
-无冷却时为 `0`。`quicStalls` 和 `unansweredInitials` 按每个符合条件的失败会话最先检测到的
-原因计数，冷却期内也计数。`suppressedInitials` 按每次被抑制的连接尝试计数，不统计同一次
+无冷却时为 `0`。`quicStalls`、`unansweredInitials` 和 `xudpPeerErrors` 按每个符合条件的失败会话
+最先检测到的原因计数，冷却期内也计数。`xudpPeerErrors` 仅统计成功发送 Initial 后、首次应答前
+收到的 XUDP 对端显式报错。`suppressedInitials` 按每次被抑制的连接尝试计数，不统计同一次
 挂起尝试中的重传 Initial，并且不会延长冷却。这些值属于当前快照，重载后重置。
 该对象不包含主机标识。
 

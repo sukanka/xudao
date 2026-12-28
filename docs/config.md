@@ -224,7 +224,7 @@ domain.
 browsers fall back to TCP instead of bypassing the proxy. Set it to false if
 QUIC should go direct. A Hysteria2 outbound that can use UDP/443 requires
 `block_quic = false`, whether 443 is its base port or a hop port. For per-host
-Hysteria2 fallback that keeps other QUIC paths open, see
+fallback through Hysteria2 or VLESS XUDP that keeps other QUIC paths open, see
 [adaptive QUIC fallback](#adaptive-quic-fallback).
 
 ### Hysteria2 port hopping
@@ -1059,9 +1059,12 @@ keeps configured order unless a preferred backup is eligible. `load-balance`
 keeps rotating. Other UDP ports retain their usual ranking.
 [ADR 0057](adr/0057-url-test-udp-443.md)
 
-Application UDP/443 also counts post-reply QUIC stalls and transient relay
-errors. Only the first failure per session starts or renews the outbound's
-separate 30-second application cooldown. No reply can clear it.
+For application UDP/443, automatic groups also count post-reply QUIC stalls
+and transient relay errors. A valid VLESS XUDP `END` with the `ERROR` flag
+counts as a relay failure before or after the first reply. An ordinary `END`
+and malformed frames do not count. Only the first failure per session starts
+or renews the outbound's separate 30-second application cooldown. No reply can
+clear it.
 
 For application UDP/443, a second pass runs only if the first pass selects a
 proxy it considers ready while that proxy's application cooldown is active.
@@ -1084,8 +1087,9 @@ flows.
 
 The normal planner, health checks and alternative selection still decide the
 route first. A new QUIC v1 or v2 client Initial on UDP/443 enters fallback only
-when the selected leaf is Hysteria2 and the routing name comes from an explicit
-domain, a fake-IP mapping, an accepted QUIC SNI, or a unique Linux DNS
+when the selected leaf uses Hysteria2 or VLESS with XUDP. Plain VLESS UDP
+(command 2) is excluded. The routing name must come from an explicit domain,
+a fake-IP mapping, an accepted QUIC SNI, or a unique Linux DNS
 association while `[routing] strict` is false. A name known only from an Android
 DNS association or Linux strict DNS history does not qualify. Unknown or
 conflicting names do not qualify. DNS, control-plane traffic and isolated
@@ -1095,11 +1099,16 @@ Initial reaches the relay.
 The engine keeps a bounded, expiring cache per snapshot, keyed by canonical
 routing name and selected leaf, with at most 1024 keys. A replacement snapshot
 starts empty. Each eligible failed session counts once under its first detected
-reason, including during an active cooldown. The reasons are a suspected stall
-after a reply and a retried Initial that went unanswered. Two distinct sessions
-within 60 seconds of one another form a pair. A pair starts a 60-second cooldown.
-Another pair after expiry raises the cooldown to 300 seconds, then 900 seconds at
-most. The key is logically forgotten after 15 minutes of quiet following its
+reason, including during an active cooldown. Both transports count a retried
+Initial still unanswered at its deadline or a suspected
+[post-reply stall](#54-udp-relay). VLESS XUDP also
+counts a valid peer `END` with `ERROR` after the relay successfully sends an
+Initial and before the first reply, without waiting for a retransmission.
+
+Two distinct sessions that fail less than 60 seconds apart for the same host
+and selected leaf start a 60-second cooldown, even if the reasons differ.
+Each fresh pair after expiry raises the cooldown to 300 seconds, then 900 seconds
+at most. The key is logically forgotten after 15 minutes of quiet following its
 expiry or last new failure, and an isolated missed session can delay that. When
 the cache is full, eviction protects active cooldowns. `suppressedInitials`
 counts admissions, not retransmitted Initials within a held admission. A held
@@ -1137,7 +1146,7 @@ original admission deadline, with an earlier retry deadline winning. Nothing is
 replayed.
 
 `block_quic` drops all UDP/443 at a transparent inbound before routing.
-`adaptive_quic` affects only matching Initials for one known host and Hysteria2
+`adaptive_quic` affects only matching Initials for one known host and selected
 leaf. It covers explicit routes as well as automatic-group selections. The
 [automatic recovery preference](#automatic-group-stability) stays independent.
 Aggregate counters appear under `quicFallback` on `/connections` (5.8).
@@ -2647,11 +2656,10 @@ At debug level, `[udp-quic-no-reply]` and `[udp-quic-stall]` report the known
 domain, transport, inbound type and outbound, available byte counters, and the
 retry decision. They never include payload or credentials. For an automatic
 route, the observer still updates `udpQuality` and path health. With
-[`adaptive_quic`](#adaptive-quic-fallback), a matching explicit Hysteria2 route
-can also feed the per-host fallback cache. The event still does not retire,
-migrate or replay the session. An explicit proxy at UDP/443 stays diagnostic
-only and does not grant a retry or change `udpQuality`. Explicit `DIRECT` and
-isolated paths are excluded.
+[`adaptive_quic`](#adaptive-quic-fallback), matching explicit Hysteria2 and
+VLESS XUDP routes can also feed the per-host fallback cache. On explicit proxy
+routes these events never trigger a retry, retire, migrate or replay the session,
+or change `udpQuality`. Explicit `DIRECT` and isolated paths are excluded.
 
 SOCKS-enabled inbounds (mixed or SOCKS-only) also accept `UDP ASSOCIATE`
 (command 0x03). At startup every inbound that enables `socks` binds one UDP
@@ -2994,21 +3002,21 @@ of the engine and survive reloads.
 | `setupFailures`      | Transient setup transport error or UDP negotiation refusal                              |
 | `unansweredInitials` | QUIC Initial retry deadline expired without a reply, even if the session stayed open    |
 | `quicStalls`         | Suspected [post-reply stall](#54-udp-relay), at most once per session                   |
-| `relayFailures`      | Transient send or receive error before or after the first reply, including send timeout |
+| `relayFailures`      | Transient I/O error, send timeout or XUDP peer error before or after the first reply    |
 
 A single session can record a reply, a stall and a relay error, so the totals
 do not count unique connections. They are independent of Linux `udpQueues`
 and cannot prove packet loss or HTTP progress inside QUIC.
 
-All `/connections` snapshots also include a top-level `quicFallback` object. It
-reports `enabled`, `activeCooldowns`, `maxRemainingMs`, `quicStalls`,
-`unansweredInitials` and `suppressedInitials`. `enabled` reflects
-[`adaptive_quic`](#adaptive-quic-fallback). `activeCooldowns` counts keys
+All `/connections` snapshots also include a top-level `quicFallback` object.
+`enabled` reflects [`adaptive_quic`](#adaptive-quic-fallback). `activeCooldowns` counts keys
 currently cooling and `maxRemainingMs` is the longest remaining cooldown, or `0`.
-`quicStalls` and `unansweredInitials` count every eligible failed session by its
-first detected reason, including during an active cooldown. `suppressedInitials`
-counts each suppressed admission, not retransmitted Initials within a held
-admission, and does not extend cooldowns.
+`quicStalls`, `unansweredInitials` and `xudpPeerErrors` count each eligible
+failed session by its first detected reason, including during an active cooldown.
+`xudpPeerErrors` counts only explicit XUDP peer errors after a successful
+Initial send and before the first reply. `suppressedInitials` counts each
+suppressed admission once, excludes retransmissions within a held admission
+and does not extend cooldowns.
 These values belong to the current snapshot and reset on reload. The object
 carries no host identifiers.
 
