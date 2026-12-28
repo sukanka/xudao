@@ -309,6 +309,8 @@ pub(super) struct Client {
     pub(super) first_packet: Option<Vec<u8>>,
     /// Only successful traffic on a new session can restart the idle timer.
     pub(super) retry_deadline: Option<Instant>,
+    /// Real client source used for sniffer address exclusions.
+    pub(super) source: IpAddr,
 }
 
 type NewHost = Box<(domain::Lookup, sniff::Sniffed)>;
@@ -528,7 +530,7 @@ impl Client {
                 continue;
             }
             if id != original
-                && let Some(host) = state.new_quic_host(target, session.host(), packet)
+                && let Some(host) = state.new_quic_host(target, session.host(), packet, self.source)
             {
                 guard.handoff(id);
                 return Ok(Some(Admission::NewHost(Box::new(host))));
@@ -845,6 +847,7 @@ rules: ['MATCH,manual']",
             first_packet: Some(INITIAL.to_vec()),
             retry_deadline: None,
             suppressed: None,
+            source: "192.0.2.2".parse().unwrap(),
         };
         tx.try_send(vec![1]).unwrap();
         assert_eq!(
@@ -1138,6 +1141,7 @@ rules: ['MATCH,DIRECT']",
                 first_packet: None,
                 retry_deadline: None,
                 suppressed: None,
+                source: "192.0.2.2".parse().unwrap(),
             }
             .wait_for_retry(started + Duration::from_secs(5))
             .await;
@@ -1315,6 +1319,7 @@ rules: ['MATCH,DIRECT']",
                 first_packet: Some(INITIAL.to_vec()),
                 retry_deadline: None,
                 suppressed: None,
+                source: "192.0.2.2".parse().unwrap(),
             };
             let deadline = Instant::now() + udp::UDP_IDLE_TIMEOUT;
             let session = state.quic_session(&route, &flow).unwrap();
@@ -1380,6 +1385,47 @@ rules: ['MATCH,DIRECT']",
         assert!(sniff::parse_quic_initial(&initial).is_none());
         assert!(sniff::quic_initial_connection(&initial) == Some(id));
         initial
+    }
+
+    #[test]
+    fn skipped_destination_rejects_a_guarded_quic_host_change() {
+        let config = |skip: &str| {
+            xudao_config::parse_mihomo(&format!(
+                "mixed-port: 7890
+sniffer:
+  enable: true
+  parse-pure-ip: true
+{skip}  sniff:
+    QUIC: {{ports: [443]}}
+rules: ['MATCH,DIRECT']"
+            ))
+            .unwrap()
+            .config
+        };
+        let target = Target::parse_authority("127.0.0.1:443").unwrap();
+        let source = "198.51.100.7".parse().unwrap();
+        let excluded = Engine::new(config("  skip-dst-address: [127.0.0.1/32]\n"))
+            .unwrap()
+            .current();
+        assert!(
+            excluded
+                .new_quic_host(&target, "old.test", INITIAL, source)
+                .is_none()
+        );
+        let source_excluded = Engine::new(config("  skip-src-address: [198.51.100.0/24]\n"))
+            .unwrap()
+            .current();
+        assert!(
+            source_excluded
+                .new_quic_host(&target, "old.test", INITIAL, source)
+                .is_none()
+        );
+        let admitted = Engine::new(config("")).unwrap().current();
+        let (lookup, found) = admitted
+            .new_quic_host(&target, "old.test", INITIAL, source)
+            .expect("accepted new host");
+        assert_eq!(found.domain, "example.com");
+        assert_eq!(lookup.flow.target, target);
     }
 
     #[tokio::test]
@@ -1593,6 +1639,7 @@ rules: ['DOMAIN,other.test,backup', 'DOMAIN,example.com,auto', 'MATCH,DIRECT']",
             first_packet: Some(suppressed),
             retry_deadline: None,
             suppressed: None,
+            source: "192.0.2.2".parse().unwrap(),
         };
         state.shared.domain_map.insert(ip, "example.com", 60);
         let mut another = retry.clone();
@@ -1684,6 +1731,7 @@ rules: ['DOMAIN,other.test,backup', 'DOMAIN,example.com,auto', 'MATCH,DIRECT']",
             first_packet: Some(INITIAL.to_vec()),
             retry_deadline: None,
             suppressed: Some(Box::new(guard)),
+            source: "192.0.2.2".parse().unwrap(),
         };
         let drive = async {
             let mut buf = [0; 1500];
@@ -1771,6 +1819,7 @@ rules: ['DOMAIN,other.test,backup', 'DOMAIN,example.com,auto', 'MATCH,DIRECT']",
             first_packet: Some(INITIAL.to_vec()),
             retry_deadline: Some(deadline),
             suppressed: None,
+            source: "192.0.2.2".parse().unwrap(),
         };
         let mut retry = INITIAL.to_vec();
         retry[600] ^= 1;
@@ -1809,6 +1858,7 @@ rules: ['DOMAIN,other.test,backup', 'DOMAIN,example.com,auto', 'MATCH,DIRECT']",
                 first_packet: Some(vec![1]),
                 retry_deadline: replacement.then_some(deadline),
                 suppressed: None,
+                source: "192.0.2.2".parse().unwrap(),
             };
             tx.try_send(vec![2]).unwrap();
             let result = client.relay(&route, &target, &state, None).await;

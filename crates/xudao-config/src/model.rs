@@ -913,7 +913,45 @@ pub struct SnifferConfig {
     pub override_destination: bool,
     /// Sniffed protocols and the destination ports they apply to.
     pub protocols: BTreeMap<SnifferProtocol, Vec<PortRange>>,
+    /// Explicit `override-destination` values that replace the global flag.
+    pub protocol_overrides: BTreeMap<SnifferProtocol, bool>,
+    /// Source addresses excluded from sniffing.
+    pub skip_src_address: Vec<IpNet>,
+    /// Original destination addresses excluded from sniffing.
+    pub skip_dst_address: Vec<IpNet>,
     pub skip_domain: Vec<String>,
+}
+
+impl SnifferConfig {
+    /// Whether the flow addresses exclude sniffing.
+    ///
+    /// Matching checks the address as given and, for an IPv4-mapped IPv6
+    /// address, its IPv4 form so dual-stack captures cannot bypass a list.
+    pub fn skips_address(&self, source: IpAddr, destination: Option<IpAddr>) -> bool {
+        address_matches(&self.skip_src_address, source)
+            || destination
+                .is_some_and(|destination| address_matches(&self.skip_dst_address, destination))
+    }
+
+    /// Effective `override-destination` value for one protocol.
+    pub fn override_destination_for(&self, protocol: SnifferProtocol) -> bool {
+        self.protocol_overrides
+            .get(&protocol)
+            .copied()
+            .unwrap_or(self.override_destination)
+    }
+}
+
+fn address_matches(nets: &[IpNet], address: IpAddr) -> bool {
+    if nets.iter().any(|net| net.contains(&address)) {
+        return true;
+    }
+    if let IpAddr::V6(v6) = address
+        && let Some(v4) = v6.to_ipv4_mapped()
+    {
+        return nets.iter().any(|net| net.contains(&IpAddr::V4(v4)));
+    }
+    false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

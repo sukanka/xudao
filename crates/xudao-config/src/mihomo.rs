@@ -29,7 +29,7 @@ use crate::provider_files::ProviderFiles;
 use crate::provider_update::AutoMemberUsage;
 use crate::providers::{ProviderSet, RuleProviderInput, normalize_headers, warn_provider_interval};
 use crate::smux::SmuxInput;
-use crate::sniffer::{SnifferInput, convert_sniffer};
+use crate::sniffer::{Frontend, SnifferInput, convert_sniffer};
 #[cfg(feature = "ssh")]
 use crate::ssh::{SshInput, invalid_ssh};
 use crate::stream_transport::{
@@ -1146,7 +1146,7 @@ pub(crate) fn parse_with_files(
     let rule_provider_caches = providers.refresh_specs();
     let default_ebpf_enable = !files.embedded() && EbpfConfig::DEFAULT_ENABLE;
     let ebpf = convert_ebpf(raw.ebpf, default_ebpf_enable, &mut warnings);
-    let sniffer = convert_sniffer(raw.sniffer, &mut warnings)?;
+    let sniffer = convert_sniffer(raw.sniffer, &mut warnings, Frontend::Mihomo)?;
 
     let controller = raw
         .external_controller

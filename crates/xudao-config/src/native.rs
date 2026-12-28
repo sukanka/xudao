@@ -25,7 +25,7 @@ use crate::model::{
 use crate::provider_files::ProviderFiles;
 use crate::providers::{ProviderSet, RuleProviderInput};
 use crate::smux::SmuxInput;
-use crate::sniffer::{SnifferInput, convert_sniffer};
+use crate::sniffer::{Frontend, SnifferInput, convert_sniffer};
 #[cfg(feature = "ssh")]
 use crate::ssh::{SshInput, invalid_ssh};
 use crate::stream_transport::{
@@ -1113,7 +1113,7 @@ pub(crate) fn parse_with_files(
         rule_provider_caches,
         tun,
         ebpf,
-        sniffer: convert_sniffer(raw.sniffer, &mut warnings)?,
+        sniffer: convert_sniffer(raw.sniffer, &mut warnings, Frontend::Native)?,
         profile,
         adaptive_quic: raw.general.adaptive_quic.unwrap_or(false),
         max_tcp_connections: raw.general.max_tcp_connections,

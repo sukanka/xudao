@@ -4981,7 +4981,9 @@ impl EngineState {
                 );
             }
         })?;
-        let sniffed = self.sniff_tcp(&lookup, stream.as_mut()).await;
+        let sniffed = self
+            .sniff_tcp(&lookup, stream.as_mut(), meta.source.ip())
+            .await;
         let (mut flow, mut route) = self
             .select_flow(lookup, sniffed, &mut meta, Network::Tcp)
             .await?;
@@ -5126,13 +5128,14 @@ impl EngineState {
         replies: udp::OutboundReplies,
         inbound_type: InboundType,
     ) -> xudao_proxy::Result<()> {
+        let source = flow.client.ip();
         let lookup = self.lookup_target(flow.target)?;
         let admission_deadline = (self.quic_fallback.is_some()
             && lookup.flow.target.port == 443
             && lookup.flow.target.ip().is_some())
         .then(|| Instant::now() + udp::UDP_IDLE_TIMEOUT);
         let (sniffed, first_packet) =
-            if let Some(protocols) = self.sniff_protocols(&lookup, Network::Udp) {
+            if let Some(protocols) = self.sniff_protocols(&lookup, Network::Udp, source) {
                 let idle = udp::UDP_IDLE_TIMEOUT;
                 let packet = tokio::time::timeout(idle, packets.recv())
                     .await
@@ -5162,6 +5165,7 @@ impl EngineState {
             replies,
             first_packet,
             retry_deadline: None,
+            source,
         };
         loop {
             let tracked = admitted.track(
@@ -8280,6 +8284,7 @@ proxy-groups:
                     } else {
                         vec![]
                     },
+                    ..SnifferConfig::default()
                 },
                 rules: vec![Rule::parse_mihomo("MATCH,DIRECT").unwrap()],
                 ..Config::default()
@@ -8297,7 +8302,9 @@ proxy-groups:
             };
             let target = Target::parse_authority(&address.to_string()).unwrap();
             let lookup = state.lookup_target(target.clone()).unwrap();
-            let sniffed = state.sniff_tcp(&lookup, &mut stream).await;
+            let sniffed = state
+                .sniff_tcp(&lookup, &mut stream, meta.source.ip())
+                .await;
             let (flow, _) = state
                 .select_flow(lookup, sniffed, &mut meta, Network::Tcp)
                 .await
@@ -8305,6 +8312,55 @@ proxy-groups:
             assert_eq!(flow.host.as_deref(), Some(expected));
             if override_destination && expected == "sniffed.test" {
                 assert_eq!(flow.target.domain(), Some(expected));
+            } else {
+                assert_eq!(flow.target, target);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn per_protocol_override_controls_the_http_dial_target() {
+        for (global, http, rewritten) in [(false, Some(true), true), (true, Some(false), false)] {
+            let mut stream = http_sniff_stream("sniffed.test").await;
+            let address = stream.local_addr().unwrap();
+            let port = address.port();
+            let config = Config {
+                sniffer: SnifferConfig {
+                    enable: true,
+                    parse_pure_ip: true,
+                    override_destination: global,
+                    protocol_overrides: http
+                        .map(|value| BTreeMap::from([(SnifferProtocol::Http, value)]))
+                        .unwrap_or_default(),
+                    protocols: BTreeMap::from([(
+                        SnifferProtocol::Http,
+                        vec![PortRange::new(port, port).unwrap()],
+                    )]),
+                    ..SnifferConfig::default()
+                },
+                rules: vec![Rule::parse_mihomo("MATCH,DIRECT").unwrap()],
+                ..Config::default()
+            };
+            let state = Engine::new(config).unwrap().current();
+            let mut meta = ConnectionMeta {
+                inbound: "mixed".into(),
+                inbound_port: port,
+                source: stream.peer_addr().unwrap(),
+                client_remote: None,
+                process: None,
+            };
+            let target = Target::parse_authority(&address.to_string()).unwrap();
+            let lookup = state.lookup_target(target.clone()).unwrap();
+            let sniffed = state
+                .sniff_tcp(&lookup, &mut stream, meta.source.ip())
+                .await;
+            let (flow, _) = state
+                .select_flow(lookup, sniffed, &mut meta, Network::Tcp)
+                .await
+                .unwrap();
+            assert_eq!(flow.host.as_deref(), Some("sniffed.test"));
+            if rewritten {
+                assert_eq!(flow.target.domain(), Some("sniffed.test"));
             } else {
                 assert_eq!(flow.target, target);
             }

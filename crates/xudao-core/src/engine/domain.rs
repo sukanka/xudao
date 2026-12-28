@@ -103,6 +103,7 @@ impl EngineState {
         &self,
         lookup: &Lookup,
         network: Network,
+        source: IpAddr,
     ) -> Option<Vec<SniffProtocol>> {
         let sniffer = self.sniffer.as_ref()?;
         if lookup.flow.host.is_some() {
@@ -116,7 +117,12 @@ impl EngineState {
                 _ => {}
             }
         }
-        sniffer.protocols_for_port(lookup.flow.target.port, network)
+        sniffer.protocols_for_port(
+            lookup.flow.target.port,
+            network,
+            source,
+            lookup.flow.original_ip,
+        )
     }
 
     /// A different QUIC connection can reuse a suppressed real-IP tuple. Only
@@ -126,9 +132,11 @@ impl EngineState {
         target: &Target,
         host: &str,
         packet: &[u8],
+        source: IpAddr,
     ) -> Option<(Lookup, Sniffed)> {
         let sniffer = self.sniffer.as_ref()?;
-        let protocols = sniffer.protocols_for_port(target.port, Network::Udp)?;
+        let protocols =
+            sniffer.protocols_for_port(target.port, Network::Udp, source, target.ip())?;
         let found = sniff::sniff_udp(packet, &protocols)?;
         if found.protocol != SniffProtocol::Quic
             || found.domain == host
@@ -136,9 +144,10 @@ impl EngineState {
         {
             return None;
         }
-        // Only consult fresh DNS evidence for a candidate new admission.
+        // Bare retries and excluded destinations stop before this lookup.
+        // Only an accepted SNI needs fresh DNS evidence for the new admission.
         let lookup = self.lookup_target(target.clone()).ok()?;
-        self.sniff_protocols(&lookup, Network::Udp)?;
+        self.sniff_protocols(&lookup, Network::Udp, source)?;
         Some((lookup, found))
     }
 
@@ -146,8 +155,9 @@ impl EngineState {
         &self,
         lookup: &Lookup,
         stream: &mut dyn xudao_proxy::PeekableStream,
+        source: IpAddr,
     ) -> Option<Sniffed> {
-        let protocols = self.sniff_protocols(lookup, Network::Tcp)?;
+        let protocols = self.sniff_protocols(lookup, Network::Tcp, source)?;
         sniff::sniff_stream(stream, &protocols, sniff::DEFAULT_TIMEOUT).await
     }
 

@@ -9,6 +9,10 @@ use crate::tracker::{ConnectionRecord, DomainMetadata, DomainSource, DomainStatu
 
 const ADDRESS: &str = "192.0.2.1:443";
 
+fn client_source() -> IpAddr {
+    "192.0.2.2".parse().unwrap()
+}
+
 fn config(rules: &[&str]) -> Config {
     Config {
         rules: rules
@@ -74,7 +78,7 @@ async fn try_record(
     let sniffed = sniff.map(|protocol| {
         assert!(
             state
-                .sniff_protocols(&lookup, network)
+                .sniff_protocols(&lookup, network, meta.source.ip())
                 .unwrap()
                 .contains(&protocol)
         );
@@ -404,8 +408,16 @@ async fn forced_shared_dns_uses_one_mode_for_sniffing_and_routing() {
     for (mode, outbound) in [(Mode::Direct, DIRECT), (Mode::Global, REJECT)] {
         engine.set_mode(mode).unwrap();
         let lookup = state.lookup_target(target.clone()).unwrap();
-        assert!(state.sniff_protocols(&lookup, Network::Tcp).is_none());
-        assert!(state.sniff_protocols(&lookup, Network::Udp).is_none());
+        assert!(
+            state
+                .sniff_protocols(&lookup, Network::Tcp, client_source())
+                .is_none()
+        );
+        assert!(
+            state
+                .sniff_protocols(&lookup, Network::Udp, client_source())
+                .is_none()
+        );
         engine.set_mode(Mode::Rule).unwrap();
         let result = try_record(&state, lookup, Network::Tcp, None)
             .await
@@ -423,6 +435,64 @@ async fn forced_shared_dns_uses_one_mode_for_sniffing_and_routing() {
     assert_eq!(result.destination, "seen.test:443");
     assert_eq!(result.outbound, REJECT);
     assert_eq!(result.rule.as_deref(), Some("Domain,seen.test"));
+}
+
+#[test]
+fn address_exclusions_skip_sniffing_for_tcp_udp_and_fake_ip_destinations() {
+    let mut config = sniffing(&["MATCH,DIRECT"]);
+    config.sniffer.skip_src_address = vec!["10.0.0.0/8".parse().unwrap()];
+    config.sniffer.skip_dst_address = vec![
+        "192.0.2.0/24".parse().unwrap(),
+        "198.18.0.0/15".parse().unwrap(),
+    ];
+    let excluded = state(config, &[]);
+    let lookup = excluded
+        .lookup_target(Target::parse_authority(ADDRESS).unwrap())
+        .unwrap();
+    let peer = "198.51.100.7".parse().unwrap();
+    // The original destination is excluded for TCP and UDP before a read.
+    assert!(
+        excluded
+            .sniff_protocols(&lookup, Network::Tcp, peer)
+            .is_none()
+    );
+    assert!(
+        excluded
+            .sniff_protocols(&lookup, Network::Udp, peer)
+            .is_none()
+    );
+    // The source is excluded, including a mapped IPv4 source.
+    for source in [
+        "10.1.2.3".parse().unwrap(),
+        "::ffff:10.1.2.3".parse().unwrap(),
+    ] {
+        assert!(
+            excluded
+                .sniff_protocols(&lookup, Network::Tcp, source)
+                .is_none()
+        );
+    }
+    // A destination outside the list still sniffs.
+    let other = excluded
+        .lookup_target(Target::parse_authority("203.0.113.5:443").unwrap())
+        .unwrap();
+    assert!(
+        excluded
+            .sniff_protocols(&other, Network::Tcp, peer)
+            .is_some()
+    );
+
+    // A fake-IP target is matched by its pre-map original address.
+    let mut config = sniffing(&["MATCH,DIRECT"]);
+    config.dns.enable = true;
+    config.dns.mode = ConfigDnsMode::FakeIp;
+    config.sniffer.skip_dst_address = vec!["198.18.0.0/15".parse().unwrap()];
+    let state = state(config, &[]);
+    let fake = state.resolver.fake_ip_for("seen.test").unwrap();
+    let lookup = state
+        .lookup_target(Target::parse_authority(&format!("{fake}:443")).unwrap())
+        .unwrap();
+    assert!(state.sniff_protocols(&lookup, Network::Tcp, peer).is_none());
 }
 
 #[tokio::test]
@@ -521,7 +591,11 @@ async fn explicit_and_fake_ip_are_authoritative_even_in_strict_mode() {
         let lookup = state
             .lookup_target(Target::parse_authority(&authority).unwrap())
             .unwrap();
-        assert!(state.sniff_protocols(&lookup, Network::Tcp).is_none());
+        assert!(
+            state
+                .sniff_protocols(&lookup, Network::Tcp, client_source())
+                .is_none()
+        );
         let result = record(&state, &authority, Network::Tcp, None).await;
         assert_eq!(result.domain.source, source);
         assert_eq!(result.domain.status, DomainStatus::Known);

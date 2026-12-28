@@ -1174,6 +1174,7 @@ async fn socks_udp_setup_eof_keeps_the_proxy_for_application_and_dns() {
         replies: udp::OutboundReplies::Plain(replies),
         first_packet: None,
         retry_deadline: None,
+        source: "192.0.2.2".parse().unwrap(),
     };
     let peer = async {
         let (mut stream, _) = listener.accept().await.unwrap();
