@@ -92,6 +92,7 @@ pub(crate) struct ProviderInputs {
     shared_paths: BTreeSet<PathBuf>,
     sub_rule_rules: usize,
     sub_rule_bytes: usize,
+    dns_uses: BTreeSet<String>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -189,6 +190,10 @@ impl ProviderInputs {
 
     pub(crate) fn record_use(&mut self, name: &str, target: &str, start: usize, len: usize) {
         self.record_guarded_use(name, target, start, len, false, None);
+    }
+
+    pub(crate) fn record_dns_use(&mut self, name: &str) {
+        self.dns_uses.insert(name.to_string());
     }
 
     pub(crate) fn record_guarded_use(
@@ -610,6 +615,12 @@ impl crate::ProviderConfigSource {
             ProviderBehavior::parse(&metadata.behavior).ok_or_else(invalid)?,
             bytes,
         )?;
+        let dns_used = self.inputs.dns_uses.contains(name);
+        let dns_matcher = if dns_used {
+            Some(provider.domain_matcher(name, warnings)?)
+        } else {
+            None
+        };
         let new_len = provider.emitted_len();
         let new_units = new_len.max(1);
         let mut rules_total = self.inputs.sub_rule_rules;
@@ -677,15 +688,20 @@ impl crate::ProviderConfigSource {
             binding.range = start..rules.len();
         }
         rules.extend_from_slice(active.get(cursor..).ok_or_else(invalid)?);
+        let routing_used = used;
+        let used = routing_used || dns_used;
         if !used {
             provider.validate_unused(name)?;
         }
-        if used {
+        if routing_used {
             self.inputs.sub_rule_rules = rules_total;
             self.inputs.sub_rule_bytes = bytes_total;
         }
         metadata.rule_count = if used { provider.len() } else { 0 };
         config.rules = rules;
+        if let Some(matcher) = dns_matcher {
+            config.dns_rule_sets.insert(name.to_string(), matcher);
+        }
         if crate::geo::has_unexpanded_asn(&config.rules) {
             return Err(ConfigError::Unsupported(
                 "a provider update introduced IP-ASN rules; reload with a local ASN database"
@@ -948,5 +964,51 @@ rules: ['RULE-SET,feed,REJECT', 'MATCH,DIRECT']
             .config
             .expect("a changed provider body rebuilds the snapshot");
         assert!(rebuilt.adaptive_quic);
+    }
+
+    #[test]
+    fn dns_only_rule_provider_updates_refresh_or_roll_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = dir.path().join("names.yaml");
+        let profile = dir.path().join("profile.yaml");
+        fs::write(&provider, "payload:\n  - '+.old.test'\n").unwrap();
+        fs::write(
+            &profile,
+            r#"
+mixed-port: 7890
+rule-providers:
+  names: {type: file, behavior: domain, path: names.yaml}
+dns:
+  enable: true
+  listen: 127.0.0.1:1053
+  nameserver: [1.1.1.1]
+  fake-ip-filter: ['rule-set:names']
+rules: ['MATCH,DIRECT']
+"#,
+        )
+        .unwrap();
+        let config = crate::load_from_path(&profile)
+            .expect("DNS-only provider")
+            .config;
+        assert!(config.dns_rule_sets["names"].matches("a.old.test"));
+
+        fs::write(&provider, "payload:\n  - '+.new.test'\n").unwrap();
+        let mut update = config
+            .prepare_provider_update(&config.rules, ProviderSource::Rule, "names", None)
+            .expect("DNS-only update");
+        let next = update.config.take().expect("changed DNS provider");
+        assert!(next.dns_rule_sets["names"].matches("a.new.test"));
+        assert!(!next.dns_rule_sets["names"].matches("a.old.test"));
+        assert_eq!(next.rules, config.rules);
+
+        for body in ["payload: [", "payload: []\n"] {
+            fs::write(&provider, body).unwrap();
+            let error = config
+                .prepare_provider_update(&config.rules, ProviderSource::Rule, "names", None)
+                .err()
+                .expect("invalid DNS-only update");
+            assert_eq!(error.code(), "provider-candidate-invalid", "{body}");
+            assert!(config.dns_rule_sets["names"].matches("a.old.test"));
+        }
     }
 }

@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use indexmap::IndexMap;
 
 use ipnet::IpNet;
 use xudao_common::http_transport::{Http2Options, HttpCamouflageOptions};
 use xudao_common::vless::{VlessTlsProfile, VlessUdpMode};
-use xudao_rules::{Network, Rule};
+use xudao_rules::{DomainMatcher, Network, Rule};
 
 pub mod access;
 
@@ -1096,6 +1097,8 @@ pub struct Config {
     #[doc(hidden)]
     pub isolated_udp_disabled: BTreeSet<String>,
     pub dns: DnsConfig,
+    /// Compiled domain providers referenced by `rule-set:` DNS patterns.
+    pub dns_rule_sets: BTreeMap<String, Arc<DomainMatcher>>,
     pub geoip_path: Option<PathBuf>,
     pub geosite_path: Option<PathBuf>,
     /// Proxy provider definitions after expansion, keyed by provider name.
@@ -1157,6 +1160,7 @@ impl Default for Config {
             policies: BTreeMap::new(),
             isolated_udp_disabled: BTreeSet::new(),
             dns: DnsConfig::default(),
+            dns_rule_sets: BTreeMap::new(),
             geoip_path: None,
             geosite_path: None,
             proxy_providers: BTreeMap::new(),

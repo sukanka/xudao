@@ -23,7 +23,7 @@ use crate::model::{
     VlessOutbound, VmessOutbound, WsOptions,
 };
 use crate::provider_files::ProviderFiles;
-use crate::providers::{ProviderSet, RuleProviderInput};
+use crate::providers::{ProviderSet, RuleProviderInput, resolve_dns_rule_sets};
 use crate::smux::SmuxInput;
 use crate::sniffer::{Frontend, SnifferInput, convert_sniffer};
 #[cfg(feature = "ssh")]
@@ -1064,7 +1064,7 @@ pub(crate) fn parse_with_files(
         &mut files.ignored_group_defaults,
         &mut warnings,
     )?;
-    let dns = convert_dns(raw.dns)?;
+    let mut dns = convert_dns(raw.dns)?;
     dns.validate_strict()?;
     files.set_download_policy(
         tun.as_ref().is_some_and(|tun| tun.enable)
@@ -1109,6 +1109,7 @@ pub(crate) fn parse_with_files(
     let entries = convert_rule_providers(raw.rule_providers, &mut warnings)?;
     let mut providers = ProviderSet::load(entries, base, files, &mut warnings)?;
     let rules = convert_rules(raw.rules.unwrap_or_default(), &mut providers, files)?;
+    let dns_rule_sets = resolve_dns_rule_sets(&mut dns, &mut providers, files, &mut warnings)?;
 
     providers.validate_unused(files)?;
     let rule_providers = providers.metadata();
@@ -1128,6 +1129,7 @@ pub(crate) fn parse_with_files(
         policies: raw.policies.unwrap_or_default(),
         isolated_udp_disabled: std::mem::take(&mut files.isolated_udp_disabled),
         dns,
+        dns_rule_sets,
         rule_providers,
         rule_provider_caches,
         tun,
@@ -3631,5 +3633,35 @@ target = "DIRECT"
             "warnings leaked a value: {:?}",
             result.warnings
         );
+    }
+
+    #[test]
+    fn binds_native_fake_filter_rule_sets() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("names.yaml"),
+            "payload:\n  - '+.blocked.test'\n",
+        )
+        .expect("provider");
+        let config = r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[rule-providers.names]
+type = "file"
+behavior = "domain"
+path = "names.yaml"
+[dns]
+enable = true
+listen = "127.0.0.1:1053"
+nameserver = ["1.1.1.1"]
+fake_ip_filter = ["rule-set:names"]
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#;
+        let loaded = parse_at(config, Some(directory.path())).expect("native DNS rule-set");
+        assert!(loaded.config.dns_rule_sets["names"].matches("a.blocked.test"));
+        assert_eq!(loaded.config.rule_providers["names"].rule_count, 1);
     }
 }

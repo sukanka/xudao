@@ -35,6 +35,8 @@ const MAX_COMPILED_REGEX_BYTES: usize = 1024 * 1024;
 const REGEX_DFA_CACHE_BYTES: usize = 512 * 1024;
 const MAX_HOSTNAME_BYTES: usize = 253;
 const MAX_DOMAIN_WILDCARD_BYTES: usize = MAX_HOSTNAME_BYTES;
+const MAX_DOMAIN_WILDCARDS: usize = 256;
+const MAX_DOMAIN_WILDCARD_SET_BYTES: usize = 64 * 1024;
 const MAX_LOGICAL_DEPTH: usize = 32;
 const MAX_PROVIDER_WILDCARD_LABELS: u8 = 8;
 const MAX_PROVIDER_HOST_LABELS: usize = 128;
@@ -54,6 +56,14 @@ pub enum DomainRegexError {
     CompiledTooLarge,
     #[error("regex set contains invalid or unsupported syntax")]
     InvalidSyntax,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum DomainWildcardError {
+    #[error("more than {MAX_DOMAIN_WILDCARDS} domain wildcard entries")]
+    TooMany,
+    #[error("combined domain wildcard pattern text exceeds {MAX_DOMAIN_WILDCARD_SET_BYTES} bytes")]
+    PatternsTooLarge,
 }
 
 /// Invalid mihomo rule-provider domain pattern.
@@ -465,6 +475,8 @@ pub struct DomainMatcher {
     provider_suffix: Vec<Box<str>>,
     provider_subdomain: Vec<Box<str>>,
     provider_trie: ProviderTrie,
+    wildcards: Vec<WildcardMatcher>,
+    wildcard_bytes: usize,
     regex: Option<DomainRegexSet>,
 }
 
@@ -483,6 +495,24 @@ impl DomainMatcher {
 
     pub fn push_keyword(&mut self, value: impl Into<Box<str>>) {
         self.keyword.push(value.into());
+    }
+
+    /// Add a classical `DOMAIN-WILDCARD` matcher. These match whole hostnames
+    /// with `*` spanning label separators, unlike provider-domain wildcards.
+    pub fn push_wildcard(&mut self, matcher: WildcardMatcher) -> Result<(), DomainWildcardError> {
+        if self.wildcards.len() >= MAX_DOMAIN_WILDCARDS {
+            return Err(DomainWildcardError::TooMany);
+        }
+        let bytes = self
+            .wildcard_bytes
+            .checked_add(matcher.pattern().len())
+            .ok_or(DomainWildcardError::PatternsTooLarge)?;
+        if bytes > MAX_DOMAIN_WILDCARD_SET_BYTES {
+            return Err(DomainWildcardError::PatternsTooLarge);
+        }
+        self.wildcards.push(matcher);
+        self.wildcard_bytes = bytes;
+        Ok(())
     }
 
     /// Add one mihomo rule-provider domain pattern.
@@ -604,6 +634,7 @@ impl DomainMatcher {
             + self.provider_suffix.len()
             + self.provider_subdomain.len()
             + self.provider_trie.patterns
+            + self.wildcards.len()
             + self.regex.as_ref().map_or(0, |set| set.0.len())
     }
 
@@ -614,6 +645,7 @@ impl DomainMatcher {
             || self.matches_provider_suffix(domain)
             || self.matches_provider_subdomain(domain)
             || self.provider_trie.matches(domain)
+            || self.wildcards.iter().any(|matcher| matcher.matches(domain))
             || self.regex.as_ref().is_some_and(|set| set.matches(domain))
     }
 
@@ -2701,6 +2733,39 @@ mod tests {
             Err(RuleParseError::Invalid(_))
         ));
         assert!(WildcardMatcher::new(&"a".repeat(MAX_DOMAIN_WILDCARD_BYTES)).is_ok());
+    }
+
+    #[test]
+    fn domain_matcher_classical_wildcards_span_dots_and_are_bounded() {
+        let mut matcher = DomainMatcher::new();
+        for pattern in ["*.example.test", "time.*.test", "a?c.example"] {
+            matcher
+                .push_wildcard(WildcardMatcher::new(pattern).expect("wildcard"))
+                .expect("bounded wildcard");
+        }
+        assert!(!matcher.is_empty());
+        assert_eq!(matcher.len(), 3);
+        assert!(matcher.matches("two.one.example.test"));
+        assert!(matcher.matches("time.a.b.test"));
+        assert!(matcher.matches("abc.example"));
+        assert!(matcher.matches("a.c.example"));
+        assert!(!matcher.matches("ac.example"));
+
+        let mut any = DomainMatcher::new();
+        any.push_wildcard(WildcardMatcher::new("*").expect("wildcard"))
+            .expect("bounded wildcard");
+        assert!(any.matches("test.invalid"));
+
+        let mut bounded = DomainMatcher::new();
+        for index in 0..MAX_DOMAIN_WILDCARDS {
+            bounded
+                .push_wildcard(WildcardMatcher::new(&format!("w{index}.test")).expect("wildcard"))
+                .expect("within count");
+        }
+        assert_eq!(
+            bounded.push_wildcard(WildcardMatcher::new("overflow.test").expect("wildcard"),),
+            Err(DomainWildcardError::TooMany)
+        );
     }
 
     #[test]

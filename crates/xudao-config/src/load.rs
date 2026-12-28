@@ -2270,6 +2270,40 @@ fake_ip_filter_mode = 'WHITELIST'
         }
     }
 
+    #[test]
+    fn include_preserves_dns_rule_set_bindings() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("config.toml");
+        std::fs::write(
+            directory.path().join("profile.yaml"),
+            r#"
+mixed-port: 7890
+rule-providers:
+  names: {type: file, behavior: domain, path: names.yaml}
+dns:
+  enable: true
+  listen: 127.0.0.1:1053
+  nameserver: [1.1.1.1]
+  nameserver-policy:
+    "rule-set:names": [223.5.5.5]
+rules: ['MATCH,DIRECT']
+"#,
+        )
+        .expect("write YAML");
+        std::fs::write(
+            directory.path().join("names.yaml"),
+            "payload:\n  - '+.overlay.test'\n",
+        )
+        .expect("provider");
+        std::fs::write(
+            &path,
+            "version = 1\ninclude = 'profile.yaml'\n[inbounds.local]\nlisten = '127.0.0.1:7891'\n",
+        )
+        .expect("write TOML");
+        let loaded = load_from_path(&path).expect("composed DNS rule-set");
+        assert!(loaded.config.dns_rule_sets["names"].matches("a.overlay.test"));
+    }
+
     #[cfg(any(target_os = "android", target_os = "linux"))]
     #[test]
     fn private_profiles_default_ebpf_off_on_linux_hosts() {

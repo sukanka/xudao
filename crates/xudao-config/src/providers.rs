@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -8,7 +8,7 @@ use xudao_rules::{DomainMatcher, IpMatcher, Rule, RuleSetBehavior, RuleSetMatche
 
 use crate::error::ConfigError;
 use crate::fetch::{HttpCacheKind, http_provider_cache_path, resolve_path};
-use crate::model::{ProxyProviderKind, RuleProvider, RuleProviderCache};
+use crate::model::{DnsConfig, ProxyProviderKind, RuleProvider, RuleProviderCache};
 use crate::provider_files::ProviderFiles;
 use crate::refresh::MIN_PROVIDER_REFRESH_INTERVAL_SECS;
 use crate::stream_transport::StringOrList;
@@ -17,6 +17,11 @@ mod mrs;
 
 const MAX_PROVIDER_ENTRIES: usize = 500_000;
 const MAX_ENTRY_BYTES: usize = 4096;
+const MAX_DNS_RULE_SETS: usize = 256;
+const MAX_DNS_RULE_SET_REFERENCES: usize = 4096;
+const MAX_DNS_RULE_SET_REFERENCE_BYTES: usize = 256 * 1024;
+const MAX_DNS_CLASSICAL_KEYWORDS: usize = 256;
+const MAX_DNS_CLASSICAL_KEYWORD_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProviderBehavior {
@@ -183,6 +188,7 @@ impl ProviderRules {
 pub(crate) struct ProviderSet {
     specs: BTreeMap<String, ProviderSpec>,
     loaded: BTreeMap<String, ProviderRules>,
+    domain_matchers: BTreeMap<String, Arc<DomainMatcher>>,
 }
 
 impl ProviderSet {
@@ -469,6 +475,124 @@ impl ProviderSet {
         }
         Ok(self.loaded.get(name).map_or(0, ProviderRules::emitted_len))
     }
+
+    pub(crate) fn domain_matcher(
+        &mut self,
+        files: &ProviderFiles<'_>,
+        name: &str,
+        warnings: &mut Vec<String>,
+    ) -> Result<Arc<DomainMatcher>, ConfigError> {
+        if let Some(matcher) = self.domain_matchers.get(name) {
+            return Ok(Arc::clone(matcher));
+        }
+        if !self.loaded.contains_key(name) {
+            let spec = self.specs.get(name).cloned().ok_or_else(|| {
+                ConfigError::Invalid(format!(
+                    "rule provider `{name}` is not defined [dns-rule-set-missing]"
+                ))
+            })?;
+            let rules = load_provider(files, name, &spec)?;
+            self.loaded.insert(name.to_string(), rules);
+        }
+        let rules = self.loaded.get(name).ok_or_else(|| {
+            ConfigError::Invalid(format!(
+                "rule provider `{name}` is not defined [dns-rule-set-missing]"
+            ))
+        })?;
+        let matcher = rules.domain_matcher(name, warnings)?;
+        self.domain_matchers
+            .insert(name.to_string(), Arc::clone(&matcher));
+        Ok(matcher)
+    }
+}
+
+/// Bind every `rule-set:` reference in nameserver-policy and fake-ip-filter to
+/// a compiled provider matcher and record DNS-only use for refresh scheduling.
+pub(crate) fn resolve_dns_rule_sets(
+    dns: &mut DnsConfig,
+    providers: &mut ProviderSet,
+    files: &ProviderFiles<'_>,
+    warnings: &mut Vec<String>,
+) -> Result<BTreeMap<String, Arc<DomainMatcher>>, ConfigError> {
+    let mut names = BTreeSet::new();
+    let mut references = 0usize;
+    let mut reference_bytes = 0usize;
+    for pattern in dns.nameserver_policy.keys() {
+        if let Some(name) = dns_rule_set_name(pattern) {
+            charge_dns_reference(&mut references, &mut reference_bytes, name)?;
+            names.insert(name.to_string());
+        }
+    }
+    let filter = std::mem::take(&mut dns.fake_ip_filter);
+    let mut expanded = Vec::with_capacity(filter.len());
+    let mut emitted_refs = BTreeSet::new();
+    for pattern in filter {
+        if let Some(rest) = dns_rule_set_name(&pattern) {
+            for token in rest.split(',') {
+                let name = token.trim();
+                if name.is_empty() {
+                    return Err(ConfigError::Invalid(
+                        "dns.fake-ip-filter contains an empty rule-set name \
+                         [dns-rule-set-name]"
+                            .into(),
+                    ));
+                }
+                charge_dns_reference(&mut references, &mut reference_bytes, name)?;
+                names.insert(name.to_string());
+                let pattern = format!("rule-set:{name}");
+                if emitted_refs.insert(pattern.clone()) {
+                    expanded.push(pattern);
+                }
+            }
+        } else {
+            expanded.push(pattern);
+        }
+    }
+    dns.fake_ip_filter = expanded;
+    if names.len() > MAX_DNS_RULE_SETS {
+        return Err(ConfigError::Invalid(format!(
+            "DNS rule-set references exceed the {MAX_DNS_RULE_SETS}-provider limit \
+             [dns-rule-set-limit]"
+        )));
+    }
+
+    let mut matchers = BTreeMap::new();
+    for name in names {
+        let matcher = providers.domain_matcher(files, &name, warnings)?;
+        files.inputs.borrow_mut().record_dns_use(&name);
+        matchers.insert(name, matcher);
+    }
+    Ok(matchers)
+}
+
+fn charge_dns_reference(
+    references: &mut usize,
+    bytes: &mut usize,
+    name: &str,
+) -> Result<(), ConfigError> {
+    *references = references.checked_add(1).ok_or_else(dns_reference_limit)?;
+    *bytes = bytes
+        .checked_add(name.len())
+        .ok_or_else(dns_reference_limit)?;
+    if *references > MAX_DNS_RULE_SET_REFERENCES || *bytes > MAX_DNS_RULE_SET_REFERENCE_BYTES {
+        return Err(dns_reference_limit());
+    }
+    Ok(())
+}
+
+fn dns_reference_limit() -> ConfigError {
+    ConfigError::Invalid(format!(
+        "DNS rule-set references exceed the {MAX_DNS_RULE_SET_REFERENCES}-entry or \
+         {MAX_DNS_RULE_SET_REFERENCE_BYTES}-byte limit [dns-rule-set-limit]"
+    ))
+}
+
+fn dns_rule_set_name(pattern: &str) -> Option<&str> {
+    let pattern = pattern.trim();
+    pattern
+        .get(..9)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("rule-set:"))
+        .map(|_| &pattern[9..])
 }
 
 impl ProviderRules {
@@ -477,6 +601,110 @@ impl ProviderRules {
             Self::Empty => 0,
             Self::Domain { .. } | Self::IpCidr { .. } => 1,
             Self::Classical(entries) => entries.len(),
+        }
+    }
+
+    /// Build the immutable domain matcher used by DNS `rule-set:` patterns.
+    /// Domain providers (including MRS and inline) reuse their compiled
+    /// matcher; classical providers contribute only supported domain rules.
+    pub(crate) fn domain_matcher(
+        &self,
+        name: &str,
+        warnings: &mut Vec<String>,
+    ) -> Result<Arc<DomainMatcher>, ConfigError> {
+        match self {
+            Self::Domain { matcher, .. } => {
+                if matcher.is_empty() {
+                    return Err(empty_dns_rule_set(name));
+                }
+                Ok(Arc::clone(matcher))
+            }
+            Self::IpCidr { .. } => Err(ConfigError::Unsupported(format!(
+                "rule provider `{name}` has ipcidr behavior and cannot back a DNS rule-set \
+                 [dns-rule-set-behavior]"
+            ))),
+            Self::Empty => Err(ConfigError::Invalid(format!(
+                "rule provider `{name}` is unavailable for a DNS rule-set \
+                 [dns-rule-set-unavailable]"
+            ))),
+            Self::Classical(entries) => {
+                let mut matcher = DomainMatcher::new();
+                let mut supported = 0usize;
+                let mut ignored = 0usize;
+                let mut keywords = 0usize;
+                let mut keyword_bytes = 0usize;
+                for (index, entry) in entries.iter().enumerate() {
+                    let rule = parse_classical_entry(name, index, entry, crate::DIRECT)?;
+                    match rule {
+                        Rule::Domain { value, .. } => {
+                            matcher.push_exact(value.to_ascii_lowercase());
+                            supported += 1;
+                        }
+                        Rule::DomainSuffix { value, .. } => {
+                            matcher.push_suffix(value.to_ascii_lowercase());
+                            supported += 1;
+                        }
+                        Rule::DomainKeyword { value, .. } => {
+                            let value = value.to_ascii_lowercase();
+                            keywords += 1;
+                            keyword_bytes =
+                                keyword_bytes.checked_add(value.len()).ok_or_else(|| {
+                                    unsupported_dns_rule(
+                                        name,
+                                        index,
+                                        "a DOMAIN-KEYWORD beyond its bounded scan capacity",
+                                    )
+                                })?;
+                            if keywords > MAX_DNS_CLASSICAL_KEYWORDS
+                                || keyword_bytes > MAX_DNS_CLASSICAL_KEYWORD_BYTES
+                            {
+                                return Err(unsupported_dns_rule(
+                                    name,
+                                    index,
+                                    "a DOMAIN-KEYWORD beyond its bounded scan capacity",
+                                ));
+                            }
+                            matcher.push_keyword(value);
+                            supported += 1;
+                        }
+                        Rule::DomainWildcard {
+                            matcher: wildcard, ..
+                        } => {
+                            matcher.push_wildcard(wildcard).map_err(|_| {
+                                unsupported_dns_rule(
+                                    name,
+                                    index,
+                                    "a DOMAIN-WILDCARD beyond its bounded capacity",
+                                )
+                            })?;
+                            supported += 1;
+                        }
+                        Rule::DomainRegex { .. } => {
+                            return Err(unsupported_dns_rule(name, index, "DOMAIN-REGEX"));
+                        }
+                        Rule::RuleSet { .. } => {
+                            return Err(unsupported_dns_rule(name, index, "a nested RULE-SET"));
+                        }
+                        Rule::GeoSite { .. } | Rule::GeoSiteSet { .. } => {
+                            return Err(unsupported_dns_rule(name, index, "GEOSITE"));
+                        }
+                        Rule::And { .. } | Rule::Or { .. } | Rule::Not { .. } => {
+                            return Err(unsupported_dns_rule(name, index, "logical rules"));
+                        }
+                        _ => ignored += 1,
+                    }
+                }
+                if ignored > 0 {
+                    warnings.push(format!(
+                        "rule provider `{name}`: {ignored} non-domain entries ignored for DNS \
+                         rule-set use"
+                    ));
+                }
+                if supported == 0 {
+                    return Err(empty_dns_rule_set(name));
+                }
+                Ok(Arc::new(matcher.build()))
+            }
         }
     }
 
@@ -613,6 +841,21 @@ fn parse_classical_entry(
         )));
     }
     Ok(rule)
+}
+
+fn empty_dns_rule_set(name: &str) -> ConfigError {
+    ConfigError::Invalid(format!(
+        "rule provider `{name}` has no usable domain entries for a DNS rule-set \
+         [dns-rule-set-empty]"
+    ))
+}
+
+fn unsupported_dns_rule(name: &str, index: usize, kind: &str) -> ConfigError {
+    ConfigError::Unsupported(format!(
+        "rule provider `{name}` entry {} uses {kind}, which cannot be represented safely in a \
+         DNS rule-set [dns-rule-set-unsupported]",
+        index + 1
+    ))
 }
 
 fn load_provider(
@@ -1380,5 +1623,24 @@ mod tests {
             );
             assert!(error.to_string().contains(kind), "{error}");
         }
+    }
+
+    #[test]
+    fn bounds_fake_filter_rule_set_expansion_before_pushing() {
+        let mut dns = DnsConfig {
+            fake_ip_filter: vec![format!(
+                "rule-set:{}",
+                vec!["same"; MAX_DNS_RULE_SET_REFERENCES + 1].join(",")
+            )],
+            ..DnsConfig::default()
+        };
+        let mut providers = ProviderSet::default();
+        let files = ProviderFiles::load(None);
+        let error = resolve_dns_rule_sets(&mut dns, &mut providers, &files, &mut Vec::new())
+            .expect_err("reference expansion limit");
+        assert!(
+            error.to_string().contains("[dns-rule-set-limit]"),
+            "{error}"
+        );
     }
 }

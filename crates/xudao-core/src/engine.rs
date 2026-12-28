@@ -5818,6 +5818,11 @@ fn build_resolver(
         ipv6: dns.ipv6,
         nameserver_policy: build_dns_policy(dns),
         geosites,
+        rule_sets: config
+            .dns_rule_sets
+            .iter()
+            .map(|(name, matcher)| (name.clone(), Arc::clone(matcher)))
+            .collect(),
         fake_ip_range: dns.fake_ip_range,
         fake_ip_filter_mode: match dns.fake_ip_filter_mode {
             ConfigFakeIpFilterMode::Blacklist => xudao_dns::FakeIpFilterMode::Blacklist,
@@ -6990,6 +6995,21 @@ mod tests {
             rules,
             vec![("geosite:cn".to_string(), vec!["1.1.1.1".to_string()])]
         );
+    }
+
+    #[test]
+    fn missing_dns_rule_set_fails_engine_without_fallback() {
+        let mut config = Config::default();
+        config.dns.enable = true;
+        config.dns.nameserver_policy.insert(
+            "rule-set:missing".to_string(),
+            vec![DnsServerSpec::parse("1.1.1.1")],
+        );
+        let error = match Engine::new(config) {
+            Ok(_) => panic!("missing DNS rule-set must fail closed"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("rule-set"), "{error}");
     }
 
     #[test]
