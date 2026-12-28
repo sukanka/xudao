@@ -9,7 +9,10 @@ use xudao_common::vless::VlessUdpMode;
 use xudao_rules::{Network, Rule};
 
 use crate::BuildResult;
-use crate::dns_conf::{HostsValue, parse_fake_ip_filter_mode, parse_hosts, parse_servers};
+use crate::dns_conf::{
+    HostsValue, NATIVE_DNS_CACHE_DEFAULT, parse_fake_ip_filter_mode, parse_hosts, parse_servers,
+    resolve_cache_size,
+};
 use crate::error::ConfigError;
 use crate::hysteria2::{Hysteria2PortHopping, Hysteria2Scalar};
 use crate::model::{
@@ -673,6 +676,13 @@ pub(crate) struct NativeDns {
     pub(crate) use_system_hosts: Option<bool>,
     #[serde(alias = "cache-algorithm")]
     pub(crate) cache_algorithm: Option<String>,
+    #[serde(
+        default,
+        alias = "cache-max-size",
+        alias = "cache_size",
+        alias = "cache-size"
+    )]
+    pub(crate) cache_max_size: Option<i64>,
     #[serde(default)]
     pub(crate) hosts: BTreeMap<String, HostsValue>,
     #[serde(flatten)]
@@ -1922,6 +1932,11 @@ fn convert_dns(dns: NativeDns) -> Result<DnsConfig, ConfigError> {
         })?,
         None => CacheAlgorithm::default(),
     };
+    let cache_max_size = resolve_cache_size(
+        dns.cache_max_size,
+        NATIVE_DNS_CACHE_DEFAULT,
+        "dns.cache_max_size",
+    )?;
     Ok(DnsConfig {
         enable: dns.enable.unwrap_or_default(),
         strict: dns.strict.unwrap_or_default(),
@@ -1956,6 +1971,7 @@ fn convert_dns(dns: NativeDns) -> Result<DnsConfig, ConfigError> {
         use_hosts: dns.use_hosts.unwrap_or(true),
         use_system_hosts: dns.use_system_hosts.unwrap_or(true),
         cache_algorithm,
+        cache_max_size,
         ..DnsConfig::default()
     })
 }
@@ -2027,6 +2043,74 @@ target = "DIRECT"
                 CacheAlgorithm::Arc,
                 "{key}"
             );
+        }
+    }
+
+    #[test]
+    fn parses_dns_cache_size_defaults_and_aliases() {
+        let result = parse(MINIMAL).expect("config should parse");
+        assert_eq!(result.config.dns.cache_max_size, 8192);
+
+        for key in [
+            "cache_max_size",
+            "cache-max-size",
+            "cache_size",
+            "cache-size",
+        ] {
+            let config = format!(
+                r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[dns]
+enable = true
+{key} = 0
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#
+            );
+            let result = parse(&config).expect("config should parse");
+            assert_eq!(result.config.dns.cache_max_size, 8192, "{key}");
+        }
+
+        for key in ["cache_max_size", "cache-size"] {
+            let config = format!(
+                r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[dns]
+enable = true
+{key} = 12288
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#
+            );
+            let result = parse(&config).expect("config should parse");
+            assert_eq!(result.config.dns.cache_max_size, 12288, "{key}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_native_dns_cache_sizes() {
+        for value in ["-1", "65537"] {
+            let config = format!(
+                r#"
+version = 1
+[inbounds.mixed]
+listen = "127.0.0.1:7890"
+[dns]
+enable = true
+cache_max_size = {value}
+[[rules]]
+type = "match"
+target = "DIRECT"
+"#
+            );
+            let error = parse(&config).expect_err("invalid cache size");
+            assert!(error.to_string().contains("[dns-cache-size]"), "{error}");
         }
     }
 

@@ -9,6 +9,35 @@ use crate::model::{DnsConfig, DnsServerSpec, FakeIpFilterMode};
 
 const KNOWN_SCHEMES: &[&str] = &["udp", "tcp", "https", "tls", "quic"];
 
+/// Upper bound for a configured DNS answer cache. Larger values are rejected
+/// while loading so a typo or hostile profile cannot request unbounded memory.
+pub(crate) const MAX_DNS_CACHE_SIZE: usize = 65_536;
+
+/// Mihomo defaults an omitted or zero cache size to 4096 entries.
+pub(crate) const MIHOMO_DNS_CACHE_DEFAULT: usize = 4096;
+
+/// Native TOML keeps the resolver's existing 8192-entry default.
+pub(crate) const NATIVE_DNS_CACHE_DEFAULT: usize = 8192;
+
+pub(crate) fn resolve_cache_size(
+    value: Option<i64>,
+    default: usize,
+    field: &str,
+) -> Result<usize, ConfigError> {
+    match value {
+        None | Some(0) => Ok(default),
+        Some(value) if value < 0 => Err(ConfigError::Invalid(format!(
+            "{field}: cache size must be a non-negative integer [dns-cache-size]"
+        ))),
+        Some(value) if value as u64 > MAX_DNS_CACHE_SIZE as u64 => {
+            Err(ConfigError::Invalid(format!(
+                "{field}: cache size {value} exceeds the maximum of {MAX_DNS_CACHE_SIZE} entries [dns-cache-size]"
+            )))
+        }
+        Some(value) => Ok(value as usize),
+    }
+}
+
 impl DnsConfig {
     /// Check the effective settings before routed provider bootstrap can use them.
     pub(crate) fn validate_strict(&self) -> Result<(), ConfigError> {
@@ -303,5 +332,40 @@ mod tests {
         )]);
         let error = parse_hosts(mixed_values, "dns.hosts").expect_err("mixed alias and IP");
         assert!(error.to_string().contains("invalid IP address"), "{error}");
+    }
+
+    #[test]
+    fn resolves_cache_size_defaults_and_bounds() {
+        assert_eq!(
+            resolve_cache_size(None, MIHOMO_DNS_CACHE_DEFAULT, "dns.cache-max-size")
+                .expect("default"),
+            MIHOMO_DNS_CACHE_DEFAULT
+        );
+        assert_eq!(
+            resolve_cache_size(Some(0), NATIVE_DNS_CACHE_DEFAULT, "dns.cache_max_size")
+                .expect("zero default"),
+            NATIVE_DNS_CACHE_DEFAULT
+        );
+        assert_eq!(
+            resolve_cache_size(Some(8192), MIHOMO_DNS_CACHE_DEFAULT, "dns.cache-max-size")
+                .expect("configured"),
+            8192
+        );
+        assert_eq!(
+            resolve_cache_size(
+                Some(MAX_DNS_CACHE_SIZE as i64),
+                MIHOMO_DNS_CACHE_DEFAULT,
+                "dns.cache-max-size"
+            )
+            .expect("maximum"),
+            MAX_DNS_CACHE_SIZE
+        );
+
+        for value in [-1, MAX_DNS_CACHE_SIZE as i64 + 1] {
+            let error =
+                resolve_cache_size(Some(value), MIHOMO_DNS_CACHE_DEFAULT, "dns.cache-max-size")
+                    .expect_err("invalid cache size");
+            assert!(error.to_string().contains("[dns-cache-size]"), "{error}");
+        }
     }
 }

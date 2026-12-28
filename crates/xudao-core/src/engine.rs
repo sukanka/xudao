@@ -5684,6 +5684,7 @@ fn build_resolver(
             ConfigCacheAlgorithm::Lru => xudao_dns::CacheAlgorithm::Lru,
             ConfigCacheAlgorithm::Arc => xudao_dns::CacheAlgorithm::Arc,
         },
+        cache_size: dns.cache_max_size,
         hosts: dns
             .hosts
             .iter()

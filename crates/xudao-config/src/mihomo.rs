@@ -8,7 +8,10 @@ use serde::Deserialize;
 use xudao_common::vless::VlessUdpMode;
 use xudao_rules::Rule;
 
-use crate::dns_conf::{HostsValue, parse_fake_ip_filter_mode, parse_hosts, parse_servers};
+use crate::dns_conf::{
+    HostsValue, MIHOMO_DNS_CACHE_DEFAULT, NATIVE_DNS_CACHE_DEFAULT, parse_fake_ip_filter_mode,
+    parse_hosts, parse_servers, resolve_cache_size,
+};
 use crate::error::ConfigError;
 use crate::fetch::{resolve_http_cache_path, resolve_path};
 use crate::filter::CompiledFilter;
@@ -421,6 +424,8 @@ struct MihomoDns {
     prefer_h3: Option<bool>,
     #[serde(default)]
     cache_algorithm: Option<String>,
+    #[serde(default, alias = "cache-size")]
+    cache_max_size: Option<i64>,
     #[serde(default)]
     fallback_filter: Option<serde_yaml_ng::Value>,
     #[serde(flatten)]
@@ -652,6 +657,9 @@ impl MihomoConfig {
         // without a YAML counterpart retains the native disabled default.
         let yaml = self.dns.get_or_insert_with(|| MihomoDns {
             enable: Some(false),
+            // A section synthesized only for native overlay fields follows the
+            // native default unless the overlay sets a size explicitly.
+            cache_max_size: Some(NATIVE_DNS_CACHE_DEFAULT as i64),
             ..MihomoDns::default()
         });
         yaml.enable = dns.enable.or(yaml.enable);
@@ -667,6 +675,7 @@ impl MihomoConfig {
         yaml.use_hosts = dns.use_hosts.or(yaml.use_hosts);
         yaml.use_system_hosts = dns.use_system_hosts.or(yaml.use_system_hosts);
         yaml.cache_algorithm = dns.cache_algorithm.or(yaml.cache_algorithm.take());
+        yaml.cache_max_size = dns.cache_max_size.or(yaml.cache_max_size.take());
         if let Some(servers) = dns.nameservers {
             yaml.nameserver = servers;
         }
@@ -3317,6 +3326,11 @@ fn convert_dns(
         })?,
         None => CacheAlgorithm::default(),
     };
+    let cache_max_size = resolve_cache_size(
+        dns.cache_max_size,
+        MIHOMO_DNS_CACHE_DEFAULT,
+        "dns.cache-max-size",
+    )?;
     if dns.fallback_filter.is_some() {
         warnings.push("dns.fallback-filter is ignored".to_string());
     }
@@ -3347,6 +3361,7 @@ fn convert_dns(
         direct_nameserver_follow_policy: dns.direct_nameserver_follow_policy.unwrap_or(false),
         prefer_h3: dns.prefer_h3,
         cache_algorithm,
+        cache_max_size,
     })
 }
 
@@ -3575,6 +3590,40 @@ rules: ['MATCH,DIRECT']
         let loaded = crate::parse_mihomo("mixed-port: 7890\nrules: ['MATCH,DIRECT']\n")
             .expect("config should parse");
         assert_eq!(loaded.config.dns.cache_algorithm, CacheAlgorithm::Lru);
+    }
+
+    #[test]
+    fn parses_dns_cache_size_defaults_and_aliases() {
+        for (settings, expected) in [
+            ("", 4096),
+            ("cache-size: 0", 4096),
+            ("cache-size: 8192", 8192),
+            ("cache-max-size: 8192", 8192),
+            ("cache-max-size: 12288", 12288),
+        ] {
+            let loaded = crate::parse_mihomo(&format!(
+                "mixed-port: 7890\ndns: {{enable: true, {settings}}}\nrules: ['MATCH,DIRECT']\n"
+            ))
+            .expect("config should parse");
+            assert_eq!(loaded.config.dns.cache_max_size, expected, "{settings}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_or_conflicting_dns_cache_sizes() {
+        for settings in ["cache-size: -1", "cache-max-size: 65537"] {
+            let error = crate::parse_mihomo(&format!(
+                "mixed-port: 7890\ndns: {{enable: true, {settings}}}\nrules: ['MATCH,DIRECT']\n"
+            ))
+            .expect_err("invalid cache size");
+            assert!(error.to_string().contains("[dns-cache-size]"), "{error}");
+        }
+
+        let error = crate::parse_mihomo(
+            "mixed-port: 7890\ndns: {enable: true, cache-size: 8192, cache-max-size: 4096}\nrules: ['MATCH,DIRECT']\n",
+        )
+        .expect_err("conflicting aliases");
+        assert!(error.to_string().contains("cache"), "{error}");
     }
 
     #[test]

@@ -2009,7 +2009,11 @@ fake_ip_filter_mode = 'WHITELIST'
                     "{TOML_CONFIG}[dns]\nenable = true\nstrict = true\nlisten = '127.0.0.1:1053'\nmode = 'fake-ip'\n{settings}"
                 )).expect("native DNS");
                 assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
-                assert_eq!(loaded.config.dns, yaml.config.dns, "{settings}");
+                assert_eq!(loaded.config.dns.cache_max_size, 8192, "{settings}");
+                let mut expected = yaml.config.dns.clone();
+                // YAML defaults to mihomo's 4096 entries; native keeps 8192.
+                expected.cache_max_size = loaded.config.dns.cache_max_size;
+                assert_eq!(loaded.config.dns, expected, "{settings}");
             }
         }
     }

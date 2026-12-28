@@ -484,6 +484,8 @@ pub struct DnsConfig {
     pub prefer_h3: Option<bool>,
     /// Eviction policy for the DNS answer cache.
     pub cache_algorithm: CacheAlgorithm,
+    /// Maximum number of entries retained by the DNS answer cache.
+    pub cache_max_size: usize,
 }
 
 impl Default for DnsConfig {
@@ -511,6 +513,7 @@ impl Default for DnsConfig {
             direct_nameserver_follow_policy: false,
             prefer_h3: None,
             cache_algorithm: CacheAlgorithm::default(),
+            cache_max_size: 8192,
         }
     }
 }
