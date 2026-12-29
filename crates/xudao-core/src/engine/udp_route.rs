@@ -427,7 +427,7 @@ impl EngineState {
         if self.shared.isolated_exec {
             return None;
         }
-        if group.kind != GroupKind::UrlTest || group.members.len() < 2 {
+        if group.kind != GroupKind::UrlTest || group.disable_udp || group.members.len() < 2 {
             return None;
         }
         let (_, leaf) = self.find_runtime(winner)?;
@@ -441,7 +441,14 @@ impl EngineState {
         {
             return None;
         }
-        let mut plan = Planner::new(self, selected, 443, RoutePurpose::Application, true, false);
+        let mut plan = Planner::new(
+            self,
+            selected,
+            443,
+            RoutePurpose::Application,
+            true,
+            self.has_udp_disabled,
+        );
         let next = plan.choose(name, group, member_depth, false)?.candidate;
         let health = self.group_health_view(name, group);
         if next.via.is_some()

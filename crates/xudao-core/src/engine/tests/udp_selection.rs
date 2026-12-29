@@ -455,6 +455,65 @@ fn fail_two_sessions(state: &EngineState, group: &str) {
 }
 
 #[test]
+fn alignment_follows_the_udp_eligible_alternative_and_respects_a_live_pin() {
+    for (udp, expected) in [(true, "b"), (false, "c")] {
+        let config = xudao_config::parse_mihomo(&format!(
+            r#"
+mixed-port: 7890
+proxies:
+  - {{name: a, type: socks5, server: 127.0.0.1, port: 1}}
+  - {{name: b, type: socks5, server: 127.0.0.1, port: 2, udp: {udp}}}
+  - {{name: c, type: socks5, server: 127.0.0.1, port: 3}}
+proxy-groups:
+  - {{name: auto, type: url-test, proxies: [a, b, c]}}
+rules: ['MATCH,auto']
+"#
+        ))
+        .unwrap()
+        .config;
+        let engine = Engine::new(config).unwrap();
+        let state = engine.current();
+        for (name, delay) in [("a", 5), ("b", 10), ("c", 30)] {
+            engine.health().record(name, Some(delay));
+        }
+        state.refresh_url_test("auto");
+        let tcp = || state.resolve_flow_route("auto", None).unwrap();
+        assert_eq!(tcp().outbound_name, "a");
+        fail_two_sessions(&state, "auto");
+        assert_eq!(route(&state, "auto").outbound_name, expected);
+        assert_eq!(tcp().outbound_name, expected);
+        assert_eq!(engine.group_now("auto").as_deref(), Some(expected));
+
+        engine.select_group("auto", "a").unwrap();
+        assert_eq!(tcp().outbound_name, "a");
+        assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+        assert_eq!(route(&state, "auto").outbound_name, expected);
+    }
+}
+
+#[test]
+fn alignment_respects_disabled_url_test_and_nested_groups() {
+    let engine = Engine::new(config(
+        "  - {name: auto, type: url-test, proxies: [a, blocked, hy]}
+  - {name: blocked, type: select, proxies: [b], disable-udp: true}
+  - {name: off, type: url-test, proxies: [a, b], disable-udp: true}",
+    ))
+    .unwrap();
+    let state = engine.current();
+    for (name, delay) in [("a", 5), ("b", 10), ("hy", 30)] {
+        engine.health().record(name, Some(delay));
+    }
+    fail_two_sessions(&state, "auto");
+    assert!(state.resolve_udp_route("off", None, 443).is_none());
+    assert_eq!(route(&state, "auto").outbound_name, "hy");
+    for (group, expected) in [("off", "a"), ("auto", "hy")] {
+        let tcp = state.resolve_flow_route(group, None).unwrap();
+        assert_eq!(tcp.outbound_name, expected);
+        assert_eq!(engine.group_now(group).as_deref(), Some(expected));
+    }
+}
+
+#[test]
 fn alignment_only_applies_to_unpinned_application_url_test_routes() {
     let engine = Engine::new(config(
         "  - {name: auto, type: url-test, proxies: [a, b]}
