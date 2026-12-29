@@ -3014,6 +3014,10 @@ budget guarantees space to any one flow.
   spare capacity. One reservation covers the wait for a per-flow slot and the
   transfer to the writer, which releases it on dequeue.
 
+When a new flow reuses the same client and destination addresses and ports,
+the writer discards the previous flow's replies still in the queue. This
+happens only after successful admission. A rejected flow leaves them intact.
+
 A full flow table rejects new flows. A byte refusal or a full ingress or
 writer queue drops just the arriving datagram. Discarding a queued packet
 releases its reservation. The 48 MiB total limits queue reservations only.
