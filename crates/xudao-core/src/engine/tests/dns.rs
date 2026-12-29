@@ -1,4 +1,7 @@
 use super::*;
+use hickory_proto::op::{MessageType, Query, ResponseCode};
+use hickory_proto::rr::Name;
+use tokio::net::TcpStream;
 
 fn dns_engine(rules: &[&str]) -> Engine {
     let mut config = Config {
@@ -32,6 +35,115 @@ fn dns_engine(rules: &[&str]) -> Engine {
         ),
     );
     Engine::new(config).expect("DNS engine")
+}
+
+fn listener_config(primary: SocketAddr) -> Config {
+    let mut config = Config::default();
+    add_test_inbound(&mut config);
+    config.dns.enable = true;
+    config.dns.listen = Some(EMBEDDED_DNS_LISTEN);
+    config.dns.use_system_hosts = false;
+    config.dns.nameservers = vec![DnsServerSpec::parse(&format!("udp://{primary}"))];
+    config
+}
+
+#[tokio::test]
+async fn tcp_request_keeps_its_fallback_route_only_until_the_exchange_finishes() {
+    async fn send(stream: &mut TcpStream, message: &Message) {
+        let wire = message.to_vec().unwrap();
+        stream.write_u16(wire.len() as u16).await.unwrap();
+        stream.write_all(&wire).await.unwrap();
+    }
+    async fn receive(stream: &mut TcpStream) -> Message {
+        let mut wire = vec![0; usize::from(stream.read_u16().await.unwrap())];
+        stream.read_exact(&mut wire).await.unwrap();
+        Message::from_vec(&wire).unwrap()
+    }
+
+    timeout(Duration::from_secs(3), async {
+        let primary = UdpSocket::bind(EMBEDDED_DNS_LISTEN).await.unwrap();
+        let fallback = TcpListener::bind(EMBEDDED_DNS_LISTEN).await.unwrap();
+        let mut config = listener_config(primary.local_addr().unwrap());
+        // A named DIRECT leaf exercises the engine dialer on loopback.
+        config
+            .outbounds
+            .insert("local".into(), ConfigOutbound::Direct);
+        config.dns.fallback = vec![DnsServerSpec::parse(&format!(
+            "tcp://{}#local",
+            fallback.local_addr().unwrap()
+        ))];
+        let engine = Arc::new(Engine::new(config.clone()).unwrap());
+        let mut server = engine.clone().start().await.unwrap();
+        let old = Arc::downgrade(&engine.current());
+        let dns = server
+            .addresses()
+            .iter()
+            .find(|(name, _)| name == "dns")
+            .unwrap()
+            .1;
+        let mut client = TcpStream::connect(dns).await.unwrap();
+        let name = Name::from_ascii("reload.test.").unwrap();
+        let mut query = Message::new(7, MessageType::Query, OpCode::Query);
+        query.add_query(Query::query(name.clone(), RecordType::A));
+        send(&mut client, &query).await;
+        let mut buf = [0; 512];
+        let (n, peer) = primary.recv_from(&mut buf).await.unwrap();
+        let first = Message::from_vec(&buf[..n]).unwrap();
+
+        config.outbounds.remove("local");
+        config.dns.nameservers = vec![DnsServerSpec::parse("rcode://refused")];
+        config.dns.fallback.clear();
+        server.reload(config).unwrap();
+        let mut failure = Message::response(first.metadata.id, OpCode::Query);
+        failure.queries = first.queries.clone();
+        failure.metadata.response_code = ResponseCode::ServFail;
+        primary
+            .send_to(&failure.to_vec().unwrap(), peer)
+            .await
+            .unwrap();
+
+        let (mut retry, _) = fallback.accept().await.unwrap();
+        let second = receive(&mut retry).await;
+        assert_eq!(second.queries, first.queries);
+        let mut answer = Message::response(second.metadata.id, OpCode::Query);
+        answer.queries = second.queries;
+        answer.add_answer(Record::from_rdata(name, 60, RData::A(A::new(192, 0, 2, 7))));
+        send(&mut retry, &answer).await;
+        assert_eq!(receive(&mut client).await.answers, answer.answers);
+        assert!(old.upgrade().is_none(), "idle TCP retained the old routes");
+        send(&mut client, &query).await;
+        assert_eq!(
+            receive(&mut client).await.metadata.response_code,
+            ResponseCode::Refused
+        );
+    })
+    .await
+    .expect("DNS fallback across reload");
+}
+
+#[tokio::test]
+async fn cancelling_dashboard_exchange_releases_its_routing_generation() {
+    let primary = UdpSocket::bind(EMBEDDED_DNS_LISTEN).await.unwrap();
+    let config = listener_config(primary.local_addr().unwrap());
+    let engine = Arc::new(Engine::new(config.clone()).unwrap());
+    let mut server = server_without_listeners(&engine);
+    let old = Arc::downgrade(&engine.current());
+    let mut exchange = Box::pin(async {
+        engine
+            .enabled_dns_snapshot()
+            .unwrap()
+            .exchange(Name::from_ascii("reload.test.").unwrap(), RecordType::A)
+            .await
+    });
+    let mut buf = [0; 512];
+    tokio::select! {
+        result = &mut exchange => panic!("unexpected reply: {result:?}"),
+        result = timeout(Duration::from_secs(3), primary.recv_from(&mut buf)) => result.unwrap().unwrap(),
+    };
+    server.reload(config).unwrap();
+    assert!(old.upgrade().is_some());
+    drop(exchange);
+    assert!(old.upgrade().is_none());
 }
 
 #[tokio::test]

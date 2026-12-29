@@ -30,7 +30,7 @@ pub(super) async fn query(
         .map_err(|status| error(status, "E_API_UNAUTHORIZED", "Unauthorized"))?;
     super::authorize_browser_origin(&state, &headers)
         .map_err(|status| error(status, "E_API_FORBIDDEN", "Origin is not allowed"))?;
-    let resolver = state.engine.enabled_dns_resolver().ok_or_else(|| {
+    let resolver = state.engine.enabled_dns_snapshot().ok_or_else(|| {
         error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "E_DNS_DISABLED",
