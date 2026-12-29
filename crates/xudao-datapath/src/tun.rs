@@ -18,7 +18,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::task::{Poll, ready};
 use std::time::{Duration, Instant};
 
@@ -627,9 +627,34 @@ fn spawn_udp(
     (reader, writer)
 }
 
-struct QueuedReply {
+struct ReplyGeneration {
     key: FlowKey,
-    superseded: Arc<AtomicBool>,
+    superseded: AtomicBool,
+    // Set on completion only if the writer still owns replies for this key.
+    retired: OnceLock<Weak<Mutex<FlowTable>>>,
+}
+
+impl Drop for ReplyGeneration {
+    fn drop(&mut self) {
+        if *self.superseded.get_mut() {
+            return;
+        }
+        if let Some(table) = self.retired.get().and_then(Weak::upgrade) {
+            let mut table = lock_table(&table);
+            // A new flow can retire on this key while this destructor waits.
+            if table
+                .pending
+                .get(&self.key)
+                .is_some_and(|entry| std::ptr::eq(entry.as_ptr(), self))
+            {
+                table.pending.remove(&self.key);
+            }
+        }
+    }
+}
+
+struct QueuedReply {
+    generation: Arc<ReplyGeneration>,
     payload: Queued<Vec<u8>>,
 }
 
@@ -639,9 +664,9 @@ impl WriterReplies {
     async fn recv(&mut self) -> Option<Reply> {
         while let Some(reply) = self.0.recv().await {
             // A replacement can win after the old flow handed off its reply.
-            if !reply.superseded.load(Ordering::Relaxed) {
+            if !reply.generation.superseded.load(Ordering::Relaxed) {
                 return Some(Reply {
-                    key: reply.key,
+                    key: reply.generation.key,
                     payload: reply.payload.into_inner(),
                 });
             }
@@ -799,16 +824,20 @@ impl FlowEntry {
 
 struct Registration {
     sender: FlowEntry,
-    superseded: Arc<AtomicBool>,
+    generation: Arc<ReplyGeneration>,
     stop: oneshot::Sender<()>,
 }
 
 impl Registration {
-    fn new(sender: FlowEntry) -> (Self, oneshot::Receiver<()>) {
+    fn new(key: FlowKey, sender: FlowEntry) -> (Self, oneshot::Receiver<()>) {
         let (stop, stopped) = oneshot::channel();
         let registration = Self {
             sender,
-            superseded: Arc::new(AtomicBool::new(false)),
+            generation: Arc::new(ReplyGeneration {
+                key,
+                superseded: AtomicBool::new(false),
+                retired: OnceLock::new(),
+            }),
             stop,
         };
         (registration, stopped)
@@ -817,6 +846,9 @@ impl Registration {
 
 struct FlowTable {
     entries: HashMap<FlowKey, Registration>,
+    // Finished flows occupy no admission slots. The bounded writer owns the
+    // last references and removes each weak entry on final dequeue or drop.
+    pending: HashMap<FlowKey, Weak<ReplyGeneration>>,
     full_warned: bool,
     // try_ingress reserves bytes and copies together. Keep one empty channel
     // so even the first copy has a slot and a refusal allocates no channel.
@@ -866,6 +898,7 @@ impl UdpRelay {
             Self {
                 table: Arc::new(Mutex::new(FlowTable {
                     entries: HashMap::new(),
+                    pending: HashMap::new(),
                     full_warned: false,
                     next: FlowEntry::charged_channel(),
                 })),
@@ -946,22 +979,31 @@ impl UdpRelay {
                 (entry, FlowInput::Plain(Arc::clone(&self.handler), packets))
             }
         };
-        let (registration, stopped) = Registration::new(entry);
-        let superseded = Arc::clone(&registration.superseded);
+        let (registration, stopped) = Registration::new(key, entry);
+        let generation = Arc::clone(&registration.generation);
         let previous = table.entries.insert(key, registration);
-        if let Some(old) = &previous {
-            old.superseded.store(true, Ordering::Relaxed);
-        } else {
+        let retired = if previous.is_none() {
             table.full_warned = false;
+            table.pending.remove(&key).and_then(|entry| entry.upgrade())
+        } else {
+            None
+        };
+        if let Some(old) = previous
+            .as_ref()
+            .map(|old| &old.generation)
+            .or(retired.as_ref())
+        {
+            old.superseded.store(true, Ordering::Relaxed);
         }
         drop(table);
+        // The last writer reference can disappear during admission.
+        drop(retired);
         // Closing ingress need not finish the handler. Wake its drive after unlocking.
         if let Some(old) = previous {
             let _ = old.stop.send(());
         }
         let flow = ActiveFlow {
-            key,
-            superseded,
+            generation,
             stopped,
             table: Arc::clone(&self.table),
             inbound: Arc::clone(&self.inbound),
@@ -976,8 +1018,7 @@ impl UdpRelay {
 // Own the registration before spawning so aborting an unpolled task also
 // removes its sender. Only successful reuse invalidates a flow's final replies.
 struct ActiveFlow {
-    key: FlowKey,
-    superseded: Arc<AtomicBool>,
+    generation: Arc<ReplyGeneration>,
     stopped: oneshot::Receiver<()>,
     table: Arc<Mutex<FlowTable>>,
     inbound: Arc<str>,
@@ -989,16 +1030,25 @@ struct ActiveFlow {
 impl Drop for ActiveFlow {
     fn drop(&mut self) {
         let mut table = lock_table(&self.table);
-        if !self.superseded.load(Ordering::Relaxed) {
-            table.entries.remove(&self.key);
+        if !self.generation.superseded.load(Ordering::Relaxed) {
+            let key = self.generation.key;
+            table.entries.remove(&key);
             table.full_warned = false;
+            // After removing the registration, only this flow and the writer
+            // can hold a strong reference. No new replies can be produced.
+            if Arc::strong_count(&self.generation) > 1 {
+                self.generation
+                    .retired
+                    .get_or_init(|| Arc::downgrade(&self.table));
+                table.pending.insert(key, Arc::downgrade(&self.generation));
+            }
         }
     }
 }
 
 impl ActiveFlow {
     fn metadata(&self) -> xudao_proxy::Result<UdpFlow> {
-        let FlowKey { client, target } = self.key;
+        let FlowKey { client, target } = self.generation.key;
         Ok(UdpFlow {
             target: Target::new(TargetHost::Ip(target.ip()), target.port())?,
             client,
@@ -1067,7 +1117,7 @@ impl ActiveFlow {
                 .await
             }
         };
-        let FlowKey { client, target } = self.key;
+        let FlowKey { client, target } = self.generation.key;
         match result {
             Ok(()) => tracing::debug!(%client, %target, "UDP flow closed"),
             Err(ProxyError::Rejected) => {
@@ -1083,17 +1133,16 @@ impl ActiveFlow {
         charge: impl Fn(&UdpQueues, T) -> Option<Queued<Vec<u8>>>,
     ) -> xudao_proxy::Result<()> {
         // A ready handler could otherwise win select on the very first poll.
-        if self.superseded.load(Ordering::Relaxed) {
+        if self.generation.superseded.load(Ordering::Relaxed) {
             return Ok(());
         }
         // Plain handlers join the reply budget here. Charged handlers and DNS
         // move the existing reservation through both drains until writer dequeue.
         let forward = |payload| {
-            if !self.superseded.load(Ordering::Relaxed)
+            if !self.generation.superseded.load(Ordering::Relaxed)
                 && let Some(payload) = charge(&self.queues, payload)
                 && let Err(TrySendError::Full(_)) = self.writer.try_send(QueuedReply {
-                    key: self.key,
-                    superseded: Arc::clone(&self.superseded),
+                    generation: Arc::clone(&self.generation),
                     payload,
                 })
             {
@@ -1699,9 +1748,10 @@ mod tests {
                 client: v6_client(),
                 target: SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
             };
-            table
-                .entries
-                .insert(key, Registration::new(FlowEntry::Plain(sender.clone())).0);
+            table.entries.insert(
+                key,
+                Registration::new(key, FlowEntry::Plain(sender.clone())).0,
+            );
         }
         receiver
     }
