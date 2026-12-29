@@ -36,6 +36,7 @@ use crate::hosts::{HostMatch, HostsTable, ResolverHosts};
 use crate::policy::{DomainSet, PolicySet};
 use crate::upstream::{Nameserver, NameserverKind, NameserverSet, scan_fragment};
 
+mod answers;
 #[cfg(target_os = "linux")]
 mod evidence;
 mod proxy_cache;
@@ -275,6 +276,37 @@ struct UpstreamRoute {
     pinned: bool,
 }
 
+/// How one query_set call may route its upstreams.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueryScope {
+    /// Ordinary client and target resolution.
+    Normal,
+    /// Direct-only proxy server and bootstrap resolution.
+    Bootstrap,
+    /// Application target resolution that must not create local DNS traffic.
+    Protected,
+}
+
+impl QueryScope {
+    fn direct_only(self) -> bool {
+        self == Self::Bootstrap
+    }
+
+    fn protected(self) -> bool {
+        self == Self::Protected
+    }
+}
+
+/// One accepted upstream answer plus any addresses already validated for the
+/// protected path. Ordinary lookups leave `addresses` empty and keep the
+/// encoded response untouched.
+struct QueryAnswer {
+    response: Vec<u8>,
+    message: Message,
+    local: bool,
+    addresses: Option<Vec<IpAddr>>,
+}
+
 impl UpstreamRoute {
     fn check_session(&self, session: &dyn DnsDatagramSession) -> Result<(), DnsError> {
         if self.pinned
@@ -304,6 +336,10 @@ pub struct Resolver {
     strict: bool,
     respect_rules: bool,
     normal: Arc<NameserverSet>,
+    /// Whether `normal` came from an explicit `nameservers` list rather than
+    /// an implicit default or public fallback. Protected target lookups must
+    /// not use implicit upstreams.
+    normal_explicit: bool,
     fallback: Option<Arc<NameserverSet>>,
     proxy_resolution_sets: Vec<Arc<NameserverSet>>,
     direct: Option<Arc<NameserverSet>>,
@@ -376,6 +412,7 @@ impl Resolver {
 
         // Infrastructure sets must not become regular candidates (or vice versa)
         // just because a strict configuration left one side empty.
+        let normal_explicit = nameservers.is_some();
         let normal = if options.strict {
             nameservers.unwrap_or_else(|| NameserverSet::new(Vec::new()))
         } else {
@@ -462,6 +499,7 @@ impl Resolver {
             strict: options.strict,
             respect_rules: options.respect_rules,
             normal,
+            normal_explicit,
             fallback,
             proxy_resolution_sets,
             direct,
@@ -586,7 +624,7 @@ impl Resolver {
             target,
             addresses,
             &self.proxy_resolution_sets,
-            true,
+            QueryScope::Bootstrap,
             self.query_types(),
         )
         .await
@@ -612,6 +650,73 @@ impl Resolver {
     /// Resolve a proxied datagram destination with the normal target policy.
     pub async fn resolve_proxy_target(&self, host: &str) -> Result<Vec<IpAddr>, DnsError> {
         self.resolve_target(host, None, None).await
+    }
+
+    /// Resolve one real wire address for an application target without
+    /// creating new direct or system DNS traffic.
+    ///
+    /// Strict configurations use the ordinary strict target policy and fail
+    /// closed on an exchange error. Outside strict mode only an explicitly
+    /// proxied primary set is eligible: the matching `nameserver-policy` set,
+    /// or the explicit `nameservers` list when no policy matches. Any
+    /// ineligible primary, missing usable route, or failed optional exchange
+    /// returns `Ok(None)` so the caller keeps the original name. Socket policy
+    /// failures are always propagated.
+    pub async fn resolve_protected_proxy_target(
+        &self,
+        host: &str,
+    ) -> Result<Option<IpAddr>, DnsError> {
+        let host = host.trim();
+        let host = host
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+            .unwrap_or(host)
+            .trim_end_matches('.');
+        if host.is_empty() {
+            return self.protected_answer(host, None);
+        }
+        if let Ok(address) = host.parse::<IpAddr>() {
+            return self.protected_answer(host, self.protected_first(&[address]));
+        }
+
+        let (target, addresses) = self.host_lookup(host);
+        if !addresses.is_empty() {
+            return self.protected_answer(host, self.protected_first(addresses));
+        }
+
+        let candidates = if self.strict {
+            // Ordinary strict candidates: a matching policy is terminal and
+            // proxied fallback entries stay eligible.
+            self.candidate_sets(target, None)
+        } else {
+            let set = match self.policy.match_domain(target) {
+                // A matching policy is terminal even when none of its servers
+                // is safe for a protected lookup.
+                Some(set) => set,
+                None if self.normal_explicit => Arc::clone(&self.normal),
+                None => return Ok(None),
+            };
+            if !self.protected_set_eligible(&set) {
+                return Ok(None);
+            }
+            vec![set]
+        };
+        let result = self
+            .resolve_from_sets(
+                target,
+                target,
+                &[],
+                &candidates,
+                QueryScope::Protected,
+                self.query_types(),
+            )
+            .await;
+        match result {
+            Ok(addresses) => self.protected_answer(host, self.protected_first(&addresses)),
+            Err(error) if error.is_socket_policy_error() => Err(error),
+            Err(error) if self.strict => Err(error),
+            Err(_) => Ok(None),
+        }
     }
 
     async fn resolve_target(
@@ -641,8 +746,100 @@ impl Resolver {
 
         let (target, addresses) = self.host_lookup(host);
         let candidates = self.candidate_sets(target, direct);
-        self.resolve_from_sets(host, target, addresses, &candidates, false, qtypes)
-            .await
+        self.resolve_from_sets(
+            host,
+            target,
+            addresses,
+            &candidates,
+            QueryScope::Normal,
+            qtypes,
+        )
+        .await
+    }
+
+    /// First usable address in A-then-enabled-AAAA order.
+    fn protected_first(&self, addresses: &[IpAddr]) -> Option<IpAddr> {
+        for qtype in self.query_types() {
+            for address in addresses {
+                let address = address.to_canonical();
+                let matches = matches!(
+                    (qtype, address),
+                    (RecordType::A, IpAddr::V4(_)) | (RecordType::AAAA, IpAddr::V6(_))
+                );
+                if matches && let Some(address) = self.protected_target_address(address) {
+                    return Some(address);
+                }
+            }
+        }
+        None
+    }
+
+    fn protected_answer(
+        &self,
+        host: &str,
+        address: Option<IpAddr>,
+    ) -> Result<Option<IpAddr>, DnsError> {
+        match address {
+            Some(address) => Ok(Some(address)),
+            // Strict must never fall back to the legacy domain name.
+            None if self.strict => Err(DnsError::NoAddresses(host.to_owned())),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether every server in the primary set is explicitly pinned to a
+    /// non-DIRECT proxy and cannot require a local bootstrap query.
+    fn protected_set_eligible(&self, set: &NameserverSet) -> bool {
+        !set.is_empty()
+            && set.servers().iter().all(|server| {
+                server.effective_proxy().is_some()
+                    && !server.explicit_rules()
+                    && match &server.kind {
+                        // `UdpHost` can bootstrap its endpoint for some proxy
+                        // dialers; DoQ bootstraps a hostname unconditionally.
+                        NameserverKind::System
+                        | NameserverKind::Rcode(_)
+                        | NameserverKind::UdpHost { .. } => false,
+                        NameserverKind::Quic { host, .. } => {
+                            host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok()
+                        }
+                        _ => true,
+                    }
+            })
+    }
+
+    /// Canonicalize and validate one address for a protected wire target.
+    ///
+    /// This is a denylist, not a general global-unicast guarantee: it rejects
+    /// fake-pool addresses (including IPv4-mapped ones), loopback, unspecified,
+    /// 0.0.0.0/8, shared 100.64.0.0/10, link-local, broadcast, multicast,
+    /// private and ULA addresses.
+    fn protected_target_address(&self, address: IpAddr) -> Option<IpAddr> {
+        let address = address.to_canonical();
+        if self.is_fake_ip(address) {
+            return None;
+        }
+        let real = match address {
+            IpAddr::V4(address) => {
+                let octets = address.octets();
+                !(address.is_loopback()
+                    || address.is_unspecified()
+                    || octets[0] == 0
+                    || (octets[0] == 100 && (octets[1] & 0xc0) == 0x40)
+                    || address.is_link_local()
+                    || address.is_broadcast()
+                    || address.is_multicast()
+                    || address.is_private())
+            }
+            IpAddr::V6(address) => {
+                !(address.is_loopback()
+                    || address.is_unspecified()
+                    || address.is_unicast_link_local()
+                    || address.is_multicast()
+                    || address.is_unique_local())
+            }
+        };
+        real.then_some(address)
     }
 
     fn candidate_sets(
@@ -693,9 +890,11 @@ impl Resolver {
         host: &str,
         addresses: &[IpAddr],
         sets: &[Arc<NameserverSet>],
-        direct_only: bool,
+        scope: QueryScope,
         qtypes: &[RecordType],
     ) -> Result<Vec<IpAddr>, DnsError> {
+        let direct_only = scope.direct_only();
+        let protected = scope.protected();
         let mut last_error = None;
         for qtype in qtypes {
             let matching: Vec<_> = addresses
@@ -755,10 +954,28 @@ impl Resolver {
                     return Ok(addresses);
                 }
                 match self
-                    .query_set(&bytes, request_id, set, direct_only, Some((host, *qtype)))
+                    .query_set(
+                        &bytes,
+                        request_id,
+                        set,
+                        scope,
+                        Some((&request, host, *qtype)),
+                    )
                     .await
                 {
-                    Ok((_, message)) => {
+                    Ok(answer) => {
+                        if protected {
+                            if answer.local {
+                                // The configured nameserver answered locally
+                                // (for example rcode://name_error). This is
+                                // terminal across sets and families.
+                                return Err(DnsError::Policy(
+                                    "a local DNS response code is not a protected target",
+                                ));
+                            }
+                            return Ok(answer.addresses.unwrap_or_default());
+                        }
+                        let message = answer.message;
                         let addresses = extract_addresses(&message, *qtype);
                         let cacheable = key.and_then(|key| {
                             let received_at = Instant::now();
@@ -788,6 +1005,15 @@ impl Resolver {
                         drop(owner);
                         if error.is_socket_policy_error() {
                             return Err(error);
+                        }
+                        if protected && !self.strict {
+                            // A selected DIRECT route is terminal across every
+                            // family; any other exchange failure is optional and
+                            // must not trigger a second lookup. A NODATA result
+                            // still allows the enabled AAAA or another set.
+                            if !matches!(error, DnsError::NoAddresses(_)) {
+                                return Err(error);
+                            }
                         }
                         remember_dns_error(&mut last_error, error);
                     }
@@ -943,7 +1169,7 @@ impl Resolver {
     ) -> Option<Message> {
         let query = request.queries.first()?;
         #[cfg(target_os = "linux")]
-        let evidence = evidence::address_question(request).map(|query| query.name().to_ascii());
+        let evidence = answers::address_question(request).map(|query| query.name().to_ascii());
         let mut response = None;
         for &address in addresses {
             let data = match (query.query_type, address) {
@@ -1115,7 +1341,7 @@ impl Resolver {
             // The cache can outlive routing evidence. Only address questions
             // need decoding, and a hit must never restart the upstream TTL.
             #[cfg(target_os = "linux")]
-            if evidence::address_question(request).is_some()
+            if answers::address_question(request).is_some()
                 && let Ok(message) = Message::from_vec(&cached)
             {
                 self.learn_answers(request, &message, _alias, Some(_expires));
@@ -1123,8 +1349,10 @@ impl Resolver {
             return Ok(cached);
         }
 
-        let (response, message) = self
-            .query_set(request_bytes, request_id, set, false, None)
+        let QueryAnswer {
+            response, message, ..
+        } = self
+            .query_set(request_bytes, request_id, set, QueryScope::Normal, None)
             .await?;
         #[cfg(target_os = "linux")]
         self.learn_answers(request, &message, _alias, None);
@@ -1153,15 +1381,20 @@ impl Resolver {
         &self,
         server: &Nameserver,
         endpoint: &NameserverKind,
-        direct_only: bool,
+        scope: QueryScope,
     ) -> Result<UpstreamRoute, DnsError> {
+        let direct_only = scope.direct_only();
+        let protected = scope.protected();
         // An explicit `#RULES` asks for rule selection in every mode; a plain
-        // untagged upstream only follows rules when globally enabled.
+        // untagged upstream only follows rules when globally enabled. A
+        // non-strict protected lookup never follows rules; strict keeps its
+        // ordinary rules/proxied-system policy.
         let by_rules = !direct_only
+            && (!protected || self.strict)
             && (server.explicit_rules() || (self.respect_rules && server.proxy.is_none()));
-        let pinned =
-            !direct_only && (by_rules || (self.strict && server.effective_proxy().is_some()));
-        if self.strict && !direct_only && !pinned {
+        let pinned = !direct_only
+            && (by_rules || ((self.strict || protected) && server.effective_proxy().is_some()));
+        if (self.strict || protected) && !direct_only && !pinned {
             return Err(DnsError::Policy("a proxied upstream is required"));
         }
         let mut kind = endpoint.clone();
@@ -1189,7 +1422,7 @@ impl Resolver {
                 return Err(DnsError::Policy("invalid DNS upstream route"));
             }
             if leaf.eq_ignore_ascii_case("DIRECT") {
-                if self.strict {
+                if self.strict || protected {
                     return Err(DnsError::Policy("upstream route resolves to DIRECT"));
                 }
                 // Only hostname UDP needs a delegate for direct bootstrap.
@@ -1217,13 +1450,20 @@ impl Resolver {
         request: &[u8],
         request_id: u16,
         set: &NameserverSet,
-        direct_only: bool,
-        lookup: Option<(&str, RecordType)>,
-    ) -> Result<(Vec<u8>, Message), DnsError> {
+        scope: QueryScope,
+        lookup: Option<(&Message, &str, RecordType)>,
+    ) -> Result<QueryAnswer, DnsError> {
+        let direct_only = scope.direct_only();
+        let protected = scope.protected();
         let mut last_error = None;
         let mut attempted = false;
 
         'servers: for server in set.servers() {
+            if protected && !self.strict && matches!(server.kind, NameserverKind::System) {
+                return Err(DnsError::Policy(
+                    "system resolver is not eligible for a protected lookup",
+                ));
+            }
             if direct_only && (server.effective_proxy().is_some() || server.explicit_rules()) {
                 continue;
             }
@@ -1239,7 +1479,12 @@ impl Resolver {
                 response.metadata.response_code = *code;
                 let encoded = encode_message(response.clone())?;
                 self.trace_path(Some(set.id()), "rcode", "local");
-                return Ok((encoded, response));
+                return Ok(QueryAnswer {
+                    response: encoded,
+                    message: response,
+                    local: true,
+                    addresses: None,
+                });
             }
             let path = if direct_only {
                 "proxy-bootstrap"
@@ -1268,10 +1513,16 @@ impl Resolver {
             for endpoint in servers {
                 // The system file supplies addresses, not routing decisions.
                 attempted = true;
-                let route = match self.upstream_route(server, &endpoint.kind, direct_only) {
+                let route = match self.upstream_route(server, &endpoint.kind, scope) {
                     Ok(route) => route,
                     Err(error) if error.is_socket_policy_error() => return Err(error),
                     Err(error) => {
+                        // A selected DIRECT route is terminal for a protected
+                        // non-strict lookup; a merely unavailable server may
+                        // let the next explicitly proxied server answer.
+                        if protected && !self.strict && matches!(error, DnsError::Policy(_)) {
+                            return Err(error);
+                        }
                         self.trace_path(Some(set.id()), path, error.code());
                         remember_dns_error(&mut last_error, error);
                         continue;
@@ -1304,7 +1555,40 @@ impl Resolver {
                                     ResponseCode::ServFail | ResponseCode::Refused
                                 ) =>
                         {
-                            if let Some((host, qtype)) = lookup {
+                            if let Some((request_message, host, qtype)) = lookup {
+                                if protected {
+                                    match answers::terminal_addresses(
+                                        request_message,
+                                        &message,
+                                        qtype,
+                                    ) {
+                                        Ok(addresses) => {
+                                            let usable: Vec<_> = addresses
+                                                .into_iter()
+                                                .filter_map(|address| {
+                                                    self.protected_target_address(address)
+                                                })
+                                                .collect();
+                                            if usable.is_empty() {
+                                                remember_dns_error(
+                                                    &mut last_error,
+                                                    DnsError::NoAddresses(host.to_owned()),
+                                                );
+                                                continue;
+                                            }
+                                            return Ok(QueryAnswer {
+                                                response,
+                                                message,
+                                                local: false,
+                                                addresses: Some(usable),
+                                            });
+                                        }
+                                        Err(error) => {
+                                            remember_dns_error(&mut last_error, error);
+                                            continue;
+                                        }
+                                    }
+                                }
                                 #[cfg(not(target_os = "linux"))]
                                 self.record_answers(&message);
                                 if let Err(error) = validate_address_response(&message, host, qtype)
@@ -1316,7 +1600,12 @@ impl Resolver {
                                     break 'servers;
                                 }
                             }
-                            return Ok((response, message));
+                            return Ok(QueryAnswer {
+                                response,
+                                message,
+                                local: false,
+                                addresses: None,
+                            });
                         }
                         Ok(message) if message.metadata.id != request_id => {
                             DnsError::Invalid(format!("{label}: response id mismatch"))

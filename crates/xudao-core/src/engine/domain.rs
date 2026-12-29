@@ -45,6 +45,10 @@ pub(super) struct FlowTarget {
     original_ip: Option<IpAddr>,
     pub(super) host: Option<String>,
     quic_host_eligible: bool,
+    /// The original destination was an authoritative Fake-IP reverse mapping,
+    /// so a separate numeric wire target may be resolved after admission.
+    /// Cleared if policy explicitly resolves the name through IP-ASN.
+    pub(super) wire_target: bool,
     #[cfg(target_os = "linux")]
     domain: DomainMetadata,
 }
@@ -66,6 +70,11 @@ impl EngineState {
         let target = canonical_target(target);
         let original_ip = target.ip();
         let (target, host) = self.map_target(target)?;
+        // An authoritative Fake-IP reverse mapping is the only origin that may
+        // resolve a separate numeric wire target later: the target was an IP,
+        // the resolver mapped it to its domain, and no sniff was involved. This
+        // is captured before a rewrite, forced DNS association or SNI.
+        let wire_target = original_ip.is_some() && target.domain().is_some();
         // Capture explicit and fake-IP names before a forced DNS lookup can
         // supply the last name seen on a shared IP outside Linux.
         let quic_host_eligible = host.is_some();
@@ -99,6 +108,7 @@ impl EngineState {
                 original_ip,
                 host,
                 quic_host_eligible,
+                wire_target,
                 #[cfg(target_os = "linux")]
                 domain,
             },
@@ -327,6 +337,10 @@ impl EngineState {
                                     .into(),
                             ));
                         };
+                        // The flow already entered IP-ASN DNS. A second protected
+                        // lookup could pick a different address, so keep the
+                        // admitted remote domain for the wire on this flow.
+                        lookup.flow.wire_target = false;
                         ordered.memo = Some(address);
                         ordered.start = index;
                         ordered.allow_ip = false;

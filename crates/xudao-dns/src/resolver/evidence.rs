@@ -1,16 +1,5 @@
+use super::answers::{address_question, terminal_owner};
 use super::*;
-
-const MAX_CNAME_HOPS: usize = 16;
-
-pub(super) fn address_question(request: &Message) -> Option<&Query> {
-    let [query] = request.queries.as_slice() else {
-        return None;
-    };
-    (request.metadata.op_code == OpCode::Query
-        && query.query_class == DNSClass::IN
-        && matches!(query.query_type, RecordType::A | RecordType::AAAA))
-    .then_some(query)
-}
 
 impl Resolver {
     pub(super) fn learn_host(&self, name: &str, address: IpAddr) {
@@ -64,46 +53,6 @@ impl Resolver {
             );
         }
     }
-}
-
-// Answer order is arbitrary. Bound the walk even for cycles, and reject
-// conflicting aliases or a CNAME coexisting with address data at its owner.
-fn terminal_owner<'a>(
-    question: &'a Name,
-    answers: &'a [Record],
-    alias: Option<&'a Name>,
-) -> Option<(&'a Name, u32)> {
-    // Include the synthesized hosts CNAME in the same validation and hop budget.
-    let mut owner = alias.unwrap_or(question);
-    let mut ttl = if alias.is_some() { HOSTS_TTL } else { u32::MAX };
-    for hop in 0..=MAX_CNAME_HOPS {
-        let mut target = (hop == 0 && alias.is_some()).then_some(question);
-        let mut has_address = false;
-        for record in answers {
-            if record.dns_class != DNSClass::IN || !record.name.eq_ignore_root(owner) {
-                continue;
-            }
-            match &record.data {
-                RData::CNAME(CNAME(next)) => {
-                    if record.ttl == 0 || target.is_some_and(|name| name != next) {
-                        return None;
-                    }
-                    ttl = ttl.min(record.ttl);
-                    target = Some(next);
-                }
-                RData::A(_) | RData::AAAA(_) => has_address = true,
-                _ => {}
-            }
-        }
-        let Some(next) = target else {
-            return has_address.then_some((owner, ttl));
-        };
-        if has_address || alias.is_some_and(|original| original.eq_ignore_root(next)) {
-            return None;
-        }
-        owner = next;
-    }
-    None
 }
 
 #[cfg(test)]

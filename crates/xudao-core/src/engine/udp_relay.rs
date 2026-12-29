@@ -3,6 +3,12 @@ use xudao_proxy::udp::QuicInitialFilter;
 use super::*;
 use crate::tracker::TrackedConnection;
 
+/// Strict target resolution may use the full DNS sub-budget and fails closed.
+const STRICT_TARGET_RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// An optional lookup gets one short absolute deadline so a cold QUIC attempt
+/// is not delayed by the full setup window.
+const OPTIONAL_TARGET_RESOLVE_TIMEOUT: Duration = Duration::from_millis(1500);
+
 /// The first automatic group is the only part of the admitted route that
 /// can change on a QUIC retry. Keep the outer selectors in the tracked chain.
 pub(super) struct RetryRoute<'a> {
@@ -96,6 +102,9 @@ pub(super) struct RelayMeta<'a> {
     pub(super) fallback: Option<quic_fallback::Session<'a>>,
     pub(super) admission_deadline: Option<Instant>,
     pub(super) host: Option<&'a str>,
+    /// The admitted flow may resolve a separate numeric wire target. This is
+    /// never derived from sniffing and is cleared for IP-ASN pre-resolved flows.
+    pub(super) wire_target: bool,
     pub(super) inbound_type: InboundType,
     pub(super) tracked: Option<&'a TrackedConnection>,
 }
@@ -325,6 +334,87 @@ enum Admission<'a> {
     NewHost(NewHost),
 }
 
+/// Resolve at most once per relay session, after admission and before the
+/// outbound session opens. Returns a temporary numeric target for the wire
+/// only; the admitted flow, rules, tracker and reply identity keep the domain.
+async fn numeric_wire_target(
+    state: &EngineState,
+    route: &Route<'_>,
+    target: &Target,
+    meta: &RelayMeta<'_>,
+) -> xudao_proxy::Result<Option<Target>> {
+    // Only an authoritative Fake-IP reverse mapping of a domain on application
+    // UDP/443 whose final admitted leaf is Hysteria2 may resolve a wire target.
+    if target.port != 443
+        || !meta.wire_target
+        || !matches!(route.outbound, ProxyOutbound::Hysteria2(_))
+    {
+        return Ok(None);
+    }
+    #[cfg(target_os = "linux")]
+    if state.shared.isolated_exec {
+        return Ok(None);
+    }
+    if !state
+        .sockets
+        .permits(xudao_common::net::SocketPath::Hysteria2)
+    {
+        return Err(xudao_common::net::ProtectError.into());
+    }
+    let Some(host) = target.domain() else {
+        return Ok(None);
+    };
+    let Some(address) =
+        resolve_wire_address(state, state.resolver.resolve_protected_proxy_target(host)).await?
+    else {
+        return Ok(None);
+    };
+    Target::new(TargetHost::Ip(address), target.port).map(Some)
+}
+
+/// One protected lookup under a single absolute DNS sub-budget. Optional mode
+/// is short so a cold QUIC attempt is never delayed by the full setup window;
+/// strict mode may use the full budget and fails closed.
+async fn resolve_wire_address<F>(
+    state: &EngineState,
+    lookup: F,
+) -> xudao_proxy::Result<Option<IpAddr>>
+where
+    F: std::future::Future<Output = std::result::Result<Option<IpAddr>, DnsError>>,
+{
+    let strict = state.resolver.strict();
+    let budget = if strict {
+        STRICT_TARGET_RESOLVE_TIMEOUT
+    } else {
+        OPTIONAL_TARGET_RESOLVE_TIMEOUT
+    };
+    match tokio::time::timeout(budget, lookup).await {
+        Ok(Ok(Some(address))) => Ok(Some(address)),
+        // Optional mode keeps the original domain and never silently fails the
+        // flow; strict never falls back to it.
+        Ok(Ok(None)) if !strict => Ok(None),
+        Ok(Ok(None)) => Err(protected_target_error(DnsError::Policy(
+            "no protected target address was available",
+        ))),
+        Ok(Err(error)) => Err(protected_target_error(error)),
+        // Optional expiry keeps the original domain on the original proxy and
+        // never retries the lookup or re-enters DNS control traffic.
+        Err(_) if !strict => Ok(None),
+        // Strict expiry fails closed as a temporary DNS error, not a transport
+        // timeout, so the setup classifier never cools a leaf.
+        Err(_) => Err(protected_target_error(DnsError::Unavailable(
+            "protected target resolution timed out".to_string(),
+        ))),
+    }
+}
+
+fn protected_target_error(error: DnsError) -> ProxyError {
+    super::proxy_dns_error(
+        error,
+        format_args!("protected target resolution for Hysteria2 UDP failed"),
+    )
+}
+
 impl Client {
     pub(super) async fn relay(
         &mut self,
@@ -367,7 +457,11 @@ impl Client {
                 .map(|policy| quality::UdpFeedback::new(policy, target, route.outbound_name));
             // One allocation per setup keeps the large dial future off the relay
             // state machine; it is dropped as soon as setup settles or cancels.
-            let setup = setup_outbound(Box::pin(route.outbound.connect_udp(target, &state.dialer)));
+            let setup = setup_outbound(Box::pin(async {
+                let resolved = numeric_wire_target(state, route, target, &meta).await?;
+                let wire = resolved.as_ref().unwrap_or(target);
+                route.outbound.connect_udp(wire, &state.dialer).await
+            }));
             // A new SNI can change the route before the first send. Keep the
             // original admission budget even if the new outbound is DIRECT.
             let setup_deadline = self
@@ -713,6 +807,97 @@ rules: ['MATCH,manual']",
 
     fn adaptive_engine() -> Engine {
         Engine::new(adaptive_config()).unwrap()
+    }
+
+    fn strict_engine() -> Engine {
+        let mut config = adaptive_config();
+        config.dns.enable = true;
+        config.dns.strict = true;
+        Engine::new(config).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wire_target_only_follows_authoritative_fake_ip_hysteria_application_udp() {
+        let _guard = tracing::subscriber::set_default(tracing::subscriber::NoSubscriber::new());
+        let engine = adaptive_engine();
+        let state = engine.current();
+        let hysteria = state.resolve_udp_route("manual", None, 443).unwrap();
+        assert!(matches!(hysteria.outbound, ProxyOutbound::Hysteria2(_)));
+        let direct = state.resolve_udp_route(DIRECT, None, 443).unwrap();
+        let domain = Target::parse_authority("video.test:443").unwrap();
+        let eligible = RelayMeta {
+            wire_target: true,
+            ..RelayMeta::default()
+        };
+
+        // Every sentinel returns before any resolver call: missing provenance,
+        // a non-Hysteria2 retry leaf, another port and a literal destination.
+        assert!(
+            numeric_wire_target(&state, &hysteria, &domain, &RelayMeta::default())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            numeric_wire_target(&state, &direct, &domain, &eligible)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let other_port = Target::parse_authority("video.test:53").unwrap();
+        assert!(
+            numeric_wire_target(&state, &hysteria, &other_port, &eligible)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let literal = Target::parse_authority("203.0.113.5:443").unwrap();
+        assert!(
+            numeric_wire_target(&state, &hysteria, &literal, &eligible)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn optional_target_resolution_has_one_short_deadline_and_keeps_the_domain() {
+        let _guard = tracing::subscriber::set_default(tracing::subscriber::NoSubscriber::new());
+        let pending = || std::future::pending::<std::result::Result<Option<IpAddr>, DnsError>>();
+
+        // Optional lookups are bounded by one short absolute deadline and keep
+        // the original domain on the original proxy.
+        let loose = adaptive_engine();
+        let loose_state = loose.current();
+        let started = tokio::time::Instant::now();
+        assert!(
+            resolve_wire_address(&loose_state, pending())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(started.elapsed() >= OPTIONAL_TARGET_RESOLVE_TIMEOUT);
+        assert!(started.elapsed() < STRICT_TARGET_RESOLVE_TIMEOUT);
+
+        // Strict expiry is a typed temporary DNS error: fail closed, but the
+        // setup classifier does not treat Dns as unavailable, so no cooldown.
+        let strict = strict_engine();
+        let strict_state = strict.current();
+        let started = tokio::time::Instant::now();
+        let error = resolve_wire_address(&strict_state, pending())
+            .await
+            .expect_err("strict expiry must fail closed");
+        assert!(started.elapsed() >= STRICT_TARGET_RESOLVE_TIMEOUT);
+        assert!(
+            matches!(
+                &error,
+                ProxyError::Dns {
+                    temporary: true,
+                    ..
+                }
+            ),
+            "strict expiry must be a temporary DNS error: {error:?}"
+        );
     }
 
     fn video_flow() -> UdpFlow {
