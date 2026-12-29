@@ -866,16 +866,12 @@ async fn provider_healthcheck(
 ) -> Result<StatusCode, StatusCode> {
     authorize(&state, &headers)?;
     authorize_browser_origin(&state, &headers)?;
-    let config = state.engine.config();
-    let Some((_, provider)) = find_proxy_provider(&config, &name) else {
+    let view = state.engine.proxy_view();
+    let Some((_, provider)) = find_proxy_provider(view.config(), &name) else {
         return Err(StatusCode::NOT_FOUND);
     };
-    let url = provider
-        .health_check
-        .url
-        .clone()
-        .unwrap_or_else(|| DEFAULT_HEALTH_URL.to_string());
-    let _ = probe_members(&state.engine, &provider.nodes, &url, None).await;
+    let probe = BatchProbe::Provider(provider.health_check.clone());
+    probe_members(&view, &provider.nodes, probe).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1097,12 +1093,12 @@ async fn proxy_delay(
 ) -> Result<Json<Value>, StatusCode> {
     authorize(&state, &headers)?;
     authorize_browser_origin(&state, &headers)?;
-    if !state.engine.knows_proxy(&name) {
+    let view = state.engine.proxy_view();
+    if !view.knows_proxy(&name) {
         return Err(StatusCode::NOT_FOUND);
     }
     let (url, options) = DelayQuery::parse(&uri)?;
-    let delay = state
-        .engine
+    let delay = view
         .probe_delay_with_options(&name, &url, options.deadline, &options.expected)
         .await
         .map_err(|error| {
@@ -1126,17 +1122,22 @@ async fn group_delay(
     };
     let (url, options) = DelayQuery::parse(&uri)?;
     Ok(Json(
-        probe_members(&state.engine, &group.members, &url, Some(Arc::new(options))).await,
+        probe_members(&view, &group.members, BatchProbe::Group(url, options)).await,
     ))
+}
+
+enum BatchProbe {
+    Group(String, DelayOptions),
+    Provider(xudao_config::HealthCheckConfig),
 }
 
 /// Probe members concurrently and report failed or untested members as `0`.
 async fn probe_members(
-    engine: &Arc<Engine>,
+    view: &ProxyView,
     members: &[String],
-    url: &str,
-    options: Option<Arc<DelayOptions>>,
+    probe: BatchProbe,
 ) -> BTreeMap<String, u32> {
+    let probe = Arc::new(probe);
     let mut delays = BTreeMap::new();
     let mut members = members.iter();
     let mut tasks = JoinSet::new();
@@ -1145,30 +1146,26 @@ async fn probe_members(
             let Some(member) = members.next() else {
                 break;
             };
-            if options
-                .as_ref()
-                .is_some_and(|options| options.deadline <= Instant::now())
+            if matches!(&*probe, BatchProbe::Group(_, options) if options.deadline <= Instant::now())
             {
                 delays.insert(member.clone(), 0);
                 continue;
             }
-            let engine = Arc::clone(engine);
+            let view = view.clone();
             let member = member.clone();
-            let url = url.to_string();
-            let options = options.clone();
+            let probe = Arc::clone(&probe);
             tasks.spawn(async move {
-                let delay = match options {
-                    Some(options) => {
-                        engine
-                            .probe_delay_with_options(
-                                &member,
-                                &url,
-                                options.deadline,
-                                &options.expected,
-                            )
-                            .await
+                let delay = match &*probe {
+                    BatchProbe::Group(url, options) => {
+                        view.probe_delay_with_options(
+                            &member,
+                            url,
+                            options.deadline,
+                            &options.expected,
+                        )
+                        .await
                     }
-                    None => engine.probe_delay(&member, &url).await,
+                    BatchProbe::Provider(check) => view.probe_provider_node(&member, check).await,
                 };
                 (member, delay)
             });
@@ -2158,9 +2155,7 @@ rules: ['MATCH,manual']
         assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
     }
 
-    #[tokio::test]
-    async fn provider_healthcheck_probes_provider_nodes() {
-        let health = health_server().await;
+    fn provider_config(health: SocketAddr) -> Config {
         let mut config = Config::default();
         config
             .outbounds
@@ -2186,16 +2181,26 @@ rules: ['MATCH,manual']
                 nodes: vec!["fast".to_string()],
             },
         );
-        let engine = Arc::new(Engine::new(config).expect("engine"));
-        let server = start(
-            engine,
+        config
+    }
+
+    async fn probe_api(engine: &Arc<Engine>) -> ApiServer {
+        start(
+            Arc::clone(engine),
             ApiConfig {
                 listen: "127.0.0.1:0".parse().expect("listen"),
                 secret: None,
             },
         )
         .await
-        .expect("API server");
+        .expect("API server")
+    }
+
+    #[tokio::test]
+    async fn provider_healthcheck_probes_provider_nodes() {
+        let config = provider_config(health_server().await);
+        let engine = Arc::new(Engine::new(config).expect("engine"));
+        let server = probe_api(&engine).await;
 
         let response = request(
             server.address(),
@@ -2220,6 +2225,93 @@ rules: ['MATCH,manual']
         )
         .await;
         assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+    }
+
+    #[tokio::test]
+    async fn provider_healthcheck_honors_status_and_timeout_without_recording_failures() {
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        for (response, delay, timeout_ms, success) in [
+            (TEAPOT_RESPONSE, 0, 0, true),
+            (ok, 0, 0, false),
+            (TEAPOT_RESPONSE, 300, 50, false),
+        ] {
+            let health = health_server_with_response(response, Duration::from_millis(delay)).await;
+            let mut config = provider_config(health);
+            let check = &mut config.proxy_providers.get_mut("sub").unwrap().health_check;
+            check.expected_status = Some(418);
+            check.timeout_ms = Some(timeout_ms);
+            let engine = Arc::new(Engine::new(config).unwrap());
+            engine.health().record("fast", None);
+            let server = probe_api(&engine).await;
+            let result =
+                delay_request(server.address(), "/providers/proxies/sub/healthcheck", "").await;
+            assert!(result.starts_with("HTTP/1.1 204"), "{result}");
+            let entry = engine.health_entry("fast").unwrap();
+            assert_eq!(entry.alive, success);
+            assert_eq!(entry.history.len(), 1 + usize::from(success));
+        }
+    }
+
+    fn add_probe_group(config: &mut Config, queued: &[&str]) {
+        let mut members: Vec<_> = (0..MAX_CONCURRENT_HEALTH_PROBES)
+            .map(|i| format!("n{i}"))
+            .collect();
+        for member in &members {
+            config.outbounds.insert(member.clone(), Outbound::Direct);
+        }
+        members.extend(queued.iter().map(|name| name.to_string()));
+        config.groups.insert(
+            "manual".into(),
+            ProxyGroup::new("manual", GroupKind::Select, members),
+        );
+    }
+
+    async fn pending_probes(listener: &TcpListener) -> Vec<TcpStream> {
+        let mut pending = Vec::new();
+        for _ in 0..MAX_CONCURRENT_HEALTH_PROBES {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_head(&mut stream).await;
+            pending.push(stream);
+        }
+        pending
+    }
+
+    #[tokio::test]
+    async fn provider_healthcheck_shares_the_group_probe_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let health = listener.local_addr().unwrap();
+        let mut config = provider_config(health);
+        add_probe_group(&mut config, &[]);
+        let engine = Arc::new(Engine::new(config).unwrap());
+        let api = probe_api(&engine).await;
+        let query = format!("url=http://{health}/group");
+        let upstream = async {
+            let mut pending = pending_probes(&listener).await;
+            let check = delay_request(api.address(), "/providers/proxies/sub/healthcheck", "");
+            let release = async {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                        .await
+                        .is_err()
+                );
+                pending[0].write_all(TEAPOT_RESPONSE).await.unwrap();
+                let (mut stream, _) = listener.accept().await.unwrap();
+                assert!(
+                    read_head(&mut stream)
+                        .await
+                        .starts_with(b"GET /generate_204 ")
+                );
+                stream.write_all(TEAPOT_RESPONSE).await.unwrap();
+            };
+            let (response, ()) = tokio::join!(check, release);
+            assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+        };
+        let (response, result) = tokio::join!(
+            delay_request(api.address(), "/group/manual/delay", &query),
+            tokio::time::timeout(Duration::from_secs(2), upstream)
+        );
+        result.unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -3075,6 +3167,42 @@ rules: ['MATCH,manual']
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn queued_group_delay_keeps_its_routes_and_cannot_publish_after_reload() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let health = listener.local_addr().unwrap();
+        let mut config = Config::default();
+        add_probe_group(&mut config, &["old", "new"]);
+        config.outbounds.insert("old".into(), Outbound::Direct);
+        config.outbounds.insert("new".into(), Outbound::Reject);
+        let engine = Arc::new(Engine::new(config.clone()).unwrap());
+        let mut core = Arc::clone(&engine).start_embedded().await.unwrap();
+        let api = probe_api(&engine).await;
+        let upstream = async {
+            let pending = pending_probes(&listener).await;
+            config.groups.remove("manual");
+            config.outbounds.insert("old".into(), Outbound::Reject);
+            config.outbounds.insert("new".into(), Outbound::Direct);
+            core.reload(config).unwrap();
+            for mut stream in pending {
+                stream.write_all(TEAPOT_RESPONSE).await.unwrap();
+            }
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_head(&mut stream).await;
+            stream.write_all(TEAPOT_RESPONSE).await.unwrap();
+        };
+        let query = format!("url=http://{health}/group&expected=418");
+        let (response, result) = tokio::join!(
+            delay_request(api.address(), "/group/manual/delay", &query),
+            tokio::time::timeout(Duration::from_secs(2), upstream)
+        );
+        result.unwrap();
+        let delays: BTreeMap<String, u32> = serde_json::from_str(response_body(&response)).unwrap();
+        assert!(delays["old"] > 0);
+        assert_eq!(delays["new"], 0);
+        assert!(engine.health().snapshot().is_empty());
     }
 
     #[tokio::test]

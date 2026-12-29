@@ -4362,13 +4362,14 @@ impl EngineState {
     /// Probe the current route for a proxy or group and record the result.
     async fn probe_delay(
         &self,
+        selected: &Selections,
         name: &str,
         url: &str,
         timeout: Duration,
         expected: &[RangeInclusive<u16>],
     ) -> Result<u32, String> {
         let (outbound_name, outbound) = self
-            .resolve_route(name, 0)
+            .walk_route(name, 0, selected, &mut |_| {})
             .ok_or_else(|| format!("unknown proxy or group `{name}`"))?;
         let unified_delay = self.config.unified_delay.unwrap_or(false);
         let response =
@@ -4786,6 +4787,7 @@ impl EngineState {
 }
 
 /// Outbounds and runtime groups from one published routing snapshot.
+#[derive(Clone)]
 pub struct ProxyView {
     state: Arc<EngineState>,
     selections: Arc<Selections>,
@@ -4802,6 +4804,64 @@ impl ProxyView {
 
     pub fn find_group(&self, name: &str) -> Option<(&str, &ProxyGroup)> {
         self.state.find_group(name)
+    }
+
+    pub fn knows_proxy(&self, name: &str) -> bool {
+        self.state.knows_proxy(name)
+    }
+
+    async fn probe_permit(&self) -> Result<tokio::sync::SemaphorePermit<'_>, String> {
+        self.state
+            .shared
+            .health_probes
+            .acquire()
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Probe this view's route within the dashboard deadline, including admission.
+    pub async fn probe_delay_with_options(
+        &self,
+        name: &str,
+        url: &str,
+        deadline: Instant,
+        expected: &[RangeInclusive<u16>],
+    ) -> Result<u32, String> {
+        timeout_at(deadline, async {
+            let _permit = self.probe_permit().await?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("latency probe timed out".to_string());
+            }
+            self.state
+                .probe_delay(&self.selections, name, url, remaining, expected)
+                .await
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
+    /// A manual provider check gets its per-node timeout after admission, like a
+    /// scheduled check. Only successful dashboard probes update the history.
+    pub async fn probe_provider_node(
+        &self,
+        name: &str,
+        check: &xudao_config::HealthCheckConfig,
+    ) -> Result<u32, String> {
+        let _permit = self.probe_permit().await?;
+        let settings = ProbeSettings::new(check);
+        let expected = settings
+            .expected_status
+            .map_or(200..=299, |status| status..=status);
+        self.state
+            .probe_delay(
+                &self.selections,
+                name,
+                &settings.url,
+                settings.timeout,
+                std::slice::from_ref(&expected),
+            )
+            .await
     }
 
     /// Effective UDP capability of one runtime outbound. Transport capability
@@ -5077,16 +5137,13 @@ impl Engine {
 
     /// Probe the current route for a proxy or group and record the result.
     pub async fn probe_delay(&self, name: &str, url: &str) -> Result<u32, String> {
-        // Keep one snapshot for the whole probe so a concurrent reload cannot
-        // mix routes from two configurations.
-        self.current()
-            .probe_delay(
-                name,
-                url,
-                probe::DEFAULT_PROBE_TIMEOUT,
-                std::slice::from_ref(&(200..=299)),
-            )
-            .await
+        self.probe_delay_with_options(
+            name,
+            url,
+            Instant::now() + probe::DEFAULT_PROBE_TIMEOUT,
+            std::slice::from_ref(&(200..=299)),
+        )
+        .await
     }
 
     /// Probe a dashboard route within a deadline that includes waiting for a probe slot.
@@ -5098,23 +5155,9 @@ impl Engine {
         deadline: Instant,
         expected: &[RangeInclusive<u16>],
     ) -> Result<u32, String> {
-        timeout_at(deadline, async {
-            let _permit = self
-                .shared
-                .health_probes
-                .acquire()
-                .await
-                .map_err(|error| error.to_string())?;
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err("latency probe timed out".to_string());
-            }
-            self.current()
-                .probe_delay(name, url, remaining, expected)
-                .await
-        })
-        .await
-        .map_err(|error| error.to_string())?
+        self.proxy_view()
+            .probe_delay_with_options(name, url, deadline, expected)
+            .await
     }
 
     /// Health entry for an outbound, including check history.
