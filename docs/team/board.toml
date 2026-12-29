@@ -2291,7 +2291,7 @@ status = "done"
 depends_on = ["XUD-687"]
 write_scopes = []
 acceptance = "Check browser request handling before side effects and reject disabled paths before isolated launch."
-result = "XUD-692/707/709 produced 9078b29 with 2,127 plus 132 controller cases. XUD-694 produced 44c6130. XUD-704/708 covered 161 inputs and passed both isolated_exec.py cases, restoring the original TUN module state."
+result = "XUD-692/707/709 produced 9078b29 with 2,127 plus 132 controller cases. XUD-700 independently checked 161 isolation builder inputs for XUD-694 (44c6130). XUD-704/708 verified CLI preflight and passed both isolated_exec.py cases, restoring the original TUN module state."
 
 [[tasks]]
 id = "XUD-705"
@@ -2301,7 +2301,7 @@ status = "done"
 depends_on = ["XUD-687"]
 write_scopes = []
 acceptance = "Preserve direct defaults, strict DNS, redirect routing and rollback while testing active mode selection."
-result = "XUD-696 became 9d015f3. XUD-698 passed 59 assertions and 19 cases. A separate 60-second check confirmed that the next scheduled fetch followed a changed selection."
+result = "XUD-696 became 9d015f3. XUD-698 passed 59 assertions across 11 scenarios. XUD-705 passed 19 separate live geo cases and confirmed in a 60-second poll that the next scheduled fetch followed the changed selection."
 
 [[tasks]]
 id = "XUD-712"
