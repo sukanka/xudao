@@ -1,5 +1,7 @@
 # Android VPN service library
 
+Simplified Chinese translation pending (2026-12-30).
+
 The `:vpn` library requires **Android 14 (API 34) or later**. It connects
 `VpnService` to `AndroidForwarder` without root or an additional kernel version
 requirement. The library uses `minSdk = 34` and `compileSdk = 36`.
@@ -21,6 +23,12 @@ val result = XudaoVpnControl.startIfGranted(context, "work.yaml", PerAppRequest(
 
 The foreground service checks consent again, preflights the private profile, resolves per-app packages, and establishes a nonblocking dual-stack interface at MTU 1500. `ALL` excludes the host. `ALLOW` requires a nonempty list excluding the host. `DENY` adds the host to the exclusions. The library declares a non-exported service with `BIND_VPN_SERVICE`, posts an ongoing disconnect notification and leaves permission dialogs to the host.
 
+Keep the entire active Fake-IP pool inside the VPN. Bundle validation returns
+`E_CONFIG` if a route exclusion overlaps even one address in the default or
+custom pool. If the profile changes after preflight and `dns.enable` differs
+from the setting used to build the interface, native startup returns `E_CONFIG`
+before duplicating the TUN descriptor.
+
 ## Management and teardown
 
 | Kotlin entry                          | Result                                                                                                                                                                                                |
@@ -30,6 +38,11 @@ The foreground service checks consent again, preflights the private profile, res
 | `XudaoVpnControl.stop(context)`       | `CompletableFuture<Int>` with the native stop result after callback and PFD cleanup. Idle stop succeeds and cancels any start still pending in Android. A platform refusal returns `11`.              |
 
 Reload and stats operate on the running service in the host process. Use asynchronous continuations for results on a UI thread. `NativeErrorCode.describe(code)` provides English messages. The service executor serializes management across service recreation. Terminal callbacks carry a process-unique generation. A late callback from an earlier generation is discarded.
+
+If the native worker has not picked up a queued reload within one second,
+the caller cancels it and receives `E_IO` (`11`). The cancelled profile cannot
+take effect later. Once the worker starts applying a reload, the caller waits
+for its result. The one-second limit covers only the queue wait.
 
 Kotlin keeps the original PFD open throughout startup. Before starting Rust,
 it registers mandatory `VpnService.protect(fd)` and optional UID lookup for
