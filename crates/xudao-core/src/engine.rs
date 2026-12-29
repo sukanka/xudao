@@ -3256,7 +3256,7 @@ impl EngineState {
         let mut groups = Vec::new();
         let selected = self.group_selection.load();
         let (outbound_name, outbound) =
-            self.walk_tcp(name, 0, &selected, purpose, &mut |group| {
+            self.walk_tcp(name, 0, &selected, purpose, true, &mut |group| {
                 groups.push(group.to_owned())
             })?;
         Some(Route {
@@ -3289,7 +3289,7 @@ impl EngineState {
         on_group: &mut impl FnMut(&str),
     ) -> Option<(&'a str, &'a ProxyOutbound)> {
         let purpose = RoutePurpose::Infrastructure;
-        self.walk_tcp(name, depth, selected, purpose, on_group)
+        self.walk_tcp(name, depth, selected, purpose, false, on_group)
     }
 
     fn walk_tcp<'a>(
@@ -3298,6 +3298,7 @@ impl EngineState {
         depth: usize,
         selected: &Selections,
         purpose: RoutePurpose,
+        allow_udp_alignment: bool,
         on_group: &mut impl FnMut(&str),
     ) -> Option<(&'a str, &'a ProxyOutbound)> {
         if depth > 16 {
@@ -3333,18 +3334,29 @@ impl EngineState {
                 return Some((leaf, outbound));
             }
         };
-        let (member, purpose) = if purpose == RoutePurpose::Application
-            && group.kind != GroupKind::Select
-        {
-            let alternative = self.udp_alternative(canonical, group, selected, depth + 1, &member);
-            (
-                alternative.unwrap_or(&member),
-                RoutePurpose::NestedApplication,
-            )
-        } else {
-            (&member, purpose)
-        };
-        self.walk_tcp(member, depth + 1, selected, purpose, on_group)
+        // A disabled selector rules out alignment for its entire path. Keep
+        // ordinary application ranking and setup retries on the TCP route.
+        let allow_udp_alignment = allow_udp_alignment && !group.disable_udp;
+        let (member, purpose) =
+            if purpose == RoutePurpose::Application && group.kind != GroupKind::Select {
+                let member = if allow_udp_alignment {
+                    self.udp_alternative(canonical, group, selected, depth + 1, &member)
+                        .unwrap_or(&member)
+                } else {
+                    &member
+                };
+                (member, RoutePurpose::NestedApplication)
+            } else {
+                (&member, purpose)
+            };
+        self.walk_tcp(
+            member,
+            depth + 1,
+            selected,
+            purpose,
+            allow_udp_alignment,
+            on_group,
+        )
     }
 
     #[cfg(target_os = "linux")]

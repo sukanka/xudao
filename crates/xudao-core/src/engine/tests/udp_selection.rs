@@ -514,6 +514,34 @@ fn alignment_respects_disabled_url_test_and_nested_groups() {
 }
 
 #[test]
+fn alignment_stops_at_a_udp_disabled_selector_only_on_that_path() {
+    let engine = Engine::new(config(
+        "  - {name: auto, type: url-test, proxies: [a, b]}
+  - {name: inner, type: select, proxies: [auto]}
+  - {name: off, type: select, proxies: [inner], disable-udp: true}
+  - {name: outer, type: select, proxies: [off, inner]}",
+    ))
+    .unwrap();
+    let state = engine.current();
+    engine.select_group(GLOBAL, "outer").unwrap();
+    let tcp = || state.resolve_flow_route(GLOBAL, None).unwrap();
+    assert_eq!(tcp().outbound_name, "a");
+    fail_two_sessions(&state, "auto");
+    assert_eq!(engine.group_now("auto").as_deref(), Some("b"));
+    assert!(state.resolve_udp_route(GLOBAL, None, 443).is_none());
+    let blocked = tcp();
+    assert_eq!(blocked.groups, [GLOBAL, "outer", "off", "inner", "auto"]);
+    assert_eq!(blocked.outbound_name, "a");
+    assert!(blocked.tcp.is_some());
+
+    engine.select_group("outer", "inner").unwrap();
+    assert_eq!(route(&state, GLOBAL).outbound_name, "b");
+    assert_eq!(tcp().outbound_name, "b");
+    engine.select_group("auto", "a").unwrap();
+    assert_eq!(tcp().outbound_name, "a");
+}
+
+#[test]
 fn alignment_only_applies_to_unpinned_application_url_test_routes() {
     let engine = Engine::new(config(
         "  - {name: auto, type: url-test, proxies: [a, b]}
