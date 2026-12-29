@@ -7,9 +7,10 @@ import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 
 /** Linux fixture for the service ABI, including callbacks from a Rust-created thread. */
@@ -19,6 +20,8 @@ public final class NativeBridge {
     private static native int nativeSubscriptionStatus(String root, String profile, int mtu);
     private static native int nativeStart(long generation, String root, String profile, int fd, int mtu);
     private static native int nativeStartGlobalNodes(long generation, String root, String profile, int fd, int mtu);
+    private static native int nativeStartChecked(long generation, String root, String profile, int fd, int mtu,
+                                                 boolean globalNodes, boolean dnsEnabled);
     private static native int nativeUpdateGlobalNodes(long generation, String profile);
     private static native int nativeStop(long generation);
     private static native int nativeUpdateConfig(long generation, String profile);
@@ -29,8 +32,8 @@ public final class NativeBridge {
     private static native int nativeRevokeSocketProtector();
     private static final LinkedBlockingQueue<String> events = new LinkedBlockingQueue<>();
 
-    private static final CountDownLatch protecting = new CountDownLatch(1);
-    private static final CountDownLatch release = new CountDownLatch(1);
+    private static final Semaphore protecting = new Semaphore(0);
+    private static final Semaphore release = new Semaphore(0);
     private static volatile boolean ownerFound;
     private static volatile boolean probing;
     private static volatile boolean probeProtected;
@@ -46,10 +49,17 @@ public final class NativeBridge {
             probeProtected = fd >= 0;
             return probeProtected;
         }
-        expect(fd >= 0 && ownerFound);
-        protecting.countDown();
-        expect(release.await(20, TimeUnit.SECONDS));
+        expect(fd >= 0);
+        protecting.release();
+        expect(release.tryAcquire(20, TimeUnit.SECONDS));
         return false;
+    }
+
+    private static CompletableFuture<String> blockProbe(long generation) throws Exception {
+        var probe = CompletableFuture.supplyAsync(() ->
+            nativeControl(generation, "{\"op\":\"probe\",\"name\":\"local\"}"));
+        expect(protecting.tryAcquire(3, TimeUnit.SECONDS));
+        return probe;
     }
 
     public static int lookupConnectionOwnerUid(int proto, String local, int lp, String remote, int rp) {
@@ -69,7 +79,7 @@ public final class NativeBridge {
 
     private static void expectProfile(String root, String file, int code, boolean dns, boolean routing) {
         String profile = root + "/" + file;
-        String expected = "{\"code\":" + code + ",\"dns\":" + dns + ",\"routing\":" + routing + "}";
+        String expected = "{\"code\":" + code + ",\"dns\":" + dns + ",\"fakeIpRange\":null,\"routing\":" + routing + "}";
         expect(expected.equals(nativeProfileInfo(root, profile, 1500)));
         expect(nativeValidateConfig(root, profile, 1500) == code);
     }
@@ -83,6 +93,26 @@ public final class NativeBridge {
                 catch (java.io.IOException closed) { return false; }
             }).count();
         }
+    }
+
+    private static void checkDnsReplacement(long id, String root, int fd, boolean dns, boolean global) throws Exception {
+        String nodes = Files.readString(Path.of(root, "proxy-only.yaml"));
+        Path profile = Files.createTempFile(Path.of(root), "active", ".yaml");
+        Files.writeString(profile, nodes + "dns: {enable: " + dns + "}\n");
+        expectProfile(root, profile.getFileName().toString(), 0, dns, true);
+        Path next = Files.createTempFile(Path.of(root), "next", ".yaml");
+        Files.writeString(next, nodes + "dns: {enable: " + !dns + "}\n");
+        Files.move(next, profile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+
+        // Even a bad descriptor must not be touched until the topology matches.
+        String path = profile.toString();
+        expect(nativeStartChecked(id, root, path, Integer.MAX_VALUE, 1500, global, dns) == 2);
+        expect(nativeStartChecked(id, root, path, fd, 1500, global, dns) == 2);
+        expect(aliases(fd) == 1 && STOPPED.equals(nativeControl(id, DASHBOARD)));
+        expectProfile(root, profile.getFileName().toString(), 0, !dns, true);
+        expect(nativeStartChecked(id, root, path, fd, 1500, global, !dns) == 0);
+        expect(aliases(fd) == 2 && nativeControl(id, DASHBOARD).contains(global ? "\"mode\":\"global\"" : "\"mode\":\"rule\""));
+        expect(nativeStop(id) == 0 && (id + "/0").equals(events.poll(5, TimeUnit.SECONDS)) && aliases(fd) == 1);
     }
 
     private static void checkRequest(BufferedReader reader, String firstLine) throws Exception {
@@ -164,6 +194,9 @@ public final class NativeBridge {
         // Offline preflight must work before socket protection is registered.
         expectProfile(root, "vpn.yaml", 0, false, true);
         expectProfile(root, "dns-only.yaml", 0, true, false);
+        expectProfile(root, "fake-disabled.yaml", 0, false, false);
+        expect(nativeProfileInfo(root, root + "/fake.yaml", 1500).contains("\"fakeIpRange\":\"198.18.0.0/15\""));
+        expect(nativeProfileInfo(root, root + "/custom.yaml", 1500).contains("\"fakeIpRange\":\"192.168.50.0/24\""));
         expectProfile(root, "proxy-only.yaml", 0, false, true);
         expectProfile(root, "group-only.yaml", 0, false, true);
         expectProfile(root, "defaults.yaml", 0, false, false);
@@ -184,7 +217,7 @@ public final class NativeBridge {
         }
         expect(nativeSubscriptionStatus(root, root + "/unsupported.yaml", 1500) == 10);
         expect(nativeSubscriptionStatus(root, profile, 0) == 1);
-        expect("{\"code\":1,\"dns\":false,\"routing\":false}".equals(nativeProfileInfo(root, profile, 0)));
+        expect("{\"code\":1,\"dns\":false,\"fakeIpRange\":null,\"routing\":false}".equals(nativeProfileInfo(root, profile, 0)));
         expect(nativeValidateConfig(null, profile, 1500) == 1);
         expect(nativeValidateConfig(root, "/" + "a".repeat(4096), 1500) == 1);
         expect(nativeValidateConfig(root, root + "/" + (char) 0xd800, 1500) == 1);
@@ -215,18 +248,27 @@ public final class NativeBridge {
         expect(aliases(hangup) == 1 && nativeStop(4) == 0);
         expect(nativeStart(5, root, root + "/flow.yaml", traffic, 1500) == 0);
         try {
-            expect(protecting.await(5, TimeUnit.SECONDS));
+            expect(protecting.tryAcquire(5, TimeUnit.SECONDS) && ownerFound);
             String flows = nativeControl(5, "{\"op\":\"connections\"}");
             expect(flows.contains("\"chain\":[\"DIRECT\",\"Inner\",\"Outer\"]"));
             expect(flows.contains("\"target\":\"127.0.0.1:39001\"") && !flows.contains("10.111.0.1"));
             expect(flows.contains("\"network\":\"udp\"") && flows.contains("\"id\":1"));
             expect(OK.equals(nativeControl(5, "{\"op\":\"close\",\"id\":1}")));
-            expect(nativeStop(5) == 12 && nativeStop(5) == 12);
+            // Both runtime threads are in protectFd. A queued reload must give
+            // the lifecycle executor back to stop before either callback returns.
+            var probe = blockProbe(5);
+            var stop = CompletableFuture.supplyAsync(() -> {
+                expect(nativeUpdateConfig(5, profile) == 11);
+                return nativeStop(5);
+            });
+            expect(stop.get(8, TimeUnit.SECONDS) == 12);
+            expect(nativeStop(5) == 12 && aliases(traffic) == 1);
+            expect(STOPPED.equals(probe.get(2, TimeUnit.SECONDS)));
             expect(STOPPED.equals(nativeControl(5, DASHBOARD)));
             expect(nativeRevokeSocketProtector() == 0 && nativeInstallSocketProtector() == 3);
             expect(nativeStart(6, root, profile, idle, 1500) == 3);
         } finally {
-            release.countDown();
+            release.release(2);
         }
         expect("5/0".equals(events.poll(6, TimeUnit.SECONDS)) && aliases(traffic) == 1);
         expect(nativeInstallSocketProtector() == 0);
@@ -237,6 +279,25 @@ public final class NativeBridge {
         expect(nativeUpdateGlobalNodes(6, root + "/proxy-only.yaml") == 0);
         expect(nativeControl(6, DASHBOARD).contains("\"mode\":\"global\""));
         expect(nativeControl(6, "{\"op\":\"groups\"}").contains("\"now\":\"local\""));
+        // Let the same generation resume. A rejected topology change behind the
+        // cancelled reload proves the worker drained it without changing mode.
+        var first = blockProbe(6);
+        var second = blockProbe(6);
+        try {
+            expect(nativeUpdateConfig(6, root + "/direct.yaml") == 11);
+            expect(nativeUpdateConfig(6, root + "/dns.yaml") == 11); // Queue still full.
+        } finally {
+            release.release(2);
+        }
+        expect("{\"code\":11}".equals(first.get(3, TimeUnit.SECONDS)));
+        expect("{\"code\":11}".equals(second.get(3, TimeUnit.SECONDS)));
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        int code;
+        while ((code = nativeUpdateConfig(6, root + "/dns.yaml")) == 11 && System.nanoTime() < deadline) {
+            Thread.sleep(1);
+        }
+        expect(code == 7);
+        expect(nativeControl(6, DASHBOARD).contains("\"mode\":\"global\""));
         for (String file : NEED_POLICY) expect(nativeUpdateGlobalNodes(6, root + file) == 2);
         for (String file : new String[] { "/direct.yaml", "/global.yaml", "/reject.yaml" }) {
             expect(nativeUpdateGlobalNodes(6, root + file) == 2);
@@ -248,8 +309,11 @@ public final class NativeBridge {
         expect(nativeStop(6) == 0 && "6/0".equals(events.poll(5, TimeUnit.SECONDS)));
         expect(nativeRevokeSocketProtector() == 0 && nativeRevokeSocketProtector() == 0);
         expect(nativeInstallSocketProtector() == 0);
-        expect(nativeStartGlobalNodes(7, root, root + "/nodes.toml", idle, 1500) == 0);
-        expect(nativeControl(7, DASHBOARD).contains("\"mode\":\"global\""));
+        expect(nativeStartChecked(7, root, profile, idle, 1500, true, false) == 2);
+        checkDnsReplacement(7, root, idle, true, true);
+        checkDnsReplacement(8, root, idle, false, false);
+        expect(nativeStartGlobalNodes(9, root, root + "/nodes.toml", idle, 1500) == 0);
+        expect(nativeControl(9, DASHBOARD).contains("\"mode\":\"global\""));
         expect(aliases(idle) == 2);
         // The parent checks peer EOF after an exit with both descriptors live.
         Runtime.getRuntime().halt(0);

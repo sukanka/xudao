@@ -260,11 +260,16 @@ fn url_test_keeps_a_missing_choice_only_until_its_failure_threshold() {
     state.refresh_url_test("auto");
     assert_eq!(engine.health().selected("auto").as_deref(), Some(DIRECT));
 
-    for expected in [DIRECT, REJECT] {
+    for (expected, latest) in [(DIRECT, None), (REJECT, Some(200))] {
         engine.health().record(DIRECT, None);
         state.refresh_url_test("auto");
         assert_eq!(engine.health().selected("auto").as_deref(), Some(expected));
         assert_eq!(engine.group_now("auto").as_deref(), Some(expected));
+        let (now, delay, health) = engine.group_preview("auto").unwrap();
+        assert_eq!(now, expected);
+        assert_eq!(delay, latest.unwrap_or(0));
+        assert_eq!(health.unwrap().history.back().unwrap().delay, latest);
+        assert_eq!(engine.delay("auto"), Some(200));
         assert_eq!(engine.delay(DIRECT), None);
         assert!(!engine.is_alive(DIRECT));
     }
@@ -274,6 +279,71 @@ fn url_test_keeps_a_missing_choice_only_until_its_failure_threshold() {
     engine.health().record(DIRECT, None);
     state.refresh_url_test("auto");
     assert_eq!(engine.health().selected("auto").as_deref(), Some(REJECT));
+}
+
+#[test]
+fn preview_keeps_empty_and_unmeasured_members_at_zero() {
+    let mut config = Config::default();
+    config
+        .groups
+        .insert("auto".into(), group("auto", GroupKind::UrlTest));
+    config.groups.insert(
+        "empty".into(),
+        ProxyGroup::new("empty", GroupKind::LoadBalance, Vec::new()),
+    );
+    let engine = Engine::new(config).unwrap();
+    engine.health().set_selected("auto", DIRECT);
+    engine.health().record(REJECT, Some(99));
+    let view = engine.proxy_view();
+    for (name, member) in [("auto", DIRECT), ("empty", "")] {
+        let (now, delay, health, udp) = view.group_view(name).unwrap();
+        assert_eq!(now, member);
+        assert_eq!(delay, 0);
+        assert!(health.is_none());
+        assert!(udp);
+    }
+    assert!(view.group_view("missing").is_none());
+}
+
+#[test]
+fn nested_preview_uses_the_selected_revision_without_rotating_a_pool() {
+    let mut config = Config::default();
+    let mut pool = group("Pool", GroupKind::LoadBalance);
+    pool.lazy = Some(true);
+    config.groups.insert("Pool".into(), pool);
+    config.groups.insert(
+        "Pick".into(),
+        ProxyGroup::new(
+            "Pick",
+            GroupKind::Select,
+            vec!["Pool".into(), REJECT.into()],
+        ),
+    );
+    let engine = Engine::new(config).unwrap();
+    engine.select_group(GLOBAL, "Pick").unwrap();
+    engine.health().record(DIRECT, Some(70));
+    engine.health().record(REJECT, Some(10));
+    let old = engine.proxy_view();
+    engine.select_group("Pick", REJECT).unwrap();
+    let current = engine.proxy_view();
+    for (view, expected) in [(&old, 70), (&current, 10), (&old, 70)] {
+        let (now, delay, health, _) = view.group_view(GLOBAL).unwrap();
+        assert_eq!(now, "Pick");
+        assert_eq!(delay, expected);
+        assert_eq!(
+            health.unwrap().history.back().unwrap().delay,
+            Some(expected)
+        );
+    }
+    let state = engine.current();
+    assert_eq!(state.balance_index("Pool", Rotation::Shared, false), 0);
+    assert!(
+        !state.group_health["Pool"]
+            .activation
+            .as_ref()
+            .unwrap()
+            .is_active()
+    );
 }
 
 #[test]

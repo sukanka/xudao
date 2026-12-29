@@ -1,6 +1,6 @@
 # Linux 发行版打包
 
-本页翻译了[英文指南](../../packaging-linux.md)的配置文件说明、发布流程和第 4 节，其余章节待翻译。以英文版为准。
+本页涵盖[英文指南](../../packaging-linux.md)的配置文件说明、发布流程、Debian 架构检查和第 4 节，其余章节待翻译。以英文版为准。
 
 ## 配置文件
 
@@ -23,6 +23,14 @@ Linux 压缩包中的 `config.full.toml` 和 `config.full.zh-CN.toml` 与 `minim
 可复用的 CI 与 netns 检查与打包并行执行，每夜发布需等待两者完成。Android 和 Linux 交叉构建等独立工作流也可能在同一次推送中运行，
 但 Release 既不等待它们，也不会被它们阻塞。
 标签 `nightly-YYYY-MM-DDTHHMMSSZ-<sha>` 使用 UTC 提交时间，软件包版本号为 `<Cargo 版本号>.r<工作流运行编号>.g<提交 SHA 前 7 位>`。
+
+## Debian 架构检查
+
+跨架构构建 Debian 软件包时，须同时指定 `--arch ARCH` 和 `--version VERSION`。
+支持 `amd64`、`arm64`、`armhf`、`i386` 和 `riscv64`。构建脚本在可选的符号剥离后用 `python3`
+核对暂存程序的 ELF 位数、字节序和机器类型。只有未指定 `--version` 的本机架构构建才会运行输入程序读取版本号。
+`packaging/debian/validate-deb.sh` 使用 `dpkg-deb`、`tar` 和 `python3`，按包内 `Architecture`
+字段核对解包后的程序，无需运行该程序。[完整构建步骤](../../packaging-linux.md#3-debian-deb)
 
 ## 4. Arch 软件包
 

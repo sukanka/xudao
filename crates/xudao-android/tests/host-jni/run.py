@@ -22,6 +22,9 @@ with tempfile.TemporaryDirectory() as tmp:
         "bad.yaml": "dns: [",
         "bad-dns.yaml": "dns: {enable: true, nameserver: ['127.0.0.1:0']}\nrules: ['MATCH,DIRECT']\n",
         "dns-only.yaml": "dns: {enable: true}\n",
+        "fake-disabled.yaml": "dns: {enable: false, enhanced-mode: fake-ip}\n",
+        "fake.yaml": "dns: {enable: true, enhanced-mode: fake-ip}\n",
+        "custom.yaml": "dns: {enable: true, enhanced-mode: fake-ip, fake-ip-range: 192.168.50.1/24}\n",
         "proxy-only.yaml": nodes,
         "profile-global-0123456789abcdef0123456789abcdef.yaml": nodes,
         "direct.yaml": nodes + "mode: direct\n",
@@ -43,7 +46,7 @@ with tempfile.TemporaryDirectory() as tmp:
         "defaults.yaml": "{}\n",
         "expired.yaml": "message: expired\n",
         "unsupported.yaml": "routing-mark: 42\n",
-        "flow.yaml": """dns: {enable: false}
+        "flow.yaml": nodes + """dns: {enable: false}
 proxy-groups:
   - {name: Outer, type: select, proxies: [Inner]}
   - {name: Inner, type: select, proxies: [DIRECT]}

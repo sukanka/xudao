@@ -15,6 +15,7 @@ use crate::dialer::Dialer;
 use crate::error::{ProxyError, Result};
 use crate::profile_tls::{ProfileTlsStream, connect_profile};
 use crate::target::{Target, TargetHost};
+use crate::transport::relay::{self, DUPLEX_BUFFER, Lifetime};
 use crate::transport::{
     ProxyTransport, StreamTransport, connect_transport_with_profile, write_handshake,
 };
@@ -25,7 +26,6 @@ mod xudp;
 #[cfg(test)]
 mod xudp_tests;
 
-const DUPLEX_BUFFER: usize = 64 * 1024;
 const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const UDP_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const VISION_ADDON: &[u8] = b"\x0a\x10xtls-rprx-vision";
@@ -80,16 +80,16 @@ pub(crate) async fn connect(
     )
     .await?;
 
-    let (plain, server_side) = tokio::io::duplex(DUPLEX_BUFFER);
-    let relay = tokio::spawn(async move {
-        if let Err(error) = relay(server_side, stream, pooled).await {
+    let owner = if pooled {
+        relay::Owner::Pool
+    } else {
+        relay::Owner::Stream
+    };
+    Ok(relay::spawn(owner, |server_side, lifetime| async move {
+        if let Err(error) = relay(server_side, stream, pooled, lifetime).await {
             tracing::debug!(%error, "VLESS stream closed with error");
         }
-    });
-    Ok(ProxyTransport {
-        io: Box::new(plain),
-        relay: Some(relay),
-    })
+    }))
 }
 
 fn parse_uuid(uuid: &str) -> Result<Uuid> {
@@ -349,6 +349,7 @@ async fn relay(
     server_side: tokio::io::DuplexStream,
     stream: BoxedStream,
     pooled: bool,
+    lifetime: Lifetime,
 ) -> Result<()> {
     let (mut plain_read, mut plain_write) = split(server_side);
     let (mut remote_read, mut remote_write) = split(stream);
@@ -377,7 +378,7 @@ async fn relay(
         Ok::<(), ProxyError>(())
     };
 
-    tokio::try_join!(uplink, downlink)?;
+    tokio::try_join!(uplink, lifetime.downlink(downlink))?;
     Ok(())
 }
 
@@ -390,7 +391,12 @@ mod tests {
     async fn pooled_transport_accepts_a_delayed_response_header() {
         let (mut client, client_relay) = tokio::io::duplex(64);
         let (mut upstream, upstream_relay) = tokio::io::duplex(64);
-        let relay = tokio::spawn(relay(client_relay, Box::new(upstream_relay), true));
+        let relay = tokio::spawn(relay(
+            client_relay,
+            Box::new(upstream_relay),
+            true,
+            Lifetime::default(),
+        ));
 
         tokio::time::sleep(RESPONSE_HEADER_TIMEOUT + Duration::from_secs(1)).await;
         upstream.write_all(b"\0\0reply").await.unwrap();

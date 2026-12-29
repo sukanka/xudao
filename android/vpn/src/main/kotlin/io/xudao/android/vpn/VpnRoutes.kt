@@ -21,7 +21,18 @@ internal object VpnRoutes {
     private const val MAX_ROUTES = 512
     private val cidr = Regex("([0-9a-fA-F:.]{2,45})/(0|[1-9][0-9]{0,2})")
 
-    class Plan(val excluded: Set<VpnRoute>, val included: List<VpnRoute>)
+    class Plan(val excluded: Set<VpnRoute>, val included: List<VpnRoute>) {
+        // Even a single excluded address could be returned to a VPN client.
+        fun captures(pool: VpnRoute): Boolean {
+            val network = pool.address.address
+            return excluded.none { hole ->
+                val other = hole.address.address
+                network.size == other.size && (0 until minOf(pool.prefix, hole.prefix)).all {
+                    network.bit(it) == other.bit(it)
+                }
+            }
+        }
+    }
 
     private val defaults = Plan(emptySet(), listOf(
         VpnRoute(InetAddress.getByAddress(ByteArray(4)), 0),
@@ -89,7 +100,7 @@ internal object VpnRoutes {
                         reader.beginArray()
                         while (reader.hasNext()) {
                             require(exclusions.size < MAX_EXCLUSIONS && reader.peek() == JsonToken.STRING)
-                            exclusions.add(parse(reader.nextString()))
+                            exclusions.add(parseExclusion(reader.nextString()))
                         }
                         reader.endArray()
                     }
@@ -117,7 +128,7 @@ internal object VpnRoutes {
 
     private fun ByteArray.bit(index: Int) = this[index / 8].toInt() and (0x80 ushr (index % 8)) != 0
 
-    private fun parse(value: String): VpnRoute {
+    fun parseNetwork(value: String): VpnRoute {
         val (literal, length) = requireNotNull(cidr.matchEntire(value)).destructured
         val ipv6 = ':' in literal
         val family = if (ipv6) OsConstants.AF_INET6 else OsConstants.AF_INET
@@ -127,10 +138,18 @@ internal object VpnRoutes {
         val prefix = length.toInt()
         require(network.size * 8 == bits && prefix <= bits)
         require((prefix until bits).none { network.bit(it) })
+        return VpnRoute(address, prefix)
+    }
+
+    private fun parseExclusion(value: String): VpnRoute {
+        val route = parseNetwork(value)
+        val network = route.address.address
+        val ipv6 = network.size == 16
+        val family = if (ipv6) OsConstants.AF_INET6 else OsConstants.AF_INET
         val dns = if (ipv6) XudaoVpnService.DNS_V6 else XudaoVpnService.DNS_V4
         val assigned = requireNotNull(Os.inet_pton(family, dns)).address
-        require((0 until prefix).any { network.bit(it) != assigned.bit(it) })
-        return VpnRoute(address, prefix)
+        require((0 until route.prefix).any { network.bit(it) != assigned.bit(it) })
+        return route
     }
 
     // Split only prefixes containing a hole. Each emitted subtree is maximal, even for overlapping exclusions.

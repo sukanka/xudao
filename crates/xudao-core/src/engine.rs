@@ -217,6 +217,23 @@ pub(crate) struct EngineState {
     shared: Arc<SharedState>,
 }
 
+impl AsRef<Resolver> for EngineState {
+    fn as_ref(&self) -> &Resolver {
+        &self.resolver
+    }
+}
+
+/// Keep the routes behind the resolver's weak DNS dialer alive for one query.
+pub struct DnsSnapshot(Arc<EngineState>);
+
+impl std::ops::Deref for DnsSnapshot {
+    type Target = Resolver;
+
+    fn deref(&self) -> &Resolver {
+        &self.0.resolver
+    }
+}
+
 struct RuntimeOutbound {
     proxy: ProxyOutbound,
     udp: Option<udp_route::UdpHealth>,
@@ -620,7 +637,7 @@ pub(crate) struct RunningGeneration {
     _hybrid: Option<xudao_datapath::tun::HybridServer>,
     #[cfg(target_os = "linux")]
     _egress: Option<EgressMonitor>,
-    dns: Option<DnsService>,
+    dns: Option<DnsService<EngineState>>,
     refresh: Option<ProviderRefreshTask>,
     #[cfg(target_os = "linux")]
     geo_refresh: Option<GeoRefreshTask>,
@@ -1172,6 +1189,8 @@ impl RunningGeneration {
                 .shared
                 .retain_health(state, current, policy == ReloadPolicy::Provider);
         if policy == ReloadPolicy::Provider {
+            #[cfg(target_os = "linux")]
+            state.restore_recovered_saved_selections(current);
             state.inherit_provider_backups(current);
             if let Some(provider) = retained.changed_provider.as_deref() {
                 state.drop_replaced_winner(current, &retained.outbounds, provider);
@@ -1183,7 +1202,7 @@ impl RunningGeneration {
         // New flows must see the reverse map before DNS can issue its first new answer.
         self.engine.state.store(Arc::clone(state));
         if let Some(dns) = &self.dns {
-            dns.replace_resolver(Arc::clone(&state.resolver));
+            dns.replace_resolver(Arc::clone(state));
         }
         #[cfg(all(target_os = "linux", feature = "ebpf"))]
         self.resume_kernel(_staged);
@@ -2257,15 +2276,15 @@ impl Engine {
 }
 
 async fn start_dns(
-    state: &EngineState,
+    state: &Arc<EngineState>,
     listen: SocketAddr,
-) -> Result<Option<DnsService>, CoreError> {
+) -> Result<Option<DnsService<EngineState>>, CoreError> {
     if !state.config.dns.enable {
         return Ok(None);
     }
     let options = ListenerOptions {
         listen,
-        resolver: Arc::clone(&state.resolver),
+        resolver: Arc::clone(state),
         mark: state.outbound_mark,
     };
     start_with_resolver(options)
@@ -2829,6 +2848,24 @@ enum RoutePurpose {
     NestedApplication,
     Infrastructure,
     Preview,
+    NestedPreview,
+}
+
+impl RoutePurpose {
+    fn is_preview(self) -> bool {
+        matches!(self, Self::Preview | Self::NestedPreview)
+    }
+
+    fn below(self, group: &ProxyGroup) -> Self {
+        if group.kind == GroupKind::Select {
+            return self;
+        }
+        match self {
+            Self::Application => Self::NestedApplication,
+            Self::Preview => Self::NestedPreview,
+            purpose => purpose,
+        }
+    }
 }
 
 /// One automatic-group decision. `Secondary` carries the verified URL-test and
@@ -3256,7 +3293,7 @@ impl EngineState {
         let mut groups = Vec::new();
         let selected = self.group_selection.load();
         let (outbound_name, outbound) =
-            self.walk_tcp(name, 0, &selected, purpose, &mut |group| {
+            self.walk_tcp(name, 0, &selected, purpose, true, &mut |group| {
                 groups.push(group.to_owned())
             })?;
         Some(Route {
@@ -3289,7 +3326,7 @@ impl EngineState {
         on_group: &mut impl FnMut(&str),
     ) -> Option<(&'a str, &'a ProxyOutbound)> {
         let purpose = RoutePurpose::Infrastructure;
-        self.walk_tcp(name, depth, selected, purpose, on_group)
+        self.walk_tcp(name, depth, selected, purpose, false, on_group)
     }
 
     fn walk_tcp<'a>(
@@ -3298,6 +3335,7 @@ impl EngineState {
         depth: usize,
         selected: &Selections,
         purpose: RoutePurpose,
+        allow_udp_alignment: bool,
         on_group: &mut impl FnMut(&str),
     ) -> Option<(&'a str, &'a ProxyOutbound)> {
         if depth > 16 {
@@ -3309,7 +3347,9 @@ impl EngineState {
         }
         let name = global.as_deref().unwrap_or(name);
         if let Some(outbound) = self.find_outbound(name) {
-            self.activate_provider_node(outbound.0);
+            if !purpose.is_preview() {
+                self.activate_provider_node(outbound.0);
+            }
             return Some(outbound);
         }
         let (canonical, group) = self.find_group(name)?;
@@ -3328,23 +3368,31 @@ impl EngineState {
                     return None;
                 }
                 on_group(url_test);
-                self.activate_group(url_test);
-                self.activate_provider_node(leaf);
+                if !purpose.is_preview() {
+                    self.activate_group(url_test);
+                    self.activate_provider_node(leaf);
+                }
                 return Some((leaf, outbound));
             }
         };
-        let (member, purpose) = if purpose == RoutePurpose::Application
-            && group.kind != GroupKind::Select
-        {
-            let alternative = self.udp_alternative(canonical, group, selected, depth + 1, &member);
-            (
-                alternative.unwrap_or(&member),
-                RoutePurpose::NestedApplication,
-            )
+        // A disabled selector rules out alignment for its entire path. Keep
+        // ordinary application ranking and setup retries on the TCP route.
+        let allow_udp_alignment = allow_udp_alignment && !group.disable_udp;
+        let next = purpose.below(group);
+        let member = if allow_udp_alignment && next != purpose {
+            self.udp_alternative(canonical, group, selected, depth + 1, &member)
+                .unwrap_or(&member)
         } else {
-            (&member, purpose)
+            &member
         };
-        self.walk_tcp(member, depth + 1, selected, purpose, on_group)
+        self.walk_tcp(
+            member,
+            depth + 1,
+            selected,
+            next,
+            allow_udp_alignment,
+            on_group,
+        )
     }
 
     #[cfg(target_os = "linux")]
@@ -3367,16 +3415,19 @@ impl EngineState {
         selected: &Selections,
     ) -> Option<MemberChoice<'a>> {
         let first = group.members.first()?;
-        self.activate_group(canonical);
+        if !purpose.is_preview() {
+            self.activate_group(canonical);
+        }
         if let Some(member) = self.live_preference(canonical, group, selected) {
             return Some(MemberChoice::Member(member.clone()));
         }
-        let health = self.group_health_view(canonical, group);
+        let health = HealthView {
+            activate_nested_groups: !purpose.is_preview(),
+            ..self.group_health_view(canonical, group)
+        };
         let backup = match purpose {
-            RoutePurpose::Application | RoutePurpose::NestedApplication | RoutePurpose::Preview => {
-                tcp::preferred(self, group, health, selected)
-            }
             RoutePurpose::Infrastructure => None,
+            _ => tcp::preferred(self, group, health, selected),
         };
         // Do not revisit the failed pin during ranking and wake its lazy children.
         let dead_pin = selected.preference(canonical, group);
@@ -3487,7 +3538,7 @@ impl EngineState {
                 } else {
                     alive
                 };
-                let advance = purpose != RoutePurpose::Preview;
+                let advance = !purpose.is_preview();
                 let index = self.balance_index(canonical, Rotation::Shared, advance);
                 members
                     .get(index % members.len())
@@ -4239,13 +4290,12 @@ impl EngineState {
     fn group_now(&self, name: &str) -> Option<String> {
         let selected = self.group_selection.load();
         let (canonical, group) = self.find_group(name)?;
+        self.activate_group(canonical);
         self.preview_choice(canonical, group, &selected)
             .map(MemberChoice::into_member)
     }
 
-    /// Control-API preview: the configured member spelling plus the public
-    /// health record of a resolved secondary leaf. Ordinary selections keep
-    /// the existing health-entry and group-delay fallback.
+    /// Configured member spelling and the public record of its selected leaf.
     fn group_preview(&self, name: &str) -> Option<(String, u32, Option<MemberHealth>)> {
         let selected = self.group_selection.load();
         self.group_preview_with_udp(name, &selected)
@@ -4259,52 +4309,39 @@ impl EngineState {
         name: &str,
         selected: &Selections,
     ) -> Option<(String, u32, Option<MemberHealth>, bool)> {
-        // An unknown name is not an empty group. Confirm the group first so a
-        // same-named outbound is never activated by the fallback.
         let (canonical, group) = self.find_group(name)?;
+        // Only the queried group gets a first-use notification. Following its
+        // selected path for metrics must not activate additional checks.
+        self.activate_group(canonical);
         let Some(choice) = self.preview_choice(canonical, group, selected) else {
             // An empty enabled LoadBalance follows only its own flag.
             let udp = !group.disable_udp && group.kind == GroupKind::LoadBalance;
-            return Some((
-                String::new(),
-                self.preview_fallback_delay(name, selected),
-                None,
-                udp,
-            ));
-        };
-        let (now, delay, health, member) = match &choice {
-            MemberChoice::Member(now) => {
-                let health = if now.is_empty() {
-                    None
-                } else {
-                    self.health_entry(now)
-                };
-                let delay = health
-                    .as_ref()
-                    .and_then(|entry| entry.delay)
-                    .unwrap_or_else(|| self.preview_fallback_delay(name, selected));
-                (now.clone(), delay, health, now.as_str())
-            }
-            MemberChoice::Secondary { member, leaf, .. } => {
-                let health = self.shared.health.get(leaf);
-                let delay = health.as_ref().and_then(|entry| entry.delay).unwrap_or(0);
-                ((*member).to_owned(), delay, health, *member)
-            }
+            return Some((String::new(), 0, None, udp));
         };
         // The root group owns its disable flag; LoadBalance reports only that
         // flag. Configured groups start at depth 1, synthetic GLOBAL at 0.
         let implicit_global =
             canonical.eq_ignore_ascii_case(GLOBAL) && !self.config.groups.contains_key(canonical);
         let root_depth = usize::from(!implicit_global);
+        let health = match &choice {
+            MemberChoice::Secondary { leaf, .. } => self.shared.health.get(leaf),
+            MemberChoice::Member(member) => self
+                .walk_tcp(
+                    member,
+                    root_depth,
+                    selected,
+                    RoutePurpose::Preview.below(group),
+                    !group.disable_udp,
+                    &mut |_| {},
+                )
+                .and_then(|(leaf, _)| self.shared.health.get(leaf)),
+        };
+        let delay = health.as_ref().and_then(|entry| entry.delay).unwrap_or(0);
+        let now = choice.into_member();
         let udp = !group.disable_udp
             && (group.kind == GroupKind::LoadBalance
-                || self.group_udp_at(member, selected, root_depth));
+                || self.group_udp_at(&now, selected, root_depth));
         Some((now, delay, health, udp))
-    }
-
-    fn preview_fallback_delay(&self, name: &str, selected: &Selections) -> u32 {
-        self.member_delay(name, 0, self.activate_health(name), selected)
-            .unwrap_or(0)
     }
 
     fn activate_health(&self, name: &str) -> HealthView<'_> {
@@ -4345,13 +4382,14 @@ impl EngineState {
     /// Probe the current route for a proxy or group and record the result.
     async fn probe_delay(
         &self,
+        selected: &Selections,
         name: &str,
         url: &str,
         timeout: Duration,
         expected: &[RangeInclusive<u16>],
     ) -> Result<u32, String> {
         let (outbound_name, outbound) = self
-            .resolve_route(name, 0)
+            .walk_route(name, 0, selected, &mut |_| {})
             .ok_or_else(|| format!("unknown proxy or group `{name}`"))?;
         let unified_delay = self.config.unified_delay.unwrap_or(false);
         let response =
@@ -4769,6 +4807,7 @@ impl EngineState {
 }
 
 /// Outbounds and runtime groups from one published routing snapshot.
+#[derive(Clone)]
 pub struct ProxyView {
     state: Arc<EngineState>,
     selections: Arc<Selections>,
@@ -4785,6 +4824,64 @@ impl ProxyView {
 
     pub fn find_group(&self, name: &str) -> Option<(&str, &ProxyGroup)> {
         self.state.find_group(name)
+    }
+
+    pub fn knows_proxy(&self, name: &str) -> bool {
+        self.state.knows_proxy(name)
+    }
+
+    async fn probe_permit(&self) -> Result<tokio::sync::SemaphorePermit<'_>, String> {
+        self.state
+            .shared
+            .health_probes
+            .acquire()
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Probe this view's route within the dashboard deadline, including admission.
+    pub async fn probe_delay_with_options(
+        &self,
+        name: &str,
+        url: &str,
+        deadline: Instant,
+        expected: &[RangeInclusive<u16>],
+    ) -> Result<u32, String> {
+        timeout_at(deadline, async {
+            let _permit = self.probe_permit().await?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("latency probe timed out".to_string());
+            }
+            self.state
+                .probe_delay(&self.selections, name, url, remaining, expected)
+                .await
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
+    /// A manual provider check gets its per-node timeout after admission, like a
+    /// scheduled check. Only successful dashboard probes update the history.
+    pub async fn probe_provider_node(
+        &self,
+        name: &str,
+        check: &xudao_config::HealthCheckConfig,
+    ) -> Result<u32, String> {
+        let _permit = self.probe_permit().await?;
+        let settings = ProbeSettings::new(check);
+        let expected = settings
+            .expected_status
+            .map_or(200..=299, |status| status..=status);
+        self.state
+            .probe_delay(
+                &self.selections,
+                name,
+                &settings.url,
+                settings.timeout,
+                std::slice::from_ref(&expected),
+            )
+            .await
     }
 
     /// Effective UDP capability of one runtime outbound. Transport capability
@@ -4901,10 +4998,17 @@ impl Engine {
         self.current().group_udp(name)
     }
 
-    /// Pin the configured DNS resolver and its enable flag to one published snapshot.
+    /// Return the enabled resolver. Use [`Self::enabled_dns_snapshot`] for
+    /// exchanges that need the resolver's routes across a reload.
     pub fn enabled_dns_resolver(&self) -> Option<Arc<Resolver>> {
+        self.enabled_dns_snapshot()
+            .map(|snapshot| Arc::clone(&snapshot.0.resolver))
+    }
+
+    /// Pin the enabled resolver and its routing generation together.
+    pub fn enabled_dns_snapshot(&self) -> Option<DnsSnapshot> {
         let state = self.current();
-        state.config.dns.enable.then(|| Arc::clone(&state.resolver))
+        state.config.dns.enable.then_some(DnsSnapshot(state))
     }
 
     pub fn flush_dns_cache(&self) -> Result<(), DnsError> {
@@ -4969,7 +5073,7 @@ impl Engine {
         self.current().group_now(name)
     }
 
-    /// Current preview with the public health record of a resolved secondary leaf.
+    /// Current preview with the public health record of the selected leaf.
     pub fn group_preview(&self, name: &str) -> Option<(String, u32, Option<MemberHealth>)> {
         self.current().group_preview(name)
     }
@@ -5053,16 +5157,13 @@ impl Engine {
 
     /// Probe the current route for a proxy or group and record the result.
     pub async fn probe_delay(&self, name: &str, url: &str) -> Result<u32, String> {
-        // Keep one snapshot for the whole probe so a concurrent reload cannot
-        // mix routes from two configurations.
-        self.current()
-            .probe_delay(
-                name,
-                url,
-                probe::DEFAULT_PROBE_TIMEOUT,
-                std::slice::from_ref(&(200..=299)),
-            )
-            .await
+        self.probe_delay_with_options(
+            name,
+            url,
+            Instant::now() + probe::DEFAULT_PROBE_TIMEOUT,
+            std::slice::from_ref(&(200..=299)),
+        )
+        .await
     }
 
     /// Probe a dashboard route within a deadline that includes waiting for a probe slot.
@@ -5074,23 +5175,9 @@ impl Engine {
         deadline: Instant,
         expected: &[RangeInclusive<u16>],
     ) -> Result<u32, String> {
-        timeout_at(deadline, async {
-            let _permit = self
-                .shared
-                .health_probes
-                .acquire()
-                .await
-                .map_err(|error| error.to_string())?;
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err("latency probe timed out".to_string());
-            }
-            self.current()
-                .probe_delay(name, url, remaining, expected)
-                .await
-        })
-        .await
-        .map_err(|error| error.to_string())?
+        self.proxy_view()
+            .probe_delay_with_options(name, url, deadline, expected)
+            .await
     }
 
     /// Health entry for an outbound, including check history.

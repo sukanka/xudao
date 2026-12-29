@@ -185,10 +185,6 @@ impl ProviderInputs {
         }
     }
 
-    pub(crate) fn record_use(&mut self, name: &str, target: &str, start: usize, len: usize) {
-        self.record_guarded_use(name, target, start, len, false, None);
-    }
-
     pub(crate) fn record_dns_use(&mut self, name: &str) {
         self.dns_uses.insert(name.to_string());
     }

@@ -54,10 +54,10 @@ Build host:
   daemon graph needs Rust 1.98+ for `aya`, while the lean graph keeps the Rust
   1.88 baseline. Build verification uses `python3` and `readelf` or
   `llvm-readelf`.
-- Debian package: `dpkg-deb` from `dpkg` (1.19 or newer for
-  `--root-owner-group`). The builder falls back to `ar` and `tar` when
-  `dpkg-deb` is absent, but `packaging/debian/validate-deb.sh` needs
-  `dpkg-deb`.
+- Debian builds and validation require `python3` for the ELF header check.
+  The builder uses `dpkg-deb` from `dpkg` (1.19 or newer for
+  `--root-owner-group`) or falls back to `ar` and `tar`.
+  `packaging/debian/validate-deb.sh` requires `dpkg-deb` and `tar`.
 - Arch builds require `base-devel`, `makepkg`, `bsdtar` (libarchive), `cmp`, `git`,
   and the dependencies declared in [PKGBUILD](../packaging/arch/PKGBUILD).
   Run the builder as a regular user. By default, `makepkg` checks runtime and
@@ -125,12 +125,9 @@ TPROXY/TUN at runtime, but that is not a supported package. The builders reject
 a featureless or empty-object daemon. `--no-default-features` produces the lean
 CLI without `aya`.
 
-Debian accepts `--arch ARCH`; the exact-byte check is offline, so
-cross-architecture Debian packages are supported. The RPM builder has no
-`--arch` override: it uses the host architecture and rejects a package whose RPM
-architecture differs from `uname -m`. Both builders run the binary for the
-default version lookup, so pass `--version` when packaging a
-foreign-architecture Debian binary.
+For a cross-architecture Debian package, supply both `--arch ARCH` and
+`--version VERSION`. The RPM builder uses the host architecture and rejects
+a package whose RPM architecture differs from `uname -m`.
 
 `SOURCE_DATE_EPOCH` defaults to the HEAD commit timestamp. Set it explicitly
 when comparing builds:
@@ -160,7 +157,7 @@ Useful options:
   require, default `target/ebpf/xudao-ebpf.o`. The builder checks the input and
   staged payload for its exact bytes without executing the binary.
 - `--revision REV` (default `1`) and `--arch ARCH` (default mapped from
-  `uname -m`).
+  `uname -m`). Supported targets are `amd64`, `arm64`, `armhf`, `i386` and `riscv64`.
 - `--maintainer TEXT`, or `XUDAO_DEB_MAINTAINER`. If neither is set, the builder
   uses `git config user.name` and `user.email`; it fails rather than inventing a
   maintainer.
@@ -172,9 +169,9 @@ Useful options:
   a cross-architecture binary that the host `strip` cannot handle is packaged
   unchanged with a warning.
 
-The object check never executes the staged daemon. The default version lookup
-does run the binary; pass `--version` for a foreign-architecture build.
-`--arch` is Debian-only.
+After any stripping, the builder checks the staged daemon's ELF class, byte
+order and machine against `--arch`. Only native builds with no `--version`
+run the input binary to read its version.
 
 Because the default `Depends` comes from the binary's GLIBC symbols, build or
 cross-compile against the oldest glibc you intend to support. A binary built on
@@ -210,7 +207,9 @@ dpkg-deb --info target/packages/xudao_0.2.6-1_amd64.deb
 dpkg-deb --contents target/packages/xudao_0.2.6-1_amd64.deb
 ```
 
-The validator checks the control fields, the exact payload, root ownership and
+The validator checks the extracted daemon's ELF header against the package's
+`Architecture` field without running it. It also checks the control fields,
+the exact payload, root ownership and
 modes, `md5sums` coverage, the GPL notice, the sysusers/tmpfiles entries, the
 unit's unprivileged user and ambient capabilities, and the config-preservation
 logic in the maintainer scripts. It also rejects `/etc` or `/var` in the payload.

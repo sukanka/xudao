@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test standalone Linux DNS redirects. Run with sudo after building xudao."""
+"""Test Linux TCP capture families and DNS redirects in private namespaces."""
 
 import contextlib
 import errno
@@ -19,6 +19,7 @@ UPSTREAMS = ("198.51.100.3", "2001:db8::3")
 DIRECT = "192.0.2.10"
 REDIRECTED = "192.0.2.20"
 TPROXY_PORT = 17893
+ECHO_PORT = 19090
 PROXY_LINK_LOCAL = "fe80::11"
 PEER_LINK_LOCAL = "fe80::12"
 
@@ -49,6 +50,14 @@ def frame(message):
 
 
 def serve():
+    def echo(listener):
+        while True:
+            conn, _ = listener.accept()
+            with conn:
+                conn.settimeout(4)
+                conn.sendall(read_exact(conn, 4))
+                conn.recv(1)  # Keep the connection live for the metadata check.
+
     def tcp(listener, ip):
         while True:
             conn, _ = listener.accept()
@@ -65,6 +74,9 @@ def serve():
 
     for addresses, ip in ((TARGETS, DIRECT), (UPSTREAMS, REDIRECTED)):
         for family, address in zip((socket.AF_INET, socket.AF_INET6), addresses):
+            if addresses == TARGETS:
+                listener = socket.create_server((address, ECHO_PORT), family=family)
+                threading.Thread(target=echo, args=(listener,), daemon=True).start()
             for kind, handler in ((socket.SOCK_STREAM, tcp), (socket.SOCK_DGRAM, udp)):
                 listener = socket.socket(family, kind)
                 listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -138,6 +150,33 @@ def scoped_client(port):
             assert socket.inet_ntoa(response[-4:]) == REDIRECTED, response
 
 
+def tcp_client(families):
+    from ebpf_dashboard import request
+
+    for version, address in zip("46", TARGETS):
+        for mark in (0, 4):
+            family = socket.AF_INET if version == "4" else socket.AF_INET6
+            with socket.socket(family, socket.SOCK_STREAM) as conn:
+                conn.settimeout(4)
+                if mark:
+                    conn.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, mark)
+                conn.connect((address, ECHO_PORT))
+                conn.sendall(b"test")
+                assert read_exact(conn, 4) == b"test"
+                rows = request("GET", "/connections", 200)["connections"]
+                matches = [
+                    meta for row in rows
+                    if (meta := row["metadata"])["network"] == "tcp"
+                    and (meta["sourceIP"], int(meta["sourcePort"])) == conn.getsockname()[:2]
+                ]
+                if mark or version not in families:
+                    assert not matches, (address, mark, matches)
+                else:
+                    (meta,) = matches
+                    assert meta["type"] == "Redir", meta
+                    assert (meta["destinationIP"], int(meta["destinationPort"])) == (address, ECHO_PORT), meta
+
+
 def run(*args, check=True):
     return subprocess.run(args, check=check, capture_output=True, text=True)
 
@@ -183,9 +222,14 @@ def check_cleanup(ns, dns_port):
 
 
 def write_config(temp, listen, upstream, tproxy_host="0.0.0.0"):
-    # Ordinary TCP is rejected so the generic redirect cannot mask a DNS miss.
+    # Only the echo port is allowed so a generic redirect cannot mask a DNS miss.
     config = temp / "tproxy.toml"
     config.write_text(f'''version = 1
+
+[[rules]]
+type = "dst-port"
+value = {ECHO_PORT}
+target = "DIRECT"
 
 [[rules]]
 type = "match"
@@ -204,6 +248,37 @@ listen = "{listen}"
 nameservers = ["{upstream}:53"]
 ''')
     return config
+
+
+def test_tcp_families(ns, binary, temp, upstream):
+    for host, only_v6, families in (
+        ("[::1]", 0, "6"),
+        ("[::]", 1, "6"),
+        ("[::]", 0, "46"),
+        ("[::ffff:127.0.0.1]", 0, "4"),
+        ("127.0.0.1", 0, "4"),
+        ("0.0.0.0", 1, "46"),
+    ):
+        run(*netns(ns, "sysctl", "-qw", f"net.ipv6.bindv6only={only_v6}"))
+        config = write_config(temp, "127.0.0.1:11053", upstream, tproxy_host=host)
+        with config.open("a") as output:
+            output.write('\n[api]\nlisten = "127.0.0.1:11090"\nsecret = "provider-test"\n')
+        log = temp / "xudao.log"
+        with process(netns(ns, binary, "run", "-f", str(config)), log) as child:
+            wait_ready(child, log, "xudao is running")
+            pre = run(*netns(ns, "nft", "list", "chain", "inet", "xudao", "prerouting")).stdout
+            for version, proto in (("4", "ip"), ("6", "ip6")):
+                assert (f"tproxy {proto} to :{TPROXY_PORT}" in pre) == (version in families), pre
+                rules = run(*netns(ns, "ip", f"-{version}", "rule", "show")).stdout
+                assert ("lookup 2023" in rules) == (version in families), rules
+            for args in (("tcp-client", families), ("client",)):
+                result = run(*netns(ns, sys.executable, "-B", __file__, *args), check=False)
+                assert result.returncode == 0, result.stderr + log.read_text()[-3000:]
+            child.terminate()
+            assert child.wait(timeout=5) == 0, log.read_text()[-3000:]
+        check_cleanup(ns, 11053)
+        covered = "/".join(f"IPv{version}" for version in families)
+        print(f"TCP {host} bindv6only={only_v6} captured {covered}: passed", flush=True)
 
 
 def test_case(ns, peer, binary, temp, listen, only_v6, siblings, upstream):
@@ -329,6 +404,7 @@ def main():
                 wait_ready(child, log, "ready")
                 udp4, udp6 = f"udp://{UPSTREAMS[0]}", f"udp://[{UPSTREAMS[1]}]"
                 v4, v6 = "127.0.0.1", "[::1]"
+                test_tcp_families(proxy, binary, temp, udp4)
                 for listen, only_v6, siblings, upstream in (
                     ("127.0.0.1:0", 0, (v6,), udp4),
                     ("0.0.0.0:0", 0, (v6,), udp4),
@@ -355,6 +431,8 @@ if __name__ == "__main__":
         serve()
     elif sys.argv[1:] == ["client"]:
         client()
+    elif sys.argv[1:2] == ["tcp-client"]:
+        tcp_client(sys.argv[2])
     elif sys.argv[1:] == ["client-drop-v6"]:
         client(drop_ipv6=True)
     elif sys.argv[1:2] == ["scoped-client"]:

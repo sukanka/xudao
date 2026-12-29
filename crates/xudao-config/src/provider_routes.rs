@@ -79,6 +79,8 @@ pub(crate) fn guard_deferred_selections(
                 group.default_selected = Some(REJECT.into());
             } else {
                 group.default_selected = Some(choice.member.clone());
+                // Subsequent rotations must use the ordinary default and membership rules.
+                inputs.guarded_selections.remove(&group.name);
             }
         }
     }

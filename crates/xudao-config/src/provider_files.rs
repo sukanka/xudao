@@ -15,7 +15,7 @@ use crate::provider_update::{DeferredProvider, ProviderInputs, ProviderSource};
 use url::Url;
 
 use crate::fetch::{
-    MAX_PROVIDER_BYTES, routed_request, seed_atomic, validate_headers, validate_http_url,
+    MAX_PROVIDER_BYTES, routed_request, stage_cache, validate_headers, validate_http_url,
 };
 use crate::model::{DIRECT, ProxyProviderKind};
 use crate::provider_routes::{bootstrap_expanded_groups, bootstrap_outbound, validate_selector};
@@ -112,6 +112,12 @@ impl ProviderFileIdentity {
                 metadata.ctime_nsec(),
             ),
         }
+    }
+
+    #[cfg(unix)]
+    fn same_inode(&self, metadata: &fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        (self.inode.0, self.inode.1) == (metadata.dev(), metadata.ino())
     }
 
     fn at(path: &Path, private: Option<&PrivateFiles>) -> Result<Option<Self>, ConfigError> {
@@ -700,8 +706,80 @@ impl<'a> ProviderFiles<'a> {
     }
 }
 
-// Called with the publication lock held. Check every destination before writing any.
-pub(crate) fn publish_seeds(seeds: &BTreeMap<PathBuf, Vec<u8>>) -> Result<(), ConfigError> {
+struct StagedSeed<'a> {
+    path: &'a Path,
+    bytes: &'a [u8],
+    temp: PathBuf,
+    staged: ProviderFileIdentity,
+    linked: Option<ProviderFileIdentity>,
+}
+
+impl StagedSeed<'_> {
+    fn link(&mut self) -> std::io::Result<()> {
+        if ProviderFileIdentity::from_metadata(fs::symlink_metadata(&self.temp)?) != self.staged {
+            return Err(std::io::Error::other("staged provider file changed"));
+        }
+        match fs::hard_link(&self.temp, self.path) {
+            Ok(()) => {
+                // Linking advances ctime. Keep the staging name as an inode pin until commit.
+                let metadata = fs::symlink_metadata(&self.temp)?;
+                #[cfg(unix)]
+                if !self.staged.same_inode(&metadata) {
+                    return Err(std::io::Error::other("staged provider file changed"));
+                }
+                let linked = ProviderFileIdentity::from_metadata(metadata);
+                if linked.len != self.staged.len || linked.modified != self.staged.modified {
+                    return Err(std::io::Error::other(
+                        "provider file changed during publication",
+                    ));
+                }
+                self.linked = Some(linked);
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                // An identical cache created by another writer is never ours to roll back.
+                if crate::fetch::read_bounded("provider", "seed", self.path)
+                    .is_ok_and(|current| current == self.bytes)
+                {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl Drop for StagedSeed<'_> {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            let Ok(temp) = fs::symlink_metadata(&self.temp) else {
+                return;
+            };
+            if !self.staged.same_inode(&temp) {
+                return;
+            }
+            // CACHE_PUBLICATION excludes other in-process publishers. Leave external
+            // replacements, symlinks and in-place edits alone on any mismatch.
+            if let Some(owner) = &self.linked
+                && ProviderFileIdentity::from_metadata(temp) == *owner
+                && fs::symlink_metadata(self.path)
+                    .is_ok_and(|current| ProviderFileIdentity::from_metadata(current) == *owner)
+            {
+                let _ = fs::remove_file(self.path);
+            }
+        }
+        let _ = fs::remove_file(&self.temp);
+    }
+}
+
+// Hold CACHE_PUBLICATION across all links and the last fallible publication step.
+pub(crate) fn publish_seeds(
+    seeds: &BTreeMap<PathBuf, Vec<u8>>,
+    commit: impl FnOnce() -> Result<(), ConfigError>,
+) -> Result<(), ConfigError> {
     for (path, bytes) in seeds {
         if path.try_exists().map_err(|source| ConfigError::Read {
             path: path.clone(),
@@ -715,13 +793,76 @@ pub(crate) fn publish_seeds(seeds: &BTreeMap<PathBuf, Vec<u8>>) -> Result<(), Co
             )));
         }
     }
+    let failure = |path: &Path, source: std::io::Error| {
+        ConfigError::Invalid(format!(
+            "failed to publish provider seed at {}: {source} [provider-cache-write]",
+            path.display()
+        ))
+    };
+    let mut staged = Vec::with_capacity(seeds.len());
     for (path, bytes) in seeds {
-        seed_atomic(path, bytes).map_err(|source| {
-            ConfigError::Invalid(format!(
-                "failed to publish provider seed at {}: {source} [provider-cache-write]",
-                path.display()
-            ))
-        })?;
+        let (temp, metadata) = stage_cache(path, bytes).map_err(|error| failure(path, error))?;
+        staged.push(StagedSeed {
+            path,
+            bytes,
+            temp,
+            staged: ProviderFileIdentity::from_metadata(metadata),
+            linked: None,
+        });
+    }
+    for seed in &mut staged {
+        seed.link().map_err(|error| failure(seed.path, error))?;
+    }
+    commit()?;
+    for seed in &mut staged {
+        seed.linked = None;
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    #[test]
+    fn late_seed_link_failure_removes_earlier_links_and_temps() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("a");
+        let last = dir.path().join("b");
+        // A dangling link passes the existence check but prevents no-clobber publication.
+        symlink("missing", &last).unwrap();
+        let seeds = BTreeMap::from([(first.clone(), vec![1]), (last.clone(), vec![2])]);
+        let error = publish_seeds(&seeds, || panic!("commit after failed link")).unwrap_err();
+        assert!(error.to_string().contains("[provider-cache-write]"));
+        assert!(!first.exists());
+        assert_eq!(fs::read_link(last).unwrap(), Path::new("missing"));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn seed_rollback_preserves_existing_replaced_and_edited_caches() {
+        let dir = tempfile::tempdir().unwrap();
+        let [existing, replaced, edited, owned] = ["a", "b", "c", "d"].map(|p| dir.path().join(p));
+        let seeds = [&existing, &replaced, &edited, &owned]
+            .into_iter()
+            .map(|p| (p.clone(), vec![1]))
+            .collect();
+        let replacement = dir.path().join("replacement");
+        fs::write(&existing, [1]).unwrap();
+        fs::write(&replacement, [1]).unwrap();
+        let inode = |path: &Path| fs::metadata(path).unwrap().ino();
+        let originals = [inode(&existing), inode(&replacement)];
+        let result = publish_seeds(&seeds, || {
+            assert_eq!(fs::metadata(&owned).unwrap().mode() & 0o777, 0o600);
+            fs::rename(&replacement, &replaced).unwrap();
+            fs::write(&edited, [2, 3]).unwrap();
+            Err(ConfigError::Invalid("synthetic commit failure".into()))
+        });
+        assert!(result.is_err());
+        assert_eq!([inode(&existing), inode(&replaced)], originals);
+        assert_eq!(fs::read(edited).unwrap(), [2, 3]);
+        assert!(!owned.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
 }

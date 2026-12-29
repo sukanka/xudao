@@ -297,14 +297,30 @@ impl QueryScope {
     }
 }
 
-/// One accepted upstream answer plus any addresses already validated for the
-/// protected path. Ordinary lookups leave `addresses` empty and keep the
-/// encoded response untouched.
+/// Keep the original wire presentation for forwarding. Only locally built
+/// or rewritten responses need encoding. Address lookups also retain the
+/// selected records so callers never have to extract them a second time.
 struct QueryAnswer {
-    response: Vec<u8>,
+    wire: Option<Vec<u8>>,
     message: Message,
-    local: bool,
-    addresses: Option<Vec<IpAddr>>,
+    addresses: Vec<IpAddr>,
+}
+
+impl QueryAnswer {
+    fn local(message: Message) -> Self {
+        Self {
+            wire: None,
+            message,
+            addresses: Vec::new(),
+        }
+    }
+
+    fn into_wire(self) -> Result<Vec<u8>, DnsError> {
+        match self.wire {
+            Some(bytes) => Ok(bytes),
+            None => encode_message(self.message),
+        }
+    }
 }
 
 impl UpstreamRoute {
@@ -562,7 +578,9 @@ impl Resolver {
             return Err(DnsError::Invalid("DNS request has no query".to_string()));
         }
 
-        self.resolve_wire(&message, request, true).await
+        self.resolve_wire(&message, request, true)
+            .await?
+            .into_wire()
     }
 
     /// Exchange one real DNS question through the active nameserver policy and cache.
@@ -573,7 +591,7 @@ impl Resolver {
         let response = self
             .resolve_upstream(&request, &bytes, &domain, None)
             .await?;
-        Message::from_vec(&response).map_err(|error| DnsError::Invalid(error.to_string()))
+        Ok(response.message)
     }
 
     /// Clear ordinary answers for all nameserver sets sharing this resolver.
@@ -593,9 +611,10 @@ impl Resolver {
         let request = build_query(domain, qtype)?;
         let bytes = encode_message_ref(&request)?;
         let response = self.resolve_wire(&request, &bytes, false).await?;
-        let message =
-            Message::from_vec(&response).map_err(|error| DnsError::Invalid(error.to_string()))?;
-        Ok(extract_addresses(&message, qtype))
+        if response.message.metadata.response_code != ResponseCode::NoError {
+            return Ok(Vec::new());
+        }
+        answers::terminal_addresses(&response.message, None)
     }
 
     /// Resolve a proxy server host. This is always direct, never uses fake-IP,
@@ -703,7 +722,7 @@ impl Resolver {
         };
         let result = self
             .resolve_from_sets(
-                target,
+                host,
                 target,
                 &[],
                 &candidates,
@@ -886,7 +905,7 @@ impl Resolver {
 
     async fn resolve_from_sets(
         &self,
-        _original: &str,
+        original: &str,
         host: &str,
         addresses: &[IpAddr],
         sets: &[Arc<NameserverSet>],
@@ -895,6 +914,7 @@ impl Resolver {
     ) -> Result<Vec<IpAddr>, DnsError> {
         let direct_only = scope.direct_only();
         let protected = scope.protected();
+        let alias = lookup_alias(original, host)?;
         let mut last_error = None;
         for qtype in qtypes {
             let matching: Vec<_> = addresses
@@ -910,17 +930,16 @@ impl Resolver {
             if !matching.is_empty() {
                 #[cfg(target_os = "linux")]
                 for &address in &matching {
-                    self.learn_host(_original, address);
+                    self.learn_host(original, address);
                 }
                 return Ok(matching);
             }
             let request = build_query(host, *qtype)?;
             let bytes = encode_message_ref(&request)?;
-            let request_id = request.metadata.id;
             // The proxy-server path is the only direct-only resolution. Keep
             // its answers in a separate cache, keyed by the actual question.
             let cache_name = (direct_only
-                && _original == host
+                && alias.is_none()
                 && self.proxy_cache.enabled()
                 && request.queries.len() == 1)
                 .then(|| request.queries[0].name().clone());
@@ -954,18 +973,12 @@ impl Resolver {
                     return Ok(addresses);
                 }
                 match self
-                    .query_set(
-                        &bytes,
-                        request_id,
-                        set,
-                        scope,
-                        Some((&request, host, *qtype)),
-                    )
+                    .query_set(&request, &bytes, set, scope, Some((host, alias.as_ref())))
                     .await
                 {
                     Ok(answer) => {
                         if protected {
-                            if answer.local {
+                            if answer.wire.is_none() {
                                 // The configured nameserver answered locally
                                 // (for example rcode://name_error). This is
                                 // terminal across sets and families.
@@ -973,10 +986,10 @@ impl Resolver {
                                     "a local DNS response code is not a protected target",
                                 ));
                             }
-                            return Ok(answer.addresses.unwrap_or_default());
+                            return Ok(answer.addresses);
                         }
                         let message = answer.message;
-                        let addresses = extract_addresses(&message, *qtype);
+                        let addresses = answer.addresses;
                         let cacheable = key.and_then(|key| {
                             let received_at = Instant::now();
                             let ttl = cacheable_ttl(&request, &message, &addresses)?;
@@ -993,12 +1006,9 @@ impl Resolver {
                             drop(owner);
                         }
                         #[cfg(target_os = "linux")]
-                        if let Ok(alias) = (_original != host)
-                            .then(|| Name::from_str_relaxed(_original))
-                            .transpose()
-                        {
-                            self.learn_answers(&request, &message, alias.as_ref(), None);
-                        }
+                        self.learn_answers(&request, &message, alias.as_ref(), None);
+                        #[cfg(not(target_os = "linux"))]
+                        self.record_answers(&message, alias.as_ref());
                         return Ok(addresses);
                     }
                     Err(error) => {
@@ -1115,6 +1125,14 @@ impl Resolver {
             .domain_for_ip(address)
     }
 
+    /// Effective network that VPN routes must capture when fake-IP is active.
+    pub fn fake_ip_range(&self) -> Result<Option<IpNet>, DnsError> {
+        self.fake
+            .as_ref()
+            .map(|fake| fake.lock_allocator().map(|pool| pool.network()))
+            .transpose()
+    }
+
     /// Whether `address` lies in the configured fake-IP range.
     pub fn is_fake_ip(&self, address: IpAddr) -> bool {
         self.fake
@@ -1225,7 +1243,7 @@ impl Resolver {
         request: &Message,
         request_bytes: &[u8],
         allow_fake: bool,
-    ) -> Result<Vec<u8>, DnsError> {
+    ) -> Result<QueryAnswer, DnsError> {
         let query = request
             .queries
             .first()
@@ -1238,13 +1256,13 @@ impl Resolver {
             && let Some(target) = self.hosts.alias(&name)
         {
             let cname = hosts_cname(query, alias_name(target)?);
-            return encode_message(synth_response(request, Some(cname)));
+            return Ok(QueryAnswer::local(synth_response(request, Some(cname))));
         }
         if matches!(query.query_type, RecordType::A | RecordType::AAAA) {
             match self.hosts.lookup(&name) {
                 Some(HostMatch::Addresses(addresses)) => {
                     if let Some(response) = self.hosts_response(request, &name, addresses) {
-                        return encode_message(response);
+                        return Ok(QueryAnswer::local(response));
                     }
                 }
                 Some(HostMatch::Alias(target)) if single_in => {
@@ -1257,7 +1275,7 @@ impl Resolver {
             && single_in
             && let Some(response) = self.fake_response(request, &name)
         {
-            return encode_message(response);
+            return Ok(QueryAnswer::local(response));
         }
         self.resolve_upstream(request, request_bytes, &name, None)
             .await
@@ -1268,7 +1286,7 @@ impl Resolver {
         request: &Message,
         target: &str,
         allow_fake: bool,
-    ) -> Result<Vec<u8>, DnsError> {
+    ) -> Result<QueryAnswer, DnsError> {
         let mut rewritten = request.clone();
         let target_name = alias_name(target)?;
         let original = &request.queries[0];
@@ -1282,15 +1300,14 @@ impl Resolver {
             response
         } else {
             let bytes = encode_message_ref(&rewritten)?;
-            let response = self
-                .resolve_upstream(&rewritten, &bytes, target, Some(original.name()))
-                .await?;
-            Message::from_vec(&response).map_err(|error| DnsError::Invalid(error.to_string()))?
+            self.resolve_upstream(&rewritten, &bytes, target, Some(original.name()))
+                .await?
+                .message
         };
         response.queries.clone_from(&request.queries);
         response.metadata.authentic_data = false;
         response.answers.insert(0, cname);
-        encode_message(response)
+        Ok(QueryAnswer::local(response))
     }
 
     async fn resolve_upstream(
@@ -1299,7 +1316,7 @@ impl Resolver {
         request_bytes: &[u8],
         name: &str,
         alias: Option<&Name>,
-    ) -> Result<Vec<u8>, DnsError> {
+    ) -> Result<QueryAnswer, DnsError> {
         let mut last_error = None;
         for set in self.candidate_sets(name, None) {
             match self
@@ -1320,10 +1337,9 @@ impl Resolver {
         &self,
         request: &Message,
         request_bytes: &[u8],
-        _alias: Option<&Name>,
+        alias: Option<&Name>,
         set: &Arc<NameserverSet>,
-    ) -> Result<Vec<u8>, DnsError> {
-        let request_id = request.metadata.id;
+    ) -> Result<QueryAnswer, DnsError> {
         // A cache key represents one question from a standard DNS query.
         let key = match request.queries.as_slice() {
             [query] if request.metadata.op_code == OpCode::Query => Some(CacheKey {
@@ -1334,34 +1350,39 @@ impl Resolver {
             }),
             _ => None,
         };
-        if let Some((mut cached, _expires)) = key.as_ref().and_then(|key| self.cache.get(key)) {
-            if cached.len() >= 2 {
-                cached[0..2].copy_from_slice(&request_id.to_be_bytes());
-            }
-            // The cache can outlive routing evidence. Only address questions
-            // need decoding, and a hit must never restart the upstream TTL.
-            #[cfg(target_os = "linux")]
-            if answers::address_question(request).is_some()
-                && let Ok(message) = Message::from_vec(&cached)
+        if let Some((mut cached, _expires)) = key.as_ref().and_then(|key| self.cache.get(key))
+            && let Some(id) = cached.get_mut(..2)
+        {
+            id.copy_from_slice(&request.metadata.id.to_be_bytes());
+            // Check the question even on a hit: the textual cache key is
+            // normalized, whereas the DNS labels are the source of truth.
+            if let Ok(message) = Message::from_vec(&cached)
+                && answers::matches_request(request, &message)
             {
-                self.learn_answers(request, &message, _alias, Some(_expires));
+                // A hit must never restart the upstream TTL.
+                #[cfg(target_os = "linux")]
+                self.learn_answers(request, &message, alias, Some(_expires));
+                return Ok(QueryAnswer {
+                    wire: Some(cached),
+                    message,
+                    addresses: Vec::new(),
+                });
             }
-            return Ok(cached);
         }
 
-        let QueryAnswer {
-            response, message, ..
-        } = self
-            .query_set(request_bytes, request_id, set, QueryScope::Normal, None)
+        let answer = self
+            .query_set(request, request_bytes, set, QueryScope::Normal, None)
             .await?;
-        #[cfg(target_os = "linux")]
-        self.learn_answers(request, &message, _alias, None);
-        if let Some(key) = key {
-            self.cache.insert(key, &response);
+        if !answer.message.metadata.truncation {
+            #[cfg(target_os = "linux")]
+            self.learn_answers(request, &answer.message, alias, None);
+            #[cfg(not(target_os = "linux"))]
+            self.record_answers(&answer.message, alias);
+            if let (Some(key), Some(wire)) = (key, &answer.wire) {
+                self.cache.insert(key, wire);
+            }
         }
-        #[cfg(not(target_os = "linux"))]
-        self.record_answers(&message);
-        Ok(response)
+        Ok(answer)
     }
 
     fn trace_path(&self, set_id: Option<u64>, path: &'static str, outcome: &'static str) {
@@ -1447,11 +1468,11 @@ impl Resolver {
 
     async fn query_set(
         &self,
-        request: &[u8],
-        request_id: u16,
+        request: &Message,
+        request_bytes: &[u8],
         set: &NameserverSet,
         scope: QueryScope,
-        lookup: Option<(&Message, &str, RecordType)>,
+        lookup: Option<(&str, Option<&Name>)>,
     ) -> Result<QueryAnswer, DnsError> {
         let direct_only = scope.direct_only();
         let protected = scope.protected();
@@ -1473,18 +1494,10 @@ impl Resolver {
                 if direct_only {
                     continue;
                 }
-                let parsed = Message::from_vec(request)
-                    .map_err(|error| DnsError::Invalid(error.to_string()))?;
-                let mut response = synth_response(&parsed, None);
+                let mut response = synth_response(request, None);
                 response.metadata.response_code = *code;
-                let encoded = encode_message(response.clone())?;
                 self.trace_path(Some(set.id()), "rcode", "local");
-                return Ok(QueryAnswer {
-                    response: encoded,
-                    message: response,
-                    local: true,
-                    addresses: None,
-                });
+                return Ok(QueryAnswer::local(response));
             }
             let path = if direct_only {
                 "proxy-bootstrap"
@@ -1535,7 +1548,6 @@ impl Resolver {
                     "direct"
                 };
                 self.trace_path(Some(set.id()), path, outcome);
-                let label = nameserver.to_string();
                 let mut budget = self.connect_timeout + self.read_timeout;
                 if matches!(
                     nameserver.kind,
@@ -1545,82 +1557,37 @@ impl Resolver {
                     // Allow a fresh connect and exchange if UDP needs a TCP retry.
                     budget = budget.saturating_mul(2);
                 }
-                let result = timeout(budget, self.query_nameserver(&route, request)).await;
-                let error = match result {
-                    Ok(Ok(response)) => match Message::from_vec(&response) {
-                        Ok(message)
-                            if message.metadata.id == request_id
-                                && !matches!(
-                                    message.metadata.response_code,
-                                    ResponseCode::ServFail | ResponseCode::Refused
-                                ) =>
-                        {
-                            if let Some((request_message, host, qtype)) = lookup {
-                                if protected {
-                                    match answers::terminal_addresses(
-                                        request_message,
-                                        &message,
-                                        qtype,
-                                    ) {
-                                        Ok(addresses) => {
-                                            let usable: Vec<_> = addresses
-                                                .into_iter()
-                                                .filter_map(|address| {
-                                                    self.protected_target_address(address)
-                                                })
-                                                .collect();
-                                            if usable.is_empty() {
-                                                remember_dns_error(
-                                                    &mut last_error,
-                                                    DnsError::NoAddresses(host.to_owned()),
-                                                );
-                                                continue;
-                                            }
-                                            return Ok(QueryAnswer {
-                                                response,
-                                                message,
-                                                local: false,
-                                                addresses: Some(usable),
-                                            });
-                                        }
-                                        Err(error) => {
-                                            remember_dns_error(&mut last_error, error);
-                                            continue;
-                                        }
-                                    }
-                                }
-                                #[cfg(not(target_os = "linux"))]
-                                self.record_answers(&message);
-                                if let Err(error) = validate_address_response(&message, host, qtype)
-                                {
-                                    remember_dns_error(&mut last_error, error);
-                                    if self.strict && !direct_only {
-                                        continue;
-                                    }
-                                    break 'servers;
-                                }
-                            }
-                            return Ok(QueryAnswer {
-                                response,
-                                message,
-                                local: false,
-                                addresses: None,
-                            });
-                        }
-                        Ok(message) if message.metadata.id != request_id => {
-                            DnsError::Invalid(format!("{label}: response id mismatch"))
-                        }
-                        Ok(message) if message.metadata.response_code == ResponseCode::ServFail => {
-                            DnsError::Unavailable(format!("{label}: response code ServFail"))
-                        }
-                        Ok(_) => DnsError::Refused(label),
-                        Err(error) => DnsError::Invalid(format!("{label}: {error}")),
-                    },
-                    Ok(Err(error)) if error.is_socket_policy_error() => return Err(error),
-                    Ok(Err(error)) => error,
-                    Err(_) => DnsError::Unavailable(format!("timeout querying {label}")),
+                let result = answers::exchange(
+                    request,
+                    nameserver,
+                    budget,
+                    self.query_nameserver(&route, request_bytes),
+                )
+                .await;
+                let mut answer = match result {
+                    Ok(answer) => answer,
+                    Err(error) if error.is_socket_policy_error() => return Err(error),
+                    Err(error) => {
+                        remember_dns_error(&mut last_error, error);
+                        continue;
+                    }
                 };
-                remember_dns_error(&mut last_error, error);
+                if let Some((host, alias)) = lookup {
+                    match self.lookup_addresses(&answer.message, host, alias, scope) {
+                        Ok(ips) => answer.addresses = ips,
+                        Err(error) => {
+                            let retry = protected
+                                || (self.strict && !direct_only)
+                                || matches!(error, DnsError::Invalid(_));
+                            remember_dns_error(&mut last_error, error);
+                            if retry {
+                                continue;
+                            }
+                            break 'servers;
+                        }
+                    }
+                }
+                return Ok(answer);
             }
         }
 
@@ -1633,6 +1600,23 @@ impl Resolver {
             ));
         }
         Err(last_error.unwrap_or_else(|| DnsError::Resolve("all DNS upstreams failed".to_string())))
+    }
+
+    fn lookup_addresses(
+        &self,
+        message: &Message,
+        host: &str,
+        alias: Option<&Name>,
+        scope: QueryScope,
+    ) -> Result<Vec<IpAddr>, DnsError> {
+        let mut addresses = answers::terminal_addresses(message, alias)?;
+        if scope.protected() {
+            addresses.retain(|&ip| self.protected_target_address(ip).is_some());
+        }
+        if addresses.is_empty() {
+            return Err(DnsError::NoAddresses(host.to_owned()));
+        }
+        Ok(addresses)
     }
 
     async fn query_bootstrap_server(
@@ -1969,14 +1953,16 @@ impl Resolver {
     }
 
     /// Resolve an upstream hostname through the direct bootstrap nameservers.
-    pub async fn bootstrap_host(&self, host: &str) -> Result<Vec<IpAddr>, DnsError> {
-        let (host, addresses) = self.host_lookup(host);
+    pub async fn bootstrap_host(&self, original: &str) -> Result<Vec<IpAddr>, DnsError> {
+        let (host, addresses) = self.host_lookup(original);
         if !addresses.is_empty() {
             self.trace_path(None, "server-bootstrap", "hosts");
             return Ok(addresses.to_vec());
         }
-        let host = host.trim_end_matches('.').to_ascii_lowercase();
-        if let Some(addresses) = self.bootstrap_cache_get(&host) {
+        // Only the address list survives a cache hit. An alias and its target
+        // must not share it because the alias adds a hop to the CNAME walk.
+        let key = original.trim_end_matches('.').to_ascii_lowercase();
+        if let Some(addresses) = self.bootstrap_cache_get(&key) {
             self.trace_path(None, "server-bootstrap", "cache");
             return Ok(addresses);
         }
@@ -1986,6 +1972,8 @@ impl Resolver {
         }
         self.trace_path(Some(self.bootstrap.id()), "server-bootstrap", "direct");
 
+        let alias = lookup_alias(original, host)?;
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
         let mut last_error = None;
         for qtype in [RecordType::A, RecordType::AAAA] {
             let request = build_query(&host, qtype)?;
@@ -1994,48 +1982,32 @@ impl Resolver {
                 if server.is_proxied() {
                     continue;
                 }
-                let result = timeout(
+                let result = answers::exchange(
+                    &request,
+                    server,
                     self.connect_timeout + self.read_timeout,
                     self.query_bootstrap_server(server, &bytes),
                 )
-                .await;
-                let error = match result {
-                    Ok(Ok(response)) => match Message::from_vec(&response) {
-                        Ok(message)
-                            if message.metadata.id == request.metadata.id
-                                && !matches!(
-                                    message.metadata.response_code,
-                                    ResponseCode::ServFail | ResponseCode::Refused
-                                ) =>
-                        {
-                            match validate_address_response(&message, &host, qtype) {
-                                Ok(()) => {
-                                    let addresses = extract_addresses(&message, qtype);
-                                    let ttl = bootstrap_ttl(&message);
-                                    self.bootstrap_cache_insert(
-                                        host.clone(),
-                                        addresses.clone(),
-                                        ttl,
-                                    );
-                                    return Ok(addresses);
-                                }
-                                Err(error) => error,
-                            }
+                .await
+                .and_then(|answer| {
+                    let addresses = self.lookup_addresses(
+                        &answer.message,
+                        &host,
+                        alias.as_ref(),
+                        QueryScope::Bootstrap,
+                    )?;
+                    Ok((addresses, bootstrap_ttl(&answer.message)))
+                });
+                match result {
+                    Ok((addresses, ttl)) => {
+                        if ttl != 0 {
+                            self.bootstrap_cache_insert(key, addresses.clone(), ttl);
                         }
-                        Ok(message) if message.metadata.id != request.metadata.id => {
-                            DnsError::Invalid(format!("{server}: response id mismatch"))
-                        }
-                        Ok(message) if message.metadata.response_code == ResponseCode::ServFail => {
-                            DnsError::Unavailable(format!("{server}: response code ServFail"))
-                        }
-                        Ok(_) => DnsError::Refused(server.to_string()),
-                        Err(error) => DnsError::Invalid(format!("{server}: {error}")),
-                    },
-                    Ok(Err(error)) if error.is_socket_policy_error() => return Err(error),
-                    Ok(Err(error)) => error,
-                    Err(_) => DnsError::Unavailable(format!("timeout querying {server}")),
-                };
-                remember_dns_error(&mut last_error, error);
+                        return Ok(addresses);
+                    }
+                    Err(error) if error.is_socket_policy_error() => return Err(error),
+                    Err(error) => remember_dns_error(&mut last_error, error),
+                }
             }
         }
 
@@ -2296,25 +2268,30 @@ impl Resolver {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn record_answers(&self, message: &Message) {
+    fn record_answers(&self, message: &Message, alias: Option<&Name>) {
+        let Some(query) = answers::address_question(message) else {
+            return;
+        };
+        if message.metadata.response_code != ResponseCode::NoError {
+            return;
+        }
+        let answers::TerminalAnswer::Address(owner, ttl) =
+            answers::terminal_answer(query.name(), &message.answers, alias)
+        else {
+            return;
+        };
         for record in &message.answers {
-            let domain = record
-                .name
-                .to_utf8()
-                .trim_end_matches('.')
-                .to_ascii_lowercase();
-            if domain.is_empty() {
+            if record.dns_class != DNSClass::IN || !record.name.eq_ignore_root(owner) {
                 continue;
             }
-            let address = match &record.data {
-                RData::A(address) => IpAddr::V4(address.0),
-                RData::AAAA(address) => IpAddr::V6(address.0),
-                _ => continue,
+            let Some(address) = answer_address(record, query.query_type) else {
+                continue;
             };
-            if self.is_fake_ip(address) {
+            let domain = normalize_name(owner);
+            if domain.is_empty() || self.is_fake_ip(address) {
                 continue;
             }
-            self.domain_map.insert(address, domain, record.ttl);
+            self.domain_map.insert(address, domain, ttl.min(record.ttl));
         }
         self.domain_map.gc();
     }
@@ -2689,6 +2666,7 @@ fn encode_message_ref(message: &Message) -> Result<Vec<u8>, DnsError> {
         .map_err(|error| DnsError::Invalid(error.to_string()))
 }
 
+#[cfg(test)]
 fn extract_addresses(message: &Message, qtype: RecordType) -> Vec<IpAddr> {
     message
         .answers
@@ -2705,26 +2683,11 @@ fn answer_address(record: &Record, qtype: RecordType) -> Option<IpAddr> {
     }
 }
 
-fn validate_address_response(
-    message: &Message,
-    host: &str,
-    qtype: RecordType,
-) -> Result<(), DnsError> {
-    if message.metadata.message_type != MessageType::Response || message.metadata.truncation {
-        return Err(DnsError::Invalid("expected a complete DNS response".into()));
-    }
-    let code = message.metadata.response_code;
-    if code != ResponseCode::NoError {
-        return Err(DnsError::Resolve(format!("response code {code:?}")));
-    }
-    if !message
-        .answers
-        .iter()
-        .any(|record| answer_address(record, qtype).is_some())
-    {
-        return Err(DnsError::NoAddresses(host.to_owned()));
-    }
-    Ok(())
+fn lookup_alias(original: &str, host: &str) -> Result<Option<Name>, DnsError> {
+    (original != host)
+        .then(|| Name::from_str_relaxed(original))
+        .transpose()
+        .map_err(|error| DnsError::Invalid(format!("invalid hosts alias: {error}")))
 }
 
 fn remember_dns_error(last: &mut Option<DnsError>, error: DnsError) {
@@ -2753,7 +2716,11 @@ fn bootstrap_ttl(message: &Message) -> u32 {
         .map(|record| record.ttl)
         .min()
         .unwrap_or(BOOTSTRAP_DEFAULT_TTL);
-    ttl.clamp(BOOTSTRAP_MIN_TTL, BOOTSTRAP_MAX_TTL)
+    if ttl == 0 {
+        0
+    } else {
+        ttl.clamp(BOOTSTRAP_MIN_TTL, BOOTSTRAP_MAX_TTL)
+    }
 }
 
 fn is_truncated(response: &[u8]) -> bool {
@@ -2961,6 +2928,24 @@ mod tests {
         let mut message = Message::new(7, MessageType::Query, OpCode::Query);
         message.add_query(Query::query(Name::from_ascii(domain).expect("name"), qtype));
         message.to_vec().expect("encode")
+    }
+
+    #[test]
+    fn fake_ip_range_reports_the_active_network() {
+        for (mode, configured, expected) in [
+            (DnsMode::FakeIp, None, Some(DEFAULT_FAKE_IP_RANGE)),
+            (DnsMode::FakeIp, Some("192.0.2.1/24"), Some("192.0.2.0/24")),
+            (DnsMode::Normal, Some("192.0.2.1/24"), None),
+        ] {
+            let mut options = fake_options();
+            options.mode = mode;
+            options.fake_ip_range = configured.map(|net| net.parse().unwrap());
+            let resolver = Resolver::new(options).unwrap();
+            assert_eq!(
+                resolver.fake_ip_range().unwrap(),
+                expected.map(|net| net.parse().unwrap())
+            );
+        }
     }
 
     #[tokio::test]

@@ -133,6 +133,7 @@ fn datagram_reply(message: &[u8], reply: Reply) -> Vec<u8> {
     response.add_query(request.queries[0].clone());
     match reply {
         Reply::Answers(answers) => response.answers = answers,
+        Reply::Negative => response.metadata.response_code = ResponseCode::NXDomain,
         Reply::Corrupt(field) => {
             response.answers = vec![a_record("client.test.", ANSWER, 60)];
             match field {
@@ -147,6 +148,9 @@ fn datagram_reply(message: &[u8], reply: Reply) -> Vec<u8> {
                 }
                 Echo::OpCode => response.metadata.op_code = OpCode::Notify,
                 Echo::Id => response.metadata.id = response.metadata.id.wrapping_add(1),
+                Echo::Query => response.metadata.message_type = MessageType::Query,
+                Echo::Missing => response.queries.clear(),
+                Echo::Extra => response.queries.push(request.queries[0].clone()),
             }
         }
     }
@@ -1150,6 +1154,7 @@ fn strict_rules(options: &mut ResolverOptions) {
 
 enum Reply {
     Answers(Vec<Record>),
+    Negative,
     Corrupt(Echo),
 }
 
@@ -1160,6 +1165,9 @@ enum Echo {
     Class,
     OpCode,
     Id,
+    Query,
+    Missing,
+    Extra,
 }
 
 fn answer(answers: Vec<Record>) -> Reply {
@@ -1188,6 +1196,158 @@ fn cname_record(owner: &str, target: &str, ttl: u32) -> Record {
         ttl,
         RData::CNAME(CNAME(Name::from_ascii(target).expect("target"))),
     )
+}
+
+#[tokio::test]
+async fn ordinary_cache_requires_a_matching_response_and_preserves_wire_records() {
+    let invalid = [
+        Echo::Name,
+        Echo::Type,
+        Echo::Class,
+        Echo::OpCode,
+        Echo::Id,
+        Echo::Query,
+        Echo::Missing,
+        Echo::Extra,
+    ];
+    let records = vec![
+        a_record("other.test.", ANSWER, 60),
+        a_record("end.test.", [10, 0, 0, 2], 60),
+        cname_record("client.test.", "end.test.", 60),
+    ];
+    let mut replies: Vec<_> = invalid.map(Reply::Corrupt).into();
+    replies.push(answer(records.clone()));
+    let dialer = RecordingDialer::answering("leaf", replies);
+    let resolver = Resolver::new(protected_options(&dialer, normal())).unwrap();
+    let query = support::query_bytes("client.test.", RecordType::A, 42);
+    for _ in invalid {
+        assert!(matches!(
+            resolver.query(&query).await,
+            Err(DnsError::Invalid(_))
+        ));
+    }
+    assert_eq!(
+        resolver.query(&query).await.unwrap(),
+        datagram_reply(&query, answer(records))
+    );
+    assert_eq!(
+        resolver
+            .resolve("CLIENT.test", RecordType::A)
+            .await
+            .unwrap(),
+        [IpAddr::from([10, 0, 0, 2])]
+    );
+    assert_eq!(dialer.calls().len(), invalid.len() + 1);
+}
+
+#[tokio::test]
+async fn ordinary_addresses_follow_hosts_and_terminal_owners_only() {
+    let mut other_class = a_record("end.test.", ANSWER, 60);
+    other_class.dns_class = DNSClass::CH;
+    let mixed = || {
+        answer(vec![
+            a_record("other.test.", ANSWER, 60),
+            other_class.clone(),
+            a_record("end.test.", [10, 0, 0, 1], 0),
+            cname_record("backend.test.", "end.test.", 0),
+        ])
+    };
+    let cycle = || {
+        answer(vec![
+            cname_record("backend.test.", "client.test.", 60),
+            a_record("client.test.", ANSWER, 60),
+        ])
+    };
+    let dialer = RecordingDialer::answering(
+        "leaf",
+        vec![
+            mixed(),
+            mixed(),
+            cycle(),
+            cycle(),
+            Reply::Negative,
+            answer(vec![]),
+        ],
+    );
+    let mut options = protected_options(&dialer, normal());
+    options.use_hosts = true;
+    options.host_aliases = vec![("client.test".into(), "backend.test".into())];
+    let resolver = Resolver::new(options).unwrap();
+    for valid in [true, false] {
+        for result in [
+            resolver.resolve_proxy_target("client.test").await,
+            resolver.resolve_direct("client.test").await,
+        ] {
+            if valid {
+                assert_eq!(result.unwrap(), [IpAddr::from([10, 0, 0, 1])]);
+            } else {
+                assert!(matches!(result, Err(DnsError::Invalid(_))));
+            }
+        }
+    }
+    let query = support::query_bytes("client.test.", RecordType::TXT, 7);
+    assert_eq!(
+        resolver.query(&query).await.unwrap(),
+        datagram_reply(&query, Reply::Negative)
+    );
+    assert!(
+        resolver
+            .resolve("client.test", RecordType::AAAA)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn infrastructure_lookups_skip_unrelated_addresses_and_do_not_reuse_zero_ttl() {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let resolver = Resolver::new(ResolverOptions {
+        default_nameservers: vec![socket.local_addr().unwrap().to_string()],
+        strict: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let serve = async {
+        let mut buf = [0; 512];
+        for reply in [
+            Reply::Corrupt(Echo::Name),
+            answer(vec![aaaa_record("client.test.", [1; 16], 0)]),
+            answer(vec![
+                a_record("other.test.", ANSWER, 60),
+                a_record("client.test.", [10, 0, 0, 1], 60),
+            ]),
+            answer(vec![
+                a_record("other.test.", ANSWER, 60),
+                a_record("client.test.", [10, 0, 0, 2], 60),
+            ]),
+        ] {
+            let (n, peer) = socket.recv_from(&mut buf).await.unwrap();
+            socket
+                .send_to(&datagram_reply(&buf[..n], reply), peer)
+                .await
+                .unwrap();
+        }
+    };
+    let lookup = async {
+        assert_eq!(
+            resolver.bootstrap_host("client.test").await.unwrap(),
+            [IpAddr::from([1; 16])]
+        );
+        assert_eq!(
+            resolver.bootstrap_host("client.test").await.unwrap(),
+            [IpAddr::from([10, 0, 0, 1])]
+        );
+        assert_eq!(
+            resolver.resolve_proxy_server("client.test").await.unwrap(),
+            [IpAddr::from([10, 0, 0, 2])]
+        );
+    };
+    timeout(Duration::from_secs(2), async {
+        tokio::join!(serve, lookup)
+    })
+    .await
+    .unwrap();
 }
 
 const NORMAL: &[&str] = &["127.0.0.1#normal"];

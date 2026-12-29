@@ -227,6 +227,25 @@ pub(crate) struct ForwardedDns {
     pub udp: Option<DnsTargets>,
 }
 
+/// Address families covered by bound listeners or their shared local routes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Families {
+    pub v4: bool,
+    pub v6: bool,
+}
+
+impl Families {
+    pub const V4: Self = Self {
+        v4: true,
+        v6: false,
+    };
+    pub const V6: Self = Self {
+        v4: false,
+        v6: true,
+    };
+    pub const DUAL: Self = Self { v4: true, v6: true };
+}
+
 /// Extra capture settings for the hybrid TCP-TPROXY plus UDP-TUN datapath.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct UdpCapture<'a> {
@@ -276,11 +295,14 @@ impl<'a> Capture<'a> {
         }
     }
 
-    fn needs_ipv6_local_route(self, ipv6_tcp: bool) -> bool {
+    fn local_routes(self, tcp: Families) -> Families {
         match self {
             #[cfg(feature = "ebpf")]
-            Self::Socket(udp) => ipv6_tcp || udp.v6_port.is_some(),
-            Self::Tcp | Self::Tun(_) => ipv6_tcp,
+            Self::Socket(udp) => Families {
+                v4: true,
+                v6: tcp.v6 || udp.v6_port.is_some(),
+            },
+            Self::Tcp | Self::Tun(_) => tcp,
         }
     }
 
@@ -622,14 +644,14 @@ pub(crate) fn apply(
     port: u16,
     dns: Option<DnsRedirect>,
     block_quic: bool,
-    ipv6_tcp: bool,
+    tcp: Families,
     udp: Option<UdpCapture<'_>>,
 ) -> Result<Guard, DataPathError> {
     prepare_capture(
         port,
         dns,
         block_quic,
-        ipv6_tcp,
+        tcp,
         udp.map_or(Capture::Tcp, Capture::Tun),
         None,
     )?
@@ -641,11 +663,11 @@ pub(crate) fn apply_udp_socket(
     port: u16,
     dns: Option<DnsRedirect>,
     block_quic: bool,
-    ipv6_tcp: bool,
+    tcp: Families,
     udp: SocketCapture<'_>,
 ) -> Result<Guard, DataPathError> {
     // Exercise nftables fallback delivery without attaching a classifier.
-    prepare_udp_socket(port, dns, block_quic, ipv6_tcp, udp)?.activate()
+    prepare_udp_socket(port, dns, block_quic, tcp, udp)?.activate()
 }
 
 #[cfg(feature = "ebpf")]
@@ -653,10 +675,10 @@ pub(crate) fn prepare_udp_socket(
     port: u16,
     dns: Option<DnsRedirect>,
     block_quic: bool,
-    ipv6_tcp: bool,
+    tcp: Families,
     udp: SocketCapture<'_>,
 ) -> Result<Guard, DataPathError> {
-    prepare_capture(port, dns, block_quic, ipv6_tcp, Capture::Socket(udp), None)
+    prepare_capture(port, dns, block_quic, tcp, Capture::Socket(udp), None)
 }
 
 fn tcp_labels() -> String {
@@ -712,7 +734,7 @@ fn prepare_capture(
     port: u16,
     dns: Option<DnsRedirect>,
     block_quic: bool,
-    ipv6_tcp: bool,
+    families: Families,
     capture: Capture<'_>,
     tcp: Option<TcpRules>,
 ) -> Result<Guard, DataPathError> {
@@ -727,7 +749,7 @@ fn prepare_capture(
     }
 
     reconcile_table()?;
-    let ipv6_local = capture.needs_ipv6_local_route(ipv6_tcp);
+    let local = capture.local_routes(families);
     let tcp_socket = tcp.is_some();
     #[cfg(feature = "ebpf")]
     let sockets = socket::Mode {
@@ -740,7 +762,7 @@ fn prepare_capture(
     let hold_reservation = false;
     #[cfg(feature = "ebpf")]
     if hold_reservation {
-        sockets.check_reservation(ipv6_local)?;
+        sockets.check_reservation(local)?;
     }
     let owner = capture.owner();
     // Claim the table exclusively before touching routes. Activate its hooks
@@ -749,7 +771,7 @@ fn prepare_capture(
         port,
         dns,
         block_quic,
-        ipv6_tcp,
+        families,
         capture,
         tcp.unwrap_or_default(),
     );
@@ -796,8 +818,8 @@ fn prepare_capture(
     }
     guard.handle = Some(installed.table.handle);
     guard.rules = installed.capture_rules(capture, block_quic, tcp_socket, stale_guard)?;
-    for ipv6 in [false, true] {
-        if ipv6 && !ipv6_local {
+    for (ipv6, needed) in [(false, local.v4), (true, local.v6)] {
+        if !needed {
             continue;
         }
         let route = PolicyRoute {
@@ -941,7 +963,10 @@ fn script(
         port,
         dns,
         block_quic,
-        ipv6_tcp,
+        Families {
+            v4: true,
+            v6: ipv6_tcp,
+        },
         capture,
         TcpRules::default(),
     )
@@ -951,21 +976,23 @@ fn capture_script(
     port: u16,
     dns: Option<DnsRedirect>,
     block_quic: bool,
-    ipv6_tcp: bool,
+    families: Families,
     capture: Capture<'_>,
     tcp: TcpRules,
 ) -> String {
     let dns_nat = dns_nat_rules(dns);
     let dns_bypass = dns_udp_bypass(dns);
-    let tproxy = tproxy_rules(port, ipv6_tcp, capture.hijack_tcp_dns());
+    let tproxy = tproxy_rules(port, families, capture.hijack_tcp_dns());
     let direct = direct_rules();
     let owner = capture.owner();
     let v4 = bypass_v4(capture.route_exclude());
     let v6 = bypass_v6(capture.route_exclude());
-    let v6_nat_return = if ipv6_tcp {
-        ""
-    } else {
+    let family_return = if !families.v4 {
+        "        meta nfproto ipv4 return\n"
+    } else if !families.v6 {
         "        meta nfproto ipv6 return\n"
+    } else {
+        ""
     };
 
     let (quic_prerouting, quic_output) = if block_quic {
@@ -1031,7 +1058,7 @@ fn capture_script(
         type nat hook output priority -100; policy accept;
         meta mark {MARK:#x} return
         meta mark {OUTBOUND_MARK:#x} return
-{dns_nat}{v6_nat_return}        ip daddr {{ {v4} }} return
+{dns_nat}{family_return}        ip daddr {{ {v4} }} return
         ip6 daddr {{ {v6} }} return
 {tcp_selection}        meta l4proto tcp redirect to :{port} comment "{TCP_REDIRECT_COMMENT}"
     }}
@@ -1147,15 +1174,17 @@ fn dns_prerouting_rules(targets: Option<DnsTargets>, ipv6: bool, tun: bool) -> S
 
 /// TPROXY rules in an `inet` table need an explicit address family; a bare
 /// `tproxy to` is IPv4-only and silently leaves IPv6 traffic uncaptured.
-fn tproxy_rules(port: u16, ipv6_tcp: bool, hijack_dns: bool) -> String {
+fn tproxy_rules(port: u16, families: Families, hijack_dns: bool) -> String {
     let mut rules = String::new();
     if hijack_dns {
         rules.push_str("        meta l4proto tcp tcp dport 53 ct direction reply return\n");
     }
-    rules.push_str(&format!(
-        "        meta nfproto ipv4 meta l4proto tcp meta mark set {MARK:#x} tproxy ip to :{port} accept\n"
-    ));
-    if ipv6_tcp {
+    if families.v4 {
+        rules.push_str(&format!(
+            "        meta nfproto ipv4 meta l4proto tcp meta mark set {MARK:#x} tproxy ip to :{port} accept\n"
+        ));
+    }
+    if families.v6 {
         rules.push_str(&format!(
             "        meta nfproto ipv6 meta l4proto tcp meta mark set {MARK:#x} tproxy ip6 to :{port} accept\n"
         ));
@@ -1374,7 +1403,7 @@ mod tests {
                 7891,
                 None,
                 false,
-                false,
+                Families::V4,
                 SocketCapture {
                     v4_port: 34567,
                     v6_port: Some(34568),
@@ -1402,7 +1431,7 @@ mod tests {
             tcp: false,
             udp: true,
         };
-        mode.check_reservation(true).unwrap();
+        mode.check_reservation(Families::DUAL).unwrap();
 
         let mut active = prepare().activate().unwrap();
         active.check_capture().unwrap();
@@ -1412,7 +1441,7 @@ mod tests {
         dormant(&active);
         drop(active);
         assert!(listing().is_none());
-        mode.check_reservation(true).unwrap();
+        mode.check_reservation(Families::DUAL).unwrap();
 
         // A restored table can copy our exact comment, but not our handle.
         for shutdown in [false, true] {
@@ -1440,7 +1469,7 @@ mod tests {
             }
             assert_eq!(listing().unwrap(), replacement);
             run_nft("delete table inet xudao\n").unwrap();
-            mode.check_reservation(true).unwrap();
+            mode.check_reservation(Families::DUAL).unwrap();
         }
     }
 
@@ -1661,6 +1690,45 @@ mod tests {
         assert!(prerouting.contains("tproxy ip to :7891"));
         assert!(!prerouting.contains("tproxy ip6"));
         assert!(output_nat.contains("meta nfproto ipv6 return"));
+    }
+
+    #[test]
+    fn ipv6_only_tcp_keeps_dns_and_udp_capture_independent() {
+        let tun = Tun(UdpCapture {
+            dns_targets: ForwardedDns {
+                tcp: Some("127.0.0.1:1053".parse().unwrap()),
+                ..capture().dns_targets
+            },
+            ..capture()
+        });
+        for backend in [Tcp, tun] {
+            let rules = capture_script(
+                7891,
+                Some(dns(1053, true)),
+                false,
+                Families::V6,
+                backend,
+                TcpRules::default(),
+            );
+            let pre = chain_body(&rules, "prerouting");
+            let nat = chain_body(&rules, "output_nat");
+            assert!(!pre.contains("tproxy ip to :7891"));
+            assert!(pre.contains("tproxy ip6 to :7891"));
+            let (before, after) = nat.split_once("meta nfproto ipv4 return").unwrap();
+            for protocol in ["tcp", "udp"] {
+                assert!(before.contains(&format!(
+                    "meta nfproto ipv4 meta l4proto {protocol} th dport 53 redirect to :1053"
+                )));
+            }
+            assert!(after.contains("meta l4proto tcp redirect to :7891"));
+            assert_eq!(backend.local_routes(Families::V6), Families::V6);
+            if matches!(backend, Tun(_)) {
+                assert!(pre.contains("tcp dport 53 drop"));
+                assert!(
+                    chain_body(&rules, "output_udp").contains("meta l4proto udp meta mark set 0x2")
+                );
+            }
+        }
     }
 
     #[test]

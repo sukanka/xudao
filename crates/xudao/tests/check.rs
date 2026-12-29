@@ -58,6 +58,10 @@ impl Fixture {
     }
 
     fn check(&self, flags: &[&str], error: Option<&str>) -> String {
+        self.invoke("check", flags, error)
+    }
+
+    fn invoke(&self, action: &str, flags: &[&str], error: Option<&str>) -> String {
         let before = flags
             .contains(&"--offline")
             .then(|| snapshot(self.root.path()));
@@ -67,7 +71,7 @@ impl Fixture {
             command.env("RUST_LOG", filter);
         }
         let output = command
-            .arg("check")
+            .arg(action)
             .args(flags)
             .arg("-d")
             .arg(&self.data)
@@ -195,13 +199,22 @@ rules: ['RULE-SET,ads,REJECT', 'MATCH,manual']
 }
 
 #[test]
-fn preflight_parse_errors_do_not_echo_malformed_request_headers() {
+fn check_and_startup_parse_errors_do_not_echo_malformed_request_headers() {
     let yaml = Fixture::new("config.yaml");
     yaml.write("mixed-port: 7890\nrule-providers:\n  ads: {type: http, behavior: domain, path: ads.yaml, header: sensitive-header}\n");
-    yaml.check(&["--offline"], Some("at line 3"));
     let toml = Fixture::new("config.toml");
     toml.write("version = 1\n[rule-providers.ads]\ntype = 'http'\nbehavior = 'domain'\npath = 'ads.yaml'\nheader = 'sensitive-header'\n");
-    toml.check(&["--strict"], Some("[config-parse]"));
+    for (fixture, location) in [(&yaml, "at line 3, column"), (&toml, "at byte offset")] {
+        for (action, flags) in [
+            ("run", &[][..]),
+            ("check", &[]),
+            ("check", &["--offline"]),
+            ("check", &["--strict"]),
+        ] {
+            let log = fixture.invoke(action, flags, Some("[config-parse]"));
+            assert!(log.contains(location), "{log}");
+        }
+    }
 }
 
 #[test]

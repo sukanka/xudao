@@ -461,15 +461,15 @@ pub(crate) fn fetch(
     }
 }
 
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    publish_atomic(path, bytes, false)
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let (temp, _) = stage_cache(path, bytes)?;
+    fs::rename(&temp, path).inspect_err(|_| {
+        let _ = fs::remove_file(&temp);
+    })
 }
 
-pub(crate) fn seed_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    publish_atomic(path, bytes, true)
-}
-
-fn publish_atomic(path: &Path, bytes: &[u8], seed: bool) -> std::io::Result<()> {
+/// Write and sync beside the destination. The caller owns the temporary file.
+pub(crate) fn stage_cache(path: &Path, bytes: &[u8]) -> io::Result<(PathBuf, fs::Metadata)> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -492,31 +492,14 @@ fn publish_atomic(path: &Path, bytes: &[u8], seed: bool) -> std::io::Result<()> 
     }
 
     let mut file = options.open(&temp)?;
-    let result = (|| {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        if seed {
-            match fs::hard_link(&temp, path) {
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    // Concurrent initial loads may publish an identical seed.
-                    if read_bounded("provider", "seed", path).is_ok_and(|current| current == bytes)
-                    {
-                        Ok(())
-                    } else {
-                        Err(error)
-                    }
-                }
-                result => result,
-            }
-        } else {
-            fs::rename(&temp, path)
-        }
-    })();
-    if seed || result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
+    let metadata = file
+        .write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .and_then(|_| file.metadata())
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&temp);
+        })?;
+    Ok((temp, metadata))
 }
 
 #[cfg(test)]

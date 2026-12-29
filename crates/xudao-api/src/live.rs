@@ -9,15 +9,16 @@ use serde::Serialize;
 use serde::ser::Serializer;
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{Semaphore, broadcast, watch};
+use tokio::sync::{Mutex, Semaphore, broadcast, watch};
 use tokio::time::{MissedTickBehavior, interval, timeout};
 use xudao_common::{LogEvent, log_bus};
 use xudao_core::Engine;
 use xudao_core::tracker::{ConnectionRecord, TrackerSnapshot, format_rfc3339};
 
 use super::{
-    ApiState, accept_websocket, authorize, authorize_browser_origin, authorize_websocket,
-    header_contains, read_websocket, websocket_query, write_text_frame,
+    ApiState, WebSocketControl, accept_websocket, authorize, authorize_browser_origin,
+    authorize_websocket, header_contains, read_websocket_control, websocket_query,
+    write_websocket_frame,
 };
 
 const MAX_STREAMS: usize = 8;
@@ -181,17 +182,30 @@ enum Feed {
 
 impl Feed {
     async fn serve(self, stream: impl AsyncRead + AsyncWrite + Unpin) {
-        let (mut reader, mut writer) = tokio::io::split(stream);
+        let (mut reader, writer) = tokio::io::split(stream);
+        // Keep at most one control reply pending. Hold the writer for a whole
+        // frame so a ping cannot interrupt a partially written snapshot.
+        let writer = Mutex::new(writer);
+        let controls = async {
+            loop {
+                match read_websocket_control(&mut reader).await? {
+                    WebSocketControl::Ping(bytes) => send_frame(&writer, 0x0a, &bytes).await?,
+                    WebSocketControl::Close(bytes) => {
+                        return send_frame(&writer, 0x08, &bytes).await;
+                    }
+                }
+            }
+        };
         let result = tokio::select! {
-            result = read_websocket(&mut reader) => result,
-            result = self.send(&mut writer) => result,
+            result = controls => result,
+            result = self.send(&writer) => result,
         };
         if let Err(error) = result {
             tracing::debug!(%error, "WebSocket closed");
         }
     }
 
-    async fn send(self, writer: &mut (impl AsyncWrite + Unpin)) -> std::io::Result<()> {
+    async fn send(self, writer: &Mutex<impl AsyncWrite + Unpin>) -> std::io::Result<()> {
         match self {
             Self::Snapshots(state, snapshot, period) => {
                 let mut ticks = interval(period);
@@ -209,7 +223,7 @@ impl Feed {
                         };
                         serde_json::to_string(&value).map_err(std::io::Error::other)?
                     };
-                    send_frame(writer, &payload).await?;
+                    send_frame(writer, 0x01, payload.as_bytes()).await?;
                 }
             }
             Self::Traffic(engine) => {
@@ -221,14 +235,14 @@ impl Feed {
                     let download = total.1.saturating_sub(last.1);
                     last = total;
                     let payload = format!("{{\"up\":{upload},\"down\":{download}}}");
-                    send_frame(writer, &payload).await?;
+                    send_frame(writer, 0x01, payload.as_bytes()).await?;
                 }
             }
             Self::Logs(mut receiver) => loop {
                 match receiver.recv().await {
                     Ok(event) => {
                         let payload = json!({ "type": event.level, "payload": event.message });
-                        send_frame(writer, &payload.to_string()).await?;
+                        send_frame(writer, 0x01, payload.to_string().as_bytes()).await?;
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
@@ -238,8 +252,16 @@ impl Feed {
     }
 }
 
-async fn send_frame(writer: &mut (impl AsyncWrite + Unpin), payload: &str) -> std::io::Result<()> {
-    timeout(WRITE_TIMEOUT, write_text_frame(writer, payload.as_bytes())).await?
+async fn send_frame(
+    writer: &Mutex<impl AsyncWrite + Unpin>,
+    opcode: u8,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    timeout(WRITE_TIMEOUT, async {
+        let mut writer = writer.lock().await;
+        write_websocket_frame(&mut *writer, opcode, payload).await
+    })
+    .await?
 }
 
 enum Snapshot {

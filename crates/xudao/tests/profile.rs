@@ -20,8 +20,12 @@ impl Drop for Daemon {
 }
 
 fn start(config: &Path, directory: &Path, api: SocketAddr) -> Daemon {
+    let log = fs::File::create(directory.join("daemon.log")).expect("create daemon log");
     let mut daemon = Daemon(
         Command::new(CLI)
+            .env("RUST_LOG", "error")
+            .stdout(log.try_clone().expect("capture stdout"))
+            .stderr(log)
             .arg("run")
             .arg("-f")
             .arg(config)
@@ -104,10 +108,46 @@ fn cli_check_restart_and_sighup_use_explicit_data_directory() {
     let daemon = start(&config, data.path(), address);
     controller(address, "PUT", r#"{"name":"reject"}"#);
     stop(daemon);
-    assert!(data.path().join("profile/selected.json").is_file());
+    let selected = data.path().join("profile/selected.json");
+    let saved = fs::read(&selected).expect("saved choice");
     assert!(!data.path().join("profile/fake-ip.json").exists());
     assert!(!source.path().join("profile").exists());
+
+    // A failed candidate without the saved member must leave it available for rollback.
+    let occupied = TcpListener::bind(address).expect("occupy controller");
+    fs::write(&config, yaml.replace("[DIRECT, REJECT]", "[DIRECT]")).expect("write candidate");
+    let failed = Command::new(CLI)
+        .args(["run", "-f"])
+        .arg(&config)
+        .arg("-d")
+        .arg(data.path())
+        .output()
+        .expect("run candidate");
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("failed to start API server"));
+    assert_eq!(fs::read(&selected).expect("retained choice"), saved);
+    drop(occupied);
+    fs::write(&config, &yaml).expect("restore original config");
     let daemon = start(&config, data.path(), address);
+    assert_eq!(controller(address, "GET", "")["now"], "REJECT");
+
+    fs::write(
+        &config,
+        format!("{yaml}rule-providers:\n  ads: {{type: http, header: sensitive-header}}\n"),
+    )
+    .expect("write malformed reload");
+    signal(&daemon, "-HUP");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let log = fs::read_to_string(data.path().join("daemon.log")).expect("read daemon log");
+        if log.contains("configuration reload failed") && log.ends_with('\n') {
+            assert!(!log.contains("sensitive-header"));
+            assert!(log.contains("at line ") && log.contains("[config-parse]"));
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing reload diagnostic");
+        thread::sleep(Duration::from_millis(10));
+    }
     assert_eq!(controller(address, "GET", "")["now"], "REJECT");
 
     fs::write(

@@ -455,6 +455,129 @@ fn fail_two_sessions(state: &EngineState, group: &str) {
 }
 
 #[test]
+fn alignment_follows_the_udp_eligible_alternative_and_respects_a_live_pin() {
+    for (udp, expected) in [(true, "b"), (false, "c")] {
+        let config = xudao_config::parse_mihomo(&format!(
+            r#"
+mixed-port: 7890
+proxies:
+  - {{name: a, type: socks5, server: 127.0.0.1, port: 1}}
+  - {{name: b, type: socks5, server: 127.0.0.1, port: 2, udp: {udp}}}
+  - {{name: c, type: socks5, server: 127.0.0.1, port: 3}}
+proxy-groups:
+  - {{name: auto, type: url-test, proxies: [a, b, c]}}
+rules: ['MATCH,auto']
+"#
+        ))
+        .unwrap()
+        .config;
+        let engine = Engine::new(config).unwrap();
+        let state = engine.current();
+        for (name, delay) in [("a", 5), ("b", 10), ("c", 30)] {
+            engine.health().record(name, Some(delay));
+        }
+        state.refresh_url_test("auto");
+        let tcp = || state.resolve_flow_route("auto", None).unwrap();
+        assert_eq!(tcp().outbound_name, "a");
+        fail_two_sessions(&state, "auto");
+        assert_eq!(route(&state, "auto").outbound_name, expected);
+        assert_eq!(tcp().outbound_name, expected);
+        assert_eq!(engine.group_now("auto").as_deref(), Some(expected));
+
+        engine.select_group("auto", "a").unwrap();
+        assert_eq!(tcp().outbound_name, "a");
+        assert_eq!(engine.group_now("auto").as_deref(), Some("a"));
+        assert_eq!(route(&state, "auto").outbound_name, expected);
+    }
+}
+
+#[test]
+fn alignment_respects_disabled_url_test_and_nested_groups() {
+    let engine = Engine::new(config(
+        "  - {name: auto, type: url-test, proxies: [a, blocked, hy]}
+  - {name: blocked, type: select, proxies: [b], disable-udp: true}
+  - {name: off, type: url-test, proxies: [a, b], disable-udp: true}",
+    ))
+    .unwrap();
+    let state = engine.current();
+    for (name, delay) in [("a", 5), ("b", 10), ("hy", 30)] {
+        engine.health().record(name, Some(delay));
+    }
+    fail_two_sessions(&state, "auto");
+    assert!(state.resolve_udp_route("off", None, 443).is_none());
+    assert_eq!(route(&state, "auto").outbound_name, "hy");
+    for (group, expected) in [("off", "a"), ("auto", "hy")] {
+        let tcp = state.resolve_flow_route(group, None).unwrap();
+        assert_eq!(tcp.outbound_name, expected);
+        assert_eq!(engine.group_now(group).as_deref(), Some(expected));
+    }
+}
+
+#[test]
+fn alignment_stops_at_a_udp_disabled_selector_only_on_that_path() {
+    let engine = Engine::new(config(
+        "  - {name: auto, type: url-test, proxies: [a, b]}
+  - {name: inner, type: select, proxies: [auto]}
+  - {name: off, type: select, proxies: [inner], disable-udp: true}
+  - {name: outer, type: select, proxies: [off, inner]}",
+    ))
+    .unwrap();
+    let state = engine.current();
+    engine.select_group(GLOBAL, "outer").unwrap();
+    engine.health().record("a", Some(10));
+    engine.health().record("b", Some(30));
+    let tcp = || state.resolve_flow_route(GLOBAL, None).unwrap();
+    assert_eq!(tcp().outbound_name, "a");
+    fail_two_sessions(&state, "auto");
+    assert_eq!(engine.group_now("auto").as_deref(), Some("b"));
+    assert!(state.resolve_udp_route(GLOBAL, None, 443).is_none());
+    let blocked = tcp();
+    assert_eq!(blocked.groups, [GLOBAL, "outer", "off", "inner", "auto"]);
+    assert_eq!(blocked.outbound_name, "a");
+    assert!(blocked.tcp.is_some());
+    let disabled = engine.proxy_view();
+
+    engine.select_group("outer", "inner").unwrap();
+    assert_eq!(route(&state, GLOBAL).outbound_name, "b");
+    assert_eq!(tcp().outbound_name, "b");
+    let enabled = engine.proxy_view();
+    engine.select_group("auto", "a").unwrap();
+    assert_eq!(tcp().outbound_name, "a");
+    for (view, expected) in [(disabled, 10), (enabled, 30), (engine.proxy_view(), 10)] {
+        let (now, delay, health) = view.group_preview(GLOBAL).unwrap();
+        assert_eq!(now, "outer");
+        assert_eq!(delay, expected);
+        assert_eq!(health.unwrap().delay, Some(expected));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn preview_reports_the_verified_secondary_leaf_through_a_selector() {
+    let engine = Engine::new(config(
+        "  - {name: auto, type: fallback, proxies: [pick, Fast]}
+  - {name: pick, type: select, proxies: [a, b]}
+  - {name: Fast, type: url-test, proxies: [b, hy]}
+  - {name: outer, type: select, proxies: [auto]}",
+    ))
+    .unwrap();
+    engine.select_group("Fast", "hy").unwrap();
+    engine.health().record("a", None);
+    engine.health().record("b", Some(5));
+    engine.health().record("hy", Some(40));
+    let state = engine.current();
+    let tcp = state.resolve_flow_route("outer", None).unwrap();
+    assert_eq!(tcp.groups, ["outer", "auto", "Fast"]);
+    assert_eq!(tcp.outbound_name, "hy");
+    for (group, member) in [("auto", "Fast"), ("outer", "auto")] {
+        let (now, delay, health) = engine.group_preview(group).unwrap();
+        assert_eq!(now, member);
+        assert_eq!(delay, 40);
+        assert_eq!(health.unwrap().history.back().unwrap().delay, Some(40));
+    }
+}
+
+#[test]
 fn alignment_only_applies_to_unpinned_application_url_test_routes() {
     let engine = Engine::new(config(
         "  - {name: auto, type: url-test, proxies: [a, b]}
