@@ -3,6 +3,8 @@
 Status: draft. Plans and version numbers in this document may change; decisions
 that become hard constraints are promoted to `AGENTS.md` and recorded as ADRs.
 
+Simplified Chinese translation pending (2026-12-30).
+
 ## 1. Goals
 
 xudao is a transparent proxy for Linux and Android with:
@@ -49,8 +51,6 @@ Linux requires **6.18 or newer**; older kernels are unsupported and untested.
 - Native libraries must be 16 KB page compatible for Android 15+.
 - `io_uring` is not used on Android by default because availability and SELinux
   policy vary.
-
-Simplified Chinese translation of the Android policy is pending.
 
 ## 3. Layers
 
@@ -328,8 +328,10 @@ Original-destination fidelity is a hard requirement.
   per family uses that address and port as the reply source. It needs
   `CAP_NET_RAW` and uses `SO_MARK = 0x4`. Both Linux UDP paths report `Tun`.
 
-Hide the mechanism behind a small platform API; the proxy engine only sees a
-`SocketAddr`.
+The datapath passes the original address and port to `TrafficHandler`. For a
+[Hysteria2 Fake-IP UDP/443 session](config.md#hysteria2-fake-ip-udp443-addresses),
+the engine can select a numeric destination after routing. Only the outbound
+session uses that address. Tracking and client replies keep the original tuple.
 
 ## 8. Rule evaluation split
 
@@ -365,6 +367,12 @@ compare kernel plans with userspace first match.
   use the new snapshot while established TCP connections and UDP flows keep the
   snapshot they started with. See
   [ADR 0007](adr/0007-zero-downtime-reload.md).
+- Each DNS request holds its resolver and routing snapshot through upstream
+  fallback and UDP-to-TCP retries. The listener acquires the snapshot before
+  dispatching a datagram or after reading a complete TCP message. An idle TCP
+  connection retains no previous snapshot. Dashboard queries use
+  `Engine::enabled_dns_snapshot()` for the same lifetime. The resolver's dialer
+  keeps a weak reference to the engine state to avoid a cycle.
 - After publication checks, a Linux daemon reload transfers eligible fake-IP
   mappings, the cursor and live address reservations between resolvers using the
   same IPv4 network and prefix length, independently of disk persistence.
@@ -440,27 +448,32 @@ crates/
   xudao-api/        HTTP/WebSocket control API
   xudao-common/     errors, logging, metrics, buffer pools
   xudao-android/    cdylib and JNI bindings
-android/            Kotlin :vpn service library and Gradle project
-third_party/lwip/   vendored lwIP source, BSD-3-Clause
+android/            Kotlin :app client and :vpn service library
+third_party/        vendored rsteria2 transport and protocol references
 docs/               architecture, engineering, config, i18n, licensing, ADRs
-tests/              network-namespace and compatibility tests
-benches/            micro and end-to-end benchmarks
+tests/              network-namespace tests, compatibility fixtures and benchmarks
 xtask/              repository automation
 ```
 
-Planned dependency direction for the full platform implementation
+Each arrow shows a direct production dependency within the workspace. Library
+names omit the `xudao-` prefix.
 
 ```text
-xudao (bin) -> xudao-core -> {config, rules, dns, proxy, datapath, api}
-xudao-proxy -> {common, netstack, tls}
-xudao-datapath -> {common, netstack, ebpf-loader}
-xudao-ebpf -> common-no_std subset only
-xudao-android -> core + datapath (tun only) + jni
+xudao (Linux CLI) -> api, common, config, core, datapath
+api               -> common, config, core
+android           -> common, config, core, netstack, proxy
+core              -> common, config, datapath, dns, proxy, rules
+config            -> common, rules
+dns               -> common, rules
+rules             -> common
+proxy             -> common
+datapath          -> proxy, netstack (Linux), common and ebpf (Linux eBPF)
 ```
 
-`xudao-proxy` must not depend on `xudao-datapath`; the datapath must not depend on
-protocol implementations. This keeps protocols testable with in-memory streams and
-platform code contained.
+`xudao-datapath` uses the traffic-handler, metadata and relay interfaces in
+`xudao-proxy`. The core selects the outbound protocol. `xudao-proxy` has no
+dependency on `xudao-datapath`. Android runs the embedded core and its own
+`VpnService` adapter. The Linux capture modules are gated to Linux builds.
 
 ## 11. Roadmap
 
