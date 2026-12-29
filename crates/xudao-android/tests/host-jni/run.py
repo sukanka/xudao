@@ -43,7 +43,7 @@ with tempfile.TemporaryDirectory() as tmp:
         "defaults.yaml": "{}\n",
         "expired.yaml": "message: expired\n",
         "unsupported.yaml": "routing-mark: 42\n",
-        "flow.yaml": """dns: {enable: false}
+        "flow.yaml": nodes + """dns: {enable: false}
 proxy-groups:
   - {name: Outer, type: select, proxies: [Inner]}
   - {name: Inner, type: select, proxies: [DIRECT]}

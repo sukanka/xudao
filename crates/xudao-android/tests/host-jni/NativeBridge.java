@@ -8,8 +8,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 
 /** Linux fixture for the service ABI, including callbacks from a Rust-created thread. */
@@ -29,8 +29,8 @@ public final class NativeBridge {
     private static native int nativeRevokeSocketProtector();
     private static final LinkedBlockingQueue<String> events = new LinkedBlockingQueue<>();
 
-    private static final CountDownLatch protecting = new CountDownLatch(1);
-    private static final CountDownLatch release = new CountDownLatch(1);
+    private static final Semaphore protecting = new Semaphore(0);
+    private static final Semaphore release = new Semaphore(0);
     private static volatile boolean ownerFound;
     private static volatile boolean probing;
     private static volatile boolean probeProtected;
@@ -46,10 +46,17 @@ public final class NativeBridge {
             probeProtected = fd >= 0;
             return probeProtected;
         }
-        expect(fd >= 0 && ownerFound);
-        protecting.countDown();
-        expect(release.await(20, TimeUnit.SECONDS));
+        expect(fd >= 0);
+        protecting.release();
+        expect(release.tryAcquire(20, TimeUnit.SECONDS));
         return false;
+    }
+
+    private static CompletableFuture<String> blockProbe(long generation) throws Exception {
+        var probe = CompletableFuture.supplyAsync(() ->
+            nativeControl(generation, "{\"op\":\"probe\",\"name\":\"local\"}"));
+        expect(protecting.tryAcquire(3, TimeUnit.SECONDS));
+        return probe;
     }
 
     public static int lookupConnectionOwnerUid(int proto, String local, int lp, String remote, int rp) {
@@ -215,18 +222,27 @@ public final class NativeBridge {
         expect(aliases(hangup) == 1 && nativeStop(4) == 0);
         expect(nativeStart(5, root, root + "/flow.yaml", traffic, 1500) == 0);
         try {
-            expect(protecting.await(5, TimeUnit.SECONDS));
+            expect(protecting.tryAcquire(5, TimeUnit.SECONDS) && ownerFound);
             String flows = nativeControl(5, "{\"op\":\"connections\"}");
             expect(flows.contains("\"chain\":[\"DIRECT\",\"Inner\",\"Outer\"]"));
             expect(flows.contains("\"target\":\"127.0.0.1:39001\"") && !flows.contains("10.111.0.1"));
             expect(flows.contains("\"network\":\"udp\"") && flows.contains("\"id\":1"));
             expect(OK.equals(nativeControl(5, "{\"op\":\"close\",\"id\":1}")));
-            expect(nativeStop(5) == 12 && nativeStop(5) == 12);
+            // Both runtime threads are in protectFd. A queued reload must give
+            // the lifecycle executor back to stop before either callback returns.
+            var probe = blockProbe(5);
+            var stop = CompletableFuture.supplyAsync(() -> {
+                expect(nativeUpdateConfig(5, profile) == 11);
+                return nativeStop(5);
+            });
+            expect(stop.get(8, TimeUnit.SECONDS) == 12);
+            expect(nativeStop(5) == 12 && aliases(traffic) == 1);
+            expect(STOPPED.equals(probe.get(2, TimeUnit.SECONDS)));
             expect(STOPPED.equals(nativeControl(5, DASHBOARD)));
             expect(nativeRevokeSocketProtector() == 0 && nativeInstallSocketProtector() == 3);
             expect(nativeStart(6, root, profile, idle, 1500) == 3);
         } finally {
-            release.countDown();
+            release.release(2);
         }
         expect("5/0".equals(events.poll(6, TimeUnit.SECONDS)) && aliases(traffic) == 1);
         expect(nativeInstallSocketProtector() == 0);
@@ -237,6 +253,25 @@ public final class NativeBridge {
         expect(nativeUpdateGlobalNodes(6, root + "/proxy-only.yaml") == 0);
         expect(nativeControl(6, DASHBOARD).contains("\"mode\":\"global\""));
         expect(nativeControl(6, "{\"op\":\"groups\"}").contains("\"now\":\"local\""));
+        // Let the same generation resume. A rejected topology change behind the
+        // cancelled reload proves the worker drained it without changing mode.
+        var first = blockProbe(6);
+        var second = blockProbe(6);
+        try {
+            expect(nativeUpdateConfig(6, root + "/direct.yaml") == 11);
+            expect(nativeUpdateConfig(6, root + "/dns.yaml") == 11); // Queue still full.
+        } finally {
+            release.release(2);
+        }
+        expect("{\"code\":11}".equals(first.get(3, TimeUnit.SECONDS)));
+        expect("{\"code\":11}".equals(second.get(3, TimeUnit.SECONDS)));
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        int code;
+        while ((code = nativeUpdateConfig(6, root + "/dns.yaml")) == 11 && System.nanoTime() < deadline) {
+            Thread.sleep(1);
+        }
+        expect(code == 7);
+        expect(nativeControl(6, DASHBOARD).contains("\"mode\":\"global\""));
         for (String file : NEED_POLICY) expect(nativeUpdateGlobalNodes(6, root + file) == 2);
         for (String file : new String[] { "/direct.yaml", "/global.yaml", "/reject.yaml" }) {
             expect(nativeUpdateGlobalNodes(6, root + file) == 2);
