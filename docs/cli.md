@@ -73,6 +73,10 @@ installation guide covers systemd capabilities and provider cache permissions.
 cargo run -p xudao -- run --config examples/minimal.toml
 ```
 
+`run` starts the [profile writer](cli-profile.md) after all configured
+listeners bind. If the controller port is busy, startup fails without
+overwriting saved selections or Fake-IP state.
+
 Validate TOML or mihomo YAML without starting listeners. For a read-only
 import check, combine `--offline` with `--strict`.
 
@@ -108,6 +112,10 @@ download.
   counts include the built-in `DIRECT` and `REJECT` outbounds. Rule counts
   reflect the loaded configuration after classical rule-set expansion rather
   than the raw file.
+
+If `run`, `check` or a SIGHUP reload encounters a parse error, the CLI reports
+`[config-parse]` and the format. It includes the TOML byte offset or YAML line
+and column when available and omits the input values.
 
 Unknown keys in a standalone native TOML `[general]` or `[api]` table warn like
 overlay keys; `--summary` counts them and `--strict` rejects them.

@@ -100,6 +100,9 @@ GNU libc 在启动时读取此变量。若守护进程已在运行，必须重�
 cargo run -p xudao -- run --config examples/minimal.toml
 ```
 
+`run` 在所有配置的监听器绑定成功后才启动 [profile 写入线程](cli-profile.md)。
+如果控制器端口已被占用，启动会失败，已保存的选择和 Fake-IP 状态不会被覆盖。
+
 校验 TOML 或 mihomo YAML 配置时不会启动监听。导入前可组合 `--offline` 与 `--strict` 进行只读检查。
 
 ```sh
@@ -116,6 +119,9 @@ provider 路径、查找地理数据库和读取命令行程序的 profile。普
 - `--offline` 读取本地文件、直连或经代理下载的 HTTP provider 缓存、来源匹配的托管地理数据和已启用的 profile 快照。检查期间不发起远程请求，也不写入缓存或 profile。缺少 provider 内容或必需的地理数据（包括仅供 DNS 使用的 GeoSite）时检查失败。可先提供本地文件，或明确允许可信版本联网加载并建立缓存。
 - `--strict` 将配置加载阶段的每条警告写入标准错误，并在发布缓存前以非零状态退出。即使设置了 `log-level: error` 或 `RUST_LOG=off` 也会报告。范围包括未知键、被忽略的设置、跳过的代理节点、延迟初始化的 provider、无法读取的选择快照及校验警告。引擎随后记录的过期选择、fake-IP 恢复失败等警告不计入。单独使用 `--strict` 仍允许下载。
 - `--summary` 在成功校验后（在线模式还包括发布缓存）向标准错误输出简要概览。内容包括已配置规则、出站、策略组、代理 provider、规则 provider 和加载警告的数量，离线/在线状态，以及存在警告时的 `--strict` 提示。不会输出名称、URL 或配置值，也不改变标准输出中的 `configuration is valid`。出站数量包含内置的 `DIRECT` 和 `REJECT`。规则数量反映加载后的配置经过 classical 规则集展开后的结果，而非源文件原始行数。
+
+启动、执行 `check` 或收到 SIGHUP 时，`[config-parse]` 会报告配置格式，并在能定位错误时给出
+TOML 的字节偏移量或 YAML 的行号和列号。这类解析错误不会显示输入值。
 
 独立原生 TOML 的 `[general]` 或 `[api]` 未知键与 overlay 一样会触发警告；`--summary` 统计数量，`--strict` 会将其视为失败。
 
