@@ -15,13 +15,21 @@ no cache and its initial download fails with a classified transient transport
 error, a read timeout, or HTTP 408, 429, 502, 503 or 504,
 xudao can start after validating the configuration and all available provider
 bodies. Startup warnings identify the provider type, name and error
-code. The missing body has no cache file until a valid update commits.
+code. Deferring a download creates no cache file.
 For explicitly routed downloads, `fetch-transport` includes classified
 temporary DNS and connection failures through the selected route. It can also
 mean cold startup could not use a configured DNS upstream whose proxy group
 requires subscription members. The download worker keeps the original
 provider selector on retry.
 [HTTP provider download routing](provider-fetch-routing.md#routing-and-http-limits)
+
+When a load creates several HTTP provider caches, xudao stages and syncs
+all of them before linking them into place. If a later link or managed geo
+publication fails, xudao tries to remove only files it created that still
+match their staging links. Existing caches and detected replacements or
+edits are left alone. This cleanup is best effort. A crash can leave a
+partial set of files. The lock covers one process, so avoid concurrent
+external writers to the same cache paths.
 
 A routed cold load can also defer a provider when its valid download
 selector needs live group selection or missing subscription members.
@@ -40,9 +48,10 @@ next rule. Its configured target still has to resolve.
 
 When an unavailable subscription could supply a select group's missing
 `default-selected` or saved profile choice, the group selects `REJECT` while
-waiting for that member. Valid explicit selections and other members remain
-usable. A provider update that supplies the matching member restores the
-waiting choice. Explicit group members must still resolve.
+waiting for that member. When the member returns, xudao restores the waiting
+choice once, preserving any valid manual selection made during the outage.
+If a later update removes that member, the usual group selection rules apply.
+Explicit group members must still resolve.
 
 A positive provider `interval` enables initial retries after 1, 2, 4, 8 and
 16 seconds, then every 30 seconds while the provider remains unavailable.
@@ -149,9 +158,9 @@ fake-IP allocator with its predecessor. Clients can open new connections with
 valid cached fake IPs. Flushed addresses stay reserved for one advertised A-record TTL,
 even if the flush occurs while the update is being prepared. Established
 TCP connections and UDP flows keep their original snapshot and outbound.
-A full configuration reload creates a new allocator. If either configuration
-enables `profile.store-fake-ip`, the Linux CLI transfers eligible mappings and
-flush reservations within the same pool. [CLI profile persistence](cli-profile.md)
+On a full reload with the same IPv4 Fake-IP pool, the Linux daemon transfers
+eligible mappings, the allocation cursor and unexpired reservations even when
+disk persistence is off. [Fake-IP reload](config.md#57-in-process-reload)
 
 Commit takes the same generation lock as reload. A stale download cannot write
 its cache after the daemon retires its generation. Live configuration reloads
