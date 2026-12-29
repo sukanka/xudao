@@ -671,8 +671,9 @@ proxy-groups:
 HTTP 健康检查判为失效），则检查常规 TCP 节点（含首选备用节点）。若该节点仍在冷却期，
 且最近 60 秒的滚动窗口内**至少有两个不同的 UDP/443 会话失败**，新建的应用 TCP 连接和
 该组的 `now` 预览就沿用该组为应用 UDP/443 选出的节点。仍存活的固定成员会让 TCP 保持
-固定选择。两个代理节点都必须由该组直接列出。备选节点须在 HTTP 健康检查中判为存活、支持 UDP
-且不在冷却期，其传输方式还须符合套接字策略。否则 TCP 沿用常规选择。
+固定选择。两个代理节点都必须由该组直接列出。备选节点须允许应用 UDP 流量、通过 HTTP 健康检查
+且不在冷却期，其传输方式还须符合套接字策略。若 `url-test` 组或路径上的任一外层 `select` 组
+禁用了 UDP，TCP 沿用常规选择。
 [ADR 0066](../../adr/0066-quic-transfer-health.md)
 
 每个自动组（包括嵌套的自动组）都按自己的健康观测和 `max-failed-times` 阈值判断。
@@ -696,8 +697,12 @@ UDP/443 观察不新增配置项（可选的 [`adaptive_quic`](../../config.md#a
 `no-resolve` 设置。若没有条目匹配，则继续检查 `SUB-RULE` 后面的规则。将 `RULE-SET` 用作
 入口条件或放在 `AND`、`OR`、`NOT` 条件中会报 `[rule-set-condition]`。子规则不能嵌套。
 
-`RULE-SET,provider,target` 的可选第四个字段只接受 `no-resolve`。顶层 `domain` 和 `ipcidr`
-引用各编译成一条 `RuleSet`，均不会主动查询 DNS。对映射为 IPv6 的 IPv4 目标，`ipcidr` 先匹配
+`RULE-SET,provider,target` 的可选第四个字段只接受 `no-resolve`。在原生 TOML 的
+`type = "rule-set"` 规则中设置 `no_resolve = true`（别名 `no-resolve`）。用 TOML 规则覆盖
+通过 `include` 引入的 YAML 规则时也可使用该设置，提供者刷新后仍然有效。
+
+顶层 `domain` 和 `ipcidr` 引用各编译成一条 `RuleSet`，均不会主动查询 DNS。
+对映射为 IPv6 的 IPv4 目标，`ipcidr` 先匹配
 原地址，再匹配其 IPv4 形式。独立的 `IP-CIDR` 规则仍只匹配原地址。
 
 `classical` 逐条原地展开，条目不含目标，也不能使用 `MATCH`。在引用处添加 `no-resolve` 后，

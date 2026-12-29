@@ -1320,9 +1320,10 @@ cooling and **at least two distinct UDP/443 sessions** on it have failed in the
 rolling 60-second window, new application TCP connections and the group's `now`
 preview follow the same proxy the group would choose for application UDP/443. A
 live stored pin keeps TCP on the pinned choice. Both proxies must be direct
-members of the group. The alternative must be HTTP-live, UDP-capable and out of
-cooldown, and socket policy must permit its transport. Otherwise TCP keeps its
-usual choice. [ADR 0066](adr/0066-quic-transfer-health.md)
+members of the group. The alternative must be eligible for application UDP,
+HTTP-live and out of cooldown, and socket policy must permit its transport.
+If the `url-test` group or an outer `select` group on the path disables UDP,
+TCP keeps its usual choice. [ADR 0066](adr/0066-quic-transfer-health.md)
 
 Each automatic group, including a nested one, evaluates its own health
 observations and `max-failed-times` threshold.
@@ -2168,7 +2169,11 @@ Using `RULE-SET` as the condition itself or inside `AND`, `OR` or `NOT` fails
 with `[rule-set-condition]`. Sub-rules cannot nest.
 
 `RULE-SET,provider,target` accepts only `no-resolve` as an optional fourth
-field. `domain` and `ipcidr` never trigger DNS on their own. For an IPv4-mapped
+field. In native TOML, set `no_resolve = true` (alias `no-resolve`) on the
+`type = "rule-set"` entry. The setting also applies to TOML rules that replace
+included YAML rules and survives provider refreshes.
+
+`domain` and `ipcidr` never trigger DNS on their own. For an IPv4-mapped
 IPv6 destination, `ipcidr` checks the original address first and then its IPv4
 form. Standalone `IP-CIDR` rules still check only the original address.
 
