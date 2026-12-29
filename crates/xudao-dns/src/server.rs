@@ -44,23 +44,40 @@ pub struct Options {
     pub mark: Option<u32>,
 }
 
-#[derive(Clone)]
-pub struct ListenerOptions {
+/// The listener pins one owner per request. An embedded resolver can borrow
+/// routing resources from that owner for the entire exchange, including retries.
+pub struct ListenerOptions<R = Resolver> {
     pub listen: SocketAddr,
-    pub resolver: Arc<Resolver>,
+    pub resolver: Arc<R>,
     pub mark: Option<u32>,
 }
 
-pub struct DnsService {
+impl<R> Clone for ListenerOptions<R> {
+    fn clone(&self) -> Self {
+        Self {
+            listen: self.listen,
+            resolver: Arc::clone(&self.resolver),
+            mark: self.mark,
+        }
+    }
+}
+
+impl AsRef<Resolver> for Resolver {
+    fn as_ref(&self) -> &Resolver {
+        self
+    }
+}
+
+pub struct DnsService<R = Resolver> {
     listen: SocketAddr,
     capture: SocketAddr,
     #[cfg(target_os = "linux")]
     ipv6_only: (bool, bool),
-    resolver: Arc<ArcSwap<Resolver>>,
+    resolver: Arc<ArcSwap<R>>,
     handles: Vec<JoinHandle<()>>,
 }
 
-impl DnsService {
+impl<R> DnsService<R> {
     pub fn listen_addr(&self) -> SocketAddr {
         self.listen
     }
@@ -82,12 +99,12 @@ impl DnsService {
     ///
     /// All listening sockets stay bound; requests already in flight keep the
     /// resolver they started with. Returns the previous resolver.
-    pub fn replace_resolver(&self, resolver: Arc<Resolver>) -> Arc<Resolver> {
+    pub fn replace_resolver(&self, resolver: Arc<R>) -> Arc<R> {
         self.resolver.swap(resolver)
     }
 }
 
-impl Drop for DnsService {
+impl<R> Drop for DnsService<R> {
     fn drop(&mut self) {
         for handle in &self.handles {
             handle.abort();
@@ -137,7 +154,9 @@ fn limit_from_nofile(soft: libc::rlim_t) -> usize {
     (soft / 16).clamp(1, MAX_PER_TRANSPORT as libc::rlim_t) as usize
 }
 
-pub async fn start_with_resolver(options: ListenerOptions) -> Result<DnsService, DnsError> {
+pub async fn start_with_resolver<R: AsRef<Resolver> + Send + Sync + 'static>(
+    options: ListenerOptions<R>,
+) -> Result<DnsService<R>, DnsError> {
     #[cfg(target_os = "linux")]
     let per_transport = {
         use nix::sys::resource::{Resource, getrlimit};
@@ -192,7 +211,11 @@ impl Listeners {
         })
     }
 
-    fn start(self, resolver: Arc<Resolver>, per_transport: usize) -> DnsService {
+    fn start<R: AsRef<Resolver> + Send + Sync + 'static>(
+        self,
+        resolver: Arc<R>,
+        per_transport: usize,
+    ) -> DnsService<R> {
         let resolver = Arc::new(ArcSwap::from(resolver));
         let udp_handle = tokio::spawn(udp_loop(self.udp, Arc::clone(&resolver), per_transport));
         let tcp_handle = tokio::spawn(tcp_loop(self.tcp, Arc::clone(&resolver), per_transport));
@@ -321,9 +344,9 @@ async fn next_ready<L, T>(
     .await
 }
 
-async fn udp_loop(
+async fn udp_loop<R: AsRef<Resolver> + Send + Sync + 'static>(
     mut sockets: Vec<Arc<udp::Listener>>,
-    resolver: Arc<ArcSwap<Resolver>>,
+    resolver: Arc<ArcSwap<R>>,
     limit: usize,
 ) {
     let mut backoff = ListenerBackoff::default();
@@ -353,7 +376,7 @@ async fn udp_loop(
         // applies to the whole request or not at all.
         let resolver = resolver.load_full();
         requests.spawn(async move {
-            let response = match resolve_query(&resolver, &request).await {
+            let response = match resolve_query(resolver, &request).await {
                 Ok(response) => response,
                 Err(error) => {
                     tracing::debug!(%peer, code = error.code(), "DNS UDP query failed");
@@ -370,7 +393,11 @@ async fn udp_loop(
     }
 }
 
-async fn tcp_loop(mut listeners: Vec<TcpListener>, resolver: Arc<ArcSwap<Resolver>>, limit: usize) {
+async fn tcp_loop<R: AsRef<Resolver> + Send + Sync + 'static>(
+    mut listeners: Vec<TcpListener>,
+    resolver: Arc<ArcSwap<R>>,
+    limit: usize,
+) {
     let mut backoff = ListenerBackoff::default();
     let mut sessions = JoinSet::new();
     loop {
@@ -400,7 +427,10 @@ async fn tcp_loop(mut listeners: Vec<TcpListener>, resolver: Arc<ArcSwap<Resolve
     }
 }
 
-async fn handle_tcp(mut stream: TcpStream, resolver: &ArcSwap<Resolver>) -> Result<(), DnsError> {
+async fn handle_tcp<R: AsRef<Resolver>>(
+    mut stream: TcpStream,
+    resolver: &ArcSwap<R>,
+) -> Result<(), DnsError> {
     let mut request = Vec::new();
     loop {
         let mut length = [0u8; 2];
@@ -426,7 +456,7 @@ async fn handle_tcp(mut stream: TcpStream, resolver: &ArcSwap<Resolver>) -> Resu
             .map_err(|_| DnsError::Resolve("timeout reading DNS TCP request".to_string()))??;
 
         // A persistent connection can carry requests across resolver reloads.
-        let response = resolve_query(&resolver.load_full(), &request).await?;
+        let response = resolve_query(resolver.load_full(), &request).await?;
         if response.len() > u16::MAX as usize {
             return Err(DnsError::Invalid(
                 "DNS TCP response is larger than 65535 bytes".to_string(),
@@ -446,7 +476,11 @@ async fn handle_tcp(mut stream: TcpStream, resolver: &ArcSwap<Resolver>) -> Resu
     }
 }
 
-async fn resolve_query(resolver: &Resolver, request: &[u8]) -> Result<Vec<u8>, DnsError> {
+async fn resolve_query(
+    owner: Arc<impl AsRef<Resolver>>,
+    request: &[u8],
+) -> Result<Vec<u8>, DnsError> {
+    let resolver = (*owner).as_ref();
     let (error, expired) = match timeout(REQUEST_TIMEOUT, resolver.query(request)).await {
         Ok(Ok(response)) => return Ok(response),
         Ok(Err(error)) => (error, false),

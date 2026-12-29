@@ -15,27 +15,22 @@ impl Resolver {
         alias: Option<&Name>,
         cached_until: Option<Instant>,
     ) {
-        let (Some(query), [echo]) = (address_question(request), response.queries.as_slice()) else {
+        let Some(query) = address_question(request) else {
             return;
         };
-        if response.metadata.message_type != MessageType::Response
-            || response.metadata.op_code != OpCode::Query
-            || response.metadata.id != request.metadata.id
+        if !answers::matches_request(request, response)
             || response.metadata.truncation
             || response.metadata.response_code != ResponseCode::NoError
-            || echo.query_class != query.query_class
-            || echo.query_type != query.query_type
-            || !echo.name().eq_ignore_root(query.name())
         {
             return;
         }
-        let Some((owner, ttl)) = terminal_owner(echo.name(), &response.answers, alias) else {
+        let Some((owner, ttl)) = terminal_owner(query.name(), &response.answers, alias) else {
             return;
         };
         let domain = alias.unwrap_or(query.name()).to_ascii();
         let now = Instant::now();
         for record in &response.answers {
-            if record.dns_class != DNSClass::IN || &record.name != owner {
+            if record.dns_class != DNSClass::IN || !record.name.eq_ignore_root(owner) {
                 continue;
             }
             let Some(address) = answer_address(record, query.query_type) else {
@@ -248,13 +243,13 @@ mod tests {
             Instant::now(),
         );
         let ip = IpAddr::from([192, 0, 2, 1]);
-        assert_eq!(
-            resolver
-                .resolve("client.test", RecordType::A)
-                .await
-                .expect("unchanged reply"),
-            [ip]
-        );
+        let wire = support::query_bytes("client.test.", RecordType::A, 7);
+        let reply = resolver.query(&wire).await.expect("forwarded reply");
+        assert_eq!(Message::from_vec(&reply).unwrap().answers.len(), 3);
+        assert!(matches!(
+            resolver.resolve("client.test", RecordType::A).await,
+            Err(DnsError::Invalid(_))
+        ));
         assert_eq!(resolver.domain_map().candidates(&ip), Unknown);
         resolver
             .resolve("backend.test", RecordType::A)

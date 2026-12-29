@@ -1,7 +1,7 @@
 //! Shared validation for upstream address answers.
 //!
-//! The same bounded CNAME walk guards protected target resolution on every
-//! platform and the Linux-only route-history learning in `evidence`, so an
+//! The same bounded CNAME walk guards address selection on every platform
+//! and the Linux-only route-history learning in `evidence`, so an
 //! unrelated owner or a conflicting alias can never supply an address.
 
 use super::*;
@@ -9,7 +9,6 @@ use super::*;
 const MAX_CNAME_HOPS: usize = 16;
 
 /// The sole Internet-class question of a standard A/AAAA request.
-#[cfg(target_os = "linux")]
 pub(super) fn address_question(request: &Message) -> Option<&Query> {
     let [query] = request.queries.as_slice() else {
         return None;
@@ -50,7 +49,7 @@ pub(super) fn terminal_answer<'a>(
             }
             match &record.data {
                 RData::CNAME(CNAME(next)) => {
-                    if target.is_some_and(|name| name != next) {
+                    if target.is_some_and(|name| !name.eq_ignore_root(next)) {
                         return TerminalAnswer::Invalid;
                     }
                     ttl = ttl.min(record.ttl);
@@ -90,47 +89,54 @@ pub(super) fn terminal_owner<'a>(
     }
 }
 
-/// Validate the response envelope and echoed question against the request.
-pub(super) fn echoed_question<'a>(
+/// Wire replies may be negative or have a non-address question. Validate
+/// identity independently of whether an answer can supply a dial address.
+pub(super) fn matches_request(request: &Message, response: &Message) -> bool {
+    request.metadata.op_code == OpCode::Query
+        && response.metadata.message_type == MessageType::Response
+        && response.metadata.op_code == OpCode::Query
+        && response.metadata.id == request.metadata.id
+        && !request.queries.is_empty()
+        && response.queries.len() == request.queries.len()
+        && request
+            .queries
+            .iter()
+            .zip(&response.queries)
+            .all(|(query, echo)| {
+                echo.query_class == query.query_class
+                    && echo.query_type == query.query_type
+                    && echo.name().eq_ignore_root(query.name())
+            })
+}
+
+/// Apply the same deadline and reply checks to ordinary and bootstrap exchanges.
+pub(super) async fn exchange(
     request: &Message,
-    response: &'a Message,
-) -> Result<&'a Query, DnsError> {
-    let [query] = request.queries.as_slice() else {
-        return Err(DnsError::Invalid(
-            "request must contain one question".to_string(),
-        ));
-    };
-    if query.query_class != DNSClass::IN
-        || !matches!(query.query_type, RecordType::A | RecordType::AAAA)
-    {
-        return Err(DnsError::Invalid(
-            "request question is not an Internet address query".to_string(),
-        ));
+    server: &Nameserver,
+    budget: Duration,
+    query: impl Future<Output = Result<Vec<u8>, DnsError>>,
+) -> Result<QueryAnswer, DnsError> {
+    let wire = timeout(budget, query)
+        .await
+        .map_err(|_| DnsError::Unavailable(format!("timeout querying {server}")))??;
+    let message = Message::from_vec(&wire)
+        .map_err(|error| DnsError::Invalid(format!("{server}: {error}")))?;
+    if !matches_request(request, &message) {
+        return Err(DnsError::Invalid(format!(
+            "{server}: response does not match request"
+        )));
     }
-    if response.metadata.message_type != MessageType::Response
-        || response.metadata.op_code != OpCode::Query
-        || response.metadata.id != request.metadata.id
-        || response.metadata.truncation
-        || response.metadata.response_code != ResponseCode::NoError
-    {
-        return Err(DnsError::Invalid(
-            "upstream answer has an invalid envelope".to_string(),
-        ));
+    match message.metadata.response_code {
+        ResponseCode::ServFail => Err(DnsError::Unavailable(format!(
+            "{server}: response code ServFail"
+        ))),
+        ResponseCode::Refused => Err(DnsError::Refused(server.to_string())),
+        _ => Ok(QueryAnswer {
+            wire: Some(wire),
+            message,
+            addresses: Vec::new(),
+        }),
     }
-    let [echo] = response.queries.as_slice() else {
-        return Err(DnsError::Invalid(
-            "upstream answer echoed no unique question".to_string(),
-        ));
-    };
-    if echo.query_class != query.query_class
-        || echo.query_type != query.query_type
-        || !echo.name().eq_ignore_root(query.name())
-    {
-        return Err(DnsError::Invalid(
-            "upstream answer echoed a different question".to_string(),
-        ));
-    }
-    Ok(echo)
 }
 
 /// Addresses owned by the terminal name of a validated answer.
@@ -138,22 +144,27 @@ pub(super) fn echoed_question<'a>(
 /// `NoData` is a successful empty answer, not an error, so a caller may still
 /// try the other family or an alternate eligible upstream.
 pub(super) fn terminal_addresses(
-    request: &Message,
     response: &Message,
-    qtype: RecordType,
+    alias: Option<&Name>,
 ) -> Result<Vec<IpAddr>, DnsError> {
-    let echo = echoed_question(request, response)?;
-    if echo.query_type != qtype {
+    let Some(echo) = address_question(response) else {
         return Err(DnsError::Invalid(
-            "question type does not match the lookup".to_string(),
+            "expected an Internet address question".into(),
         ));
+    };
+    if response.metadata.truncation {
+        return Err(DnsError::Invalid("expected a complete DNS response".into()));
     }
-    match terminal_answer(echo.name(), &response.answers, None) {
+    let code = response.metadata.response_code;
+    if code != ResponseCode::NoError {
+        return Err(DnsError::Resolve(format!("response code {code:?}")));
+    }
+    match terminal_answer(echo.name(), &response.answers, alias) {
         TerminalAnswer::Address(owner, _ttl) => Ok(response
             .answers
             .iter()
             .filter(|record| record.dns_class == DNSClass::IN && record.name.eq_ignore_root(owner))
-            .filter_map(|record| answer_address(record, qtype))
+            .filter_map(|record| answer_address(record, echo.query_type))
             .collect()),
         TerminalAnswer::NoData => Ok(Vec::new()),
         TerminalAnswer::Invalid => Err(DnsError::Invalid(

@@ -217,6 +217,23 @@ pub(crate) struct EngineState {
     shared: Arc<SharedState>,
 }
 
+impl AsRef<Resolver> for EngineState {
+    fn as_ref(&self) -> &Resolver {
+        &self.resolver
+    }
+}
+
+/// Keep the routes behind the resolver's weak DNS dialer alive for one query.
+pub struct DnsSnapshot(Arc<EngineState>);
+
+impl std::ops::Deref for DnsSnapshot {
+    type Target = Resolver;
+
+    fn deref(&self) -> &Resolver {
+        &self.0.resolver
+    }
+}
+
 struct RuntimeOutbound {
     proxy: ProxyOutbound,
     udp: Option<udp_route::UdpHealth>,
@@ -620,7 +637,7 @@ pub(crate) struct RunningGeneration {
     _hybrid: Option<xudao_datapath::tun::HybridServer>,
     #[cfg(target_os = "linux")]
     _egress: Option<EgressMonitor>,
-    dns: Option<DnsService>,
+    dns: Option<DnsService<EngineState>>,
     refresh: Option<ProviderRefreshTask>,
     #[cfg(target_os = "linux")]
     geo_refresh: Option<GeoRefreshTask>,
@@ -1183,7 +1200,7 @@ impl RunningGeneration {
         // New flows must see the reverse map before DNS can issue its first new answer.
         self.engine.state.store(Arc::clone(state));
         if let Some(dns) = &self.dns {
-            dns.replace_resolver(Arc::clone(&state.resolver));
+            dns.replace_resolver(Arc::clone(state));
         }
         #[cfg(all(target_os = "linux", feature = "ebpf"))]
         self.resume_kernel(_staged);
@@ -2257,15 +2274,15 @@ impl Engine {
 }
 
 async fn start_dns(
-    state: &EngineState,
+    state: &Arc<EngineState>,
     listen: SocketAddr,
-) -> Result<Option<DnsService>, CoreError> {
+) -> Result<Option<DnsService<EngineState>>, CoreError> {
     if !state.config.dns.enable {
         return Ok(None);
     }
     let options = ListenerOptions {
         listen,
-        resolver: Arc::clone(&state.resolver),
+        resolver: Arc::clone(state),
         mark: state.outbound_mark,
     };
     start_with_resolver(options)
@@ -4901,10 +4918,17 @@ impl Engine {
         self.current().group_udp(name)
     }
 
-    /// Pin the configured DNS resolver and its enable flag to one published snapshot.
+    /// Return the enabled resolver. Use [`Self::enabled_dns_snapshot`] for
+    /// exchanges that need the resolver's routes across a reload.
     pub fn enabled_dns_resolver(&self) -> Option<Arc<Resolver>> {
+        self.enabled_dns_snapshot()
+            .map(|snapshot| Arc::clone(&snapshot.0.resolver))
+    }
+
+    /// Pin the enabled resolver and its routing generation together.
+    pub fn enabled_dns_snapshot(&self) -> Option<DnsSnapshot> {
         let state = self.current();
-        state.config.dns.enable.then(|| Arc::clone(&state.resolver))
+        state.config.dns.enable.then_some(DnsSnapshot(state))
     }
 
     pub fn flush_dns_cache(&self) -> Result<(), DnsError> {
