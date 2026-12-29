@@ -483,3 +483,53 @@ rules: ['MATCH,DIRECT']
     assert!(warned("mystery-option"));
     assert!(warned("[api-secret-blank]"));
 }
+
+#[test]
+fn geo_update_follow_mode_defaults_direct_and_native_false_clears_yaml_true() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    write(
+        dir.path(),
+        "profile.yaml",
+        "mixed-port: 7890\ngeo-update-follow-mode: true\nrules: ['MATCH,DIRECT']\n",
+    );
+    let config = load(dir.path(), "profile.yaml", "").config;
+    assert!(config.geo_update_follow_mode);
+
+    for body in [
+        "[general]\ngeo_update_follow_mode = false\n",
+        "[general]\ngeo-update-follow-mode = false\n",
+    ] {
+        let config = load(dir.path(), "profile.yaml", body).config;
+        assert!(!config.geo_update_follow_mode, "{body}");
+    }
+}
+
+#[test]
+fn geo_update_follow_mode_is_opt_in_and_accepts_the_kebab_alias() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    write(
+        dir.path(),
+        "profile.yaml",
+        "mixed-port: 7890\nrules: ['MATCH,DIRECT']\n",
+    );
+    let config = load(dir.path(), "profile.yaml", "").config;
+    assert!(!config.geo_update_follow_mode);
+
+    for body in [
+        "[general]\ngeo_update_follow_mode = true\n",
+        "[general]\ngeo-update-follow-mode = true\n",
+    ] {
+        let config = load(dir.path(), "profile.yaml", body).config;
+        assert!(config.geo_update_follow_mode, "{body}");
+    }
+    write(
+        dir.path(),
+        "profile.yaml",
+        "mixed-port: 7890\ngeo-update-follow-mode: false\nrules: ['MATCH,DIRECT']\n",
+    );
+    assert!(
+        !load(dir.path(), "profile.yaml", "")
+            .config
+            .geo_update_follow_mode
+    );
+}

@@ -1116,6 +1116,9 @@ pub struct Config {
     /// Allow QUIC stalls on a selected Hysteria2 leaf to fall back to TCP for new
     /// flows. Explicit routes and manual selections are never overridden (ADR 0074).
     pub adaptive_quic: bool,
+    /// Opt-in xudao extension: route scheduled managed geo updates through the
+    /// active mode's rules instead of the direct scheduled path. Default direct.
+    pub geo_update_follow_mode: bool,
     /// TCP admission override (1..=65536) before platform-specific clamping.
     /// Linux applies descriptor clamping. Android accepts 1..=1024 and maps the
     /// value to the VpnService adapter's live-flow cap.
@@ -1173,6 +1176,7 @@ impl Default for Config {
             unified_delay: None,
             tcp_concurrent: None,
             adaptive_quic: false,
+            geo_update_follow_mode: false,
             max_tcp_connections: None,
             find_process_mode: None,
             keep_alive_idle_secs: None,

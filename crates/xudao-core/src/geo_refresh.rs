@@ -159,11 +159,17 @@ fn refresh(
             })
             .map_err(|code| {
                 reason.set(code);
-                ConfigError::Invalid(format!("managed geo download failed [{code}]"))
+                if db.is_some() {
+                    ConfigError::Invalid(format!("managed geo download failed [{code}]"))
+                } else {
+                    ConfigError::Invalid(format!(
+                        "could not download a managed geo database [geo-download:{code}]"
+                    ))
+                }
             })
     };
     let Some((prepared, candidate)) = state
-        .stage_geo_refresh(db.map(|db| (db, fetch)))
+        .stage_geo_refresh(db, fetch)
         .map_err(|error| (reason.get(), error))?
     else {
         return Ok(false);
