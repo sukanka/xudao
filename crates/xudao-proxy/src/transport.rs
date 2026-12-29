@@ -15,6 +15,8 @@ use crate::tls::wrap_tls;
 use crate::ws::{self, WsOptions};
 use crate::{http_camouflage, http2};
 
+pub(crate) mod relay;
+
 const HANDSHAKE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A proxied TCP stream and, for protocols with a duplex codec, its relay.
