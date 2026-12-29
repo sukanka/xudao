@@ -281,12 +281,11 @@ Native TOML spells the flag `skip_cert_verify`. Every mode verifies the TLS hand
 
 ### Hysteria2 Fake-IP UDP/443 addresses
 
-For an application UDP/443 flow on a Hysteria2 outbound whose original
-destination was in the fake-IP range and mapped back to a domain, xudao can
-resolve one IP address through the configured DNS route and send it to the
-Hysteria2 server. The original fake-IP and the domain used for rule matching
-stay unchanged. The client still sees replies from the original fake IP.
-Explicit domains, literal addresses, other ports, TCP, isolated `xudao exec`
+When a Fake-IP mapping supplies the domain for an application UDP/443 flow,
+xudao selects the outbound first. If it selects Hysteria2, xudao can resolve
+the domain once and use one IP address for the entire outbound session.
+Rules still match the domain and the client sees replies from the original fake IP.
+Explicit domains, real IP addresses, other ports, TCP, isolated `xudao exec`
 flows and non-Hysteria2 outbounds are unchanged, as are retries that do not
 select a Hysteria2 outbound.
 
@@ -294,16 +293,17 @@ The lookup is bounded to 10 seconds in strict DNS and 1.5 seconds for the
 optional non-strict lookup, and adds no new direct DNS queries for the
 destination name, while existing infrastructure bootstrap policy still applies.
 Strict DNS uses the normal strict target policy and fails the flow with a DNS
-error when no address is available. Outside strict mode only an explicitly
-proxied `nameserver-policy` or explicit `nameservers` primary is used, and an
-ineligible or failed lookup keeps the domain and the same Hysteria2 server,
-except that socket protection or mark errors abort the flow in both modes. The
-DNS outbound is selected by the configured DNS route and can differ from the
+error when no address is available. Outside strict mode, xudao checks the
+matching `nameserver-policy` list or, if none matches, the configured
+`nameservers` list. Every entry must explicitly select a proxy. An ineligible
+list, a selector resolving to `DIRECT` or a failed lookup leaves the domain on
+the same Hysteria2 server. Socket protection or mark errors abort the flow in
+both modes. The configured DNS route selects an outbound that can differ from the
 application's Hysteria2 server. A DNS selector that is a shared
-`load-balance` group can consume one normal turn. Fake-pool, loopback,
-unspecified, link-local, broadcast, multicast, private and IPv6 unique-local
-answers are ignored. An existing IP-ASN resolution is not reused or queried
-again.
+`load-balance` group can consume a normal turn. The lookup skips the fake-IP
+pool, `0.0.0.0/8`, `100.64.0.0/10`, loopback, unspecified, link-local,
+broadcast, multicast, private and IPv6 unique-local addresses. If an `IP-ASN`
+rule already resolved the name, the session keeps the domain without a second lookup.
 [中文](i18n/zh-CN/config.md#hysteria2-fake-ip-udp443-地址)
 
 ### SSH outbound
@@ -1320,9 +1320,10 @@ cooling and **at least two distinct UDP/443 sessions** on it have failed in the
 rolling 60-second window, new application TCP connections and the group's `now`
 preview follow the same proxy the group would choose for application UDP/443. A
 live stored pin keeps TCP on the pinned choice. Both proxies must be direct
-members of the group. The alternative must be HTTP-live, UDP-capable and out of
-cooldown, and socket policy must permit its transport. Otherwise TCP keeps its
-usual choice. [ADR 0066](adr/0066-quic-transfer-health.md)
+members of the group. The alternative must be eligible for application UDP,
+HTTP-live and out of cooldown, and socket policy must permit its transport.
+If the `url-test` group or an outer `select` group on the path disables UDP,
+TCP keeps its usual choice. [ADR 0066](adr/0066-quic-transfer-health.md)
 
 Each automatic group, including a nested one, evaluates its own health
 observations and `max-failed-times` threshold.
@@ -1341,7 +1342,8 @@ selection cannot guarantee site verification, risk checks or captcha outcomes.
 `/proxies` and `/providers/proxies` show the same per-node `alive`, `delay`
 (milliseconds), and `history` (up to 10 entries with `time` and `delay`). An
 unchecked node is initially alive with delay `0` and an empty history. A failed
-check records delay `0` and marks the node dead. The group failure threshold
+scheduled check records delay `0` and marks the node dead. Only successful
+dashboard probes update history. The group failure threshold
 applies to group routing. Active connections are exposed through `/connections`.
 Rule counts are exposed through `/providers/rules`.
 
@@ -2168,7 +2170,11 @@ Using `RULE-SET` as the condition itself or inside `AND`, `OR` or `NOT` fails
 with `[rule-set-condition]`. Sub-rules cannot nest.
 
 `RULE-SET,provider,target` accepts only `no-resolve` as an optional fourth
-field. `domain` and `ipcidr` never trigger DNS on their own. For an IPv4-mapped
+field. In native TOML, set `no_resolve = true` (alias `no-resolve`) on the
+`type = "rule-set"` entry. The setting also applies to TOML rules that replace
+included YAML rules and survives provider refreshes.
+
+`domain` and `ipcidr` never trigger DNS on their own. For an IPv4-mapped
 IPv6 destination, `ipcidr` checks the original address first and then its IPv4
 form. Standalone `IP-CIDR` rules still check only the original address.
 
@@ -2596,7 +2602,8 @@ system resolver list once. Proxied endpoints and DoT hostnames are skipped.
 
 Proxied DoQ and DNS over VLESS XUDP need a numeric peer, so xudao resolves
 the DNS server before opening that path. A proxy that
-accepts a hostname can instead resolve it remotely. Bootstrap answers are cached.
+accepts a hostname can instead resolve it remotely. A zero-TTL bootstrap
+answer can serve the current lookup but stays out of the cache.
 
 Proxy-node lookups also keep validated positive A and AAAA answers in a separate
 cache. An answer expires with its TTL, capped at 60 seconds. The cache holds
@@ -2741,6 +2748,10 @@ Resolution behavior:
   standalone TOML. In a TOML overlay, `0` resets the size to 8192 and omission
   preserves an existing YAML DNS section's size. The separate proxy-node cache
   uses the smaller of this capacity and 256.
+- Upstream replies must match the request ID and echo each question's name,
+  type and class. For dialing and bootstrap, xudao uses only A or AAAA records
+  for the queried name or the final name in its CNAME chain. Unrelated records
+  cannot supply a destination address.
 - The response cache keys on lowercased qname, qtype, qclass, and upstream-list
   identity. Entries expire with the smallest answer/authority TTL. Cache hits
   leave TTLs unchanged. Fake-IP synthetic
@@ -3003,6 +3014,10 @@ budget guarantees space to any one flow.
   spare capacity. One reservation covers the wait for a per-flow slot and the
   transfer to the writer, which releases it on dequeue.
 
+When a new flow reuses the same client and destination addresses and ports,
+the writer discards the previous flow's replies still in the queue. This
+happens only after successful admission. A rejected flow leaves them intact.
+
 A full flow table rejects new flows. A byte refusal or a full ingress or
 writer queue drops just the arriving datagram. Discarding a queued packet
 releases its reservation. The 48 MiB total limits queue reservations only.
@@ -3079,11 +3094,14 @@ their traffic to loopback.
   not identify a reply.
 - Android VPN applies its own port 53 capture when DNS is enabled.
   [Mihomo TUN reference](https://wiki.metacubex.one/config/inbound/tun/) · [Android VPN DNS](android-udp.md)
-- If no transparent inbound exists, an implicit transparent TCP listener starts
-  at `0.0.0.0:7893` (up to ten consecutive ports are tried). It also binds a
-  v6-only `[::]:7893` socket with `IPV6_V6ONLY=1` on the same port. An explicit
-  `0.0.0.0` listener gets the same v6-only sibling; a specific explicit IPv4
-  address captures IPv4 only, and an explicit IPv6 listener captures IPv6.
+- Without a transparent inbound, the hybrid TCP listener tries up to ten
+  consecutive ports starting at `0.0.0.0:7893`. A `0.0.0.0` listener also
+  binds an IPv6-only socket on the chosen port when IPv6 is available.
+- Transparent TCP capture follows the bound sockets. A specific IPv4 address
+  or IPv4-mapped IPv6 address captures IPv4 only. A specific native IPv6
+  address captures IPv6 only. The `[::]` wildcard covers both families when
+  `IPV6_V6ONLY=0` and only IPv6 when it is `1`. Local DNS redirects and UDP
+  capture have separate coverage.
 - When an IPv6 listener is bound, the IPv6 `fwmark 0x1/0x1` policy rule and the
   `local ::/0` route must install successfully or startup fails. If the host has
   IPv6 disabled, the implicit hybrid listener uses IPv4 only.
@@ -3106,6 +3124,8 @@ their traffic to loopback.
 - For TUN replies to LAN clients, use loose (`2`) or disabled (`0`)
   `net.ipv4.conf.all.rp_filter`. The datapath disables `rp_filter` on its TUN
   interface and warns when the global value is strict.
+- On shutdown, xudao closes its descriptor for the nonpersistent TUN. A
+  replacement interface that reuses the same name stays in place.
 
 The [root-only e2e harness](features.md#udp-support) `tests/netns/udp_hybrid.sh`
 covers local and forwarded IPv4/IPv6 TCP, IPv6 UDP, local and forwarded TCP DNS
@@ -3152,7 +3172,8 @@ groups, sniffer settings, mode, geo data, provider definitions, and the eBPF
 rule-map plan apply in process. With the same DNS listener, `strict`,
 `respect_rules`, upstreams, policies, bootstrap and fake-IP filters apply to
 subsequent queries, including on persistent TCP connections. In-flight queries
-keep the old resolver. Connection tracking, health history, the real-IP-to-domain
+keep their resolver and routes through fallback and UDP-to-TCP retries.
+Connection tracking, health history, the real-IP-to-domain
 map, and valid selector choices survive a reload.
 
 For forwarded TC and local TCP DIRECT, xudao stages an eligible kernel plan
@@ -3212,8 +3233,9 @@ active group. `GET /group/<name>` and `GET /group/<name>/` match group names
 exactly, except for the case-insensitive `GLOBAL` alias. A missing group or
 a standalone outbound returns 404. `GET /proxies/<name>` returns one proxy or
 group. Group objects include `type`, `now`, `all`, `alive`, `delay`, `history`,
-`hidden`, `udp`, and an optional `icon`. Group delay and history reflect the selected
-member because the engine stores health per outbound.
+`hidden`, `udp`, and an optional `icon`. For a nested group, `now` names its
+selected member. `delay` and `history` come from the final outbound on that
+member's TCP path. A missing measurement gives `0` for `delay`.
 `GET /proxies/<name>/delay` probes the selected route and returns
 `{"delay":<ms>}` or 504 on failure. `GET /group/<name>/delay` returns a
 name-to-delay map and reports failed or untested members as `0`. Dashboard

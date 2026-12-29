@@ -58,10 +58,12 @@ its exact name. Both routes accept a trailing slash.
 recent `history` for each provider node. `/proxies` includes `icon` for groups
 that set one. Groups also carry `type`, `now`, `all`, `alive`, `delay`, and
 `history`; `url-test` and `fallback` groups also carry `fixed`, the manually
-fixed member or an empty string when automatic. `now` reports the actual route
-and can differ from `fixed` while health fallback applies. A group's delay and
-history reflect its currently selected member because health is recorded per
-outbound. `GET /proxies/<name>` returns the same object for one
+fixed member or an empty string when automatic. `now` names the selected member
+and can differ from `fixed` while health fallback applies. For nested groups,
+`delay` and `history` follow the selected TCP path to its final outbound.
+If that outbound has no current measurement, `delay` is `0`. Reading the
+preview does not advance a `load-balance` group.
+`GET /proxies/<name>` returns the same object for one
 proxy or group and 404s when the name is unknown. `/providers/proxies`,
 `/providers/proxies/<name>`, `/providers/rules`, and `/providers/rules/<name>`
 expose Clash-compatible provider metadata, including per-node type, liveness,
@@ -96,6 +98,8 @@ WebSocket that streams `{"type":"info","payload":"..."}` records from the
 daemon's tracing log. Each controller has eight WebSocket slots for `/traffic`,
 eight for `/logs` and eight shared by `/connections` and `/memory`. Excess
 upgrades return HTTP 429. A five-second write timeout closes slow streams.
+All four streams answer Ping with a Pong carrying the same payload, even
+when idle. A valid Close frame receives a Close reply before disconnection.
 
 `GET /proxies/<name>/delay?url=...` runs an on-demand HTTP(S) probe through the
 selected route, records a successful result, and returns `{"delay":<ms>}`.
@@ -109,10 +113,19 @@ accepts exact HTTP codes and inclusive ranges separated by `/` or `,`, such
 as `200/204,400-404`. Use `expected=*` or `expected=` to accept any status.
 Omitting `expected` accepts any 2xx status. Invalid options return 400.
 
-`GET /providers/proxies/<name>/healthcheck` probes every node in a proxy
-provider using the provider's health-check URL (or the default health URL) and
-returns 204 after the probes finish. Enabled providers also check all their
-nodes on an independent schedule. Lazy providers start on first use. PUT on
+`GET /providers/proxies/<name>/healthcheck` shares the same 16 probe slots.
+It probes every node using the provider's health-check URL and `expected-status`.
+The defaults are the standard health URL and any 2xx status. Each node's
+`timeout` starts when it gets a slot. HTTP 204 means the batch finished,
+even if some probes failed.
+
+Each dashboard delay or health-check request keeps the group membership and
+manual selections it started with, including while queued. Only successful
+probes update history, and results from a retired configuration cannot update
+the replacement's history.
+
+Enabled providers also check all their nodes on an independent schedule.
+Lazy providers start on first use. PUT on
 `/providers/proxies/<name>` or `/providers/rules/<name>` waits for the named
 update and returns 204 on success. [Live provider updates](provider-live-updates.md)
 
@@ -190,7 +203,8 @@ before the operation runs. Authenticated requests, clients sending neither
 `"*"` permits any valid origin, even on loopback.
 
 `GET /dns/query?name=example.org&type=A` returns real DNS records from the
-current resolver, including its nameserver policy and cache. `type` defaults
+current resolver, including its nameserver policy and cache. An in-flight
+query keeps its resolver and routes through a reload. `type` defaults
 to `A`. A DNS reply such as `NXDOMAIN` returns HTTP 200 with the numeric DNS
 `Status`. A disabled resolver or failed exchange returns 500. Each controller
 admits 16 concurrent queries with a five-second deadline. Invalid input
