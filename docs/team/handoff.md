@@ -1,6 +1,62 @@
 # xudao project handoff
 
-## Current checkpoint · 2026-12-29
+## Current checkpoint · 2026-12-29 evening (UTC+8)
+
+Public `master`, the `v0.2.19` tag and the installed `0.2.19-1` package remain
+at `405f429`. XUD-712 merged local product tip
+`724fa27fb086c1cdc1b9a4a4b24a172c299a1752` into local `master` at `0efdb92`.
+The four follow-up commits remain unpublished and uninstalled. No user
+settings changed.
+
+### Live findings and cache recovery
+
+XUD-687/688 found a wildcard controller bind, no controller secret and
+wildcard CORS. Review the bind, a strong secret and trusted origins together
+before changing access. Of the Hysteria2 nodes reviewed, 29 unpinned nodes
+skip verification. Another 13 retain certificate pins. A valid saved choice
+masks an invalid default. Confirm the intended default before editing it.
+
+XUD-695 confirmed that both configured geo sources worked through ordinary
+routing while scheduled direct downloads repeatedly failed, as observed on
+the prior release. The bundle was about 61 hours old against a 24-hour interval.
+Separately, XUD-697 found that an unchanged rule-provider response can leave
+the cache timestamp unchanged. File age alone cannot diagnose a failed fetch.
+
+XUD-699/701/703/706/713/714 validated both sources, the released writer and
+its locked dependencies, then rehearsed offline as the service account.
+XUD-710 recorded 171 direct refresh failures since the upgrade, the last at
+21:10:33. The paired GeoIP and GeoSite update reached disk at 21:11:10. The
+original process adopted it at 21:15:33 without a restart. The old bundle has
+a protected backup. Both profiles passed offline before and after publication
+with 73 rules, 152 outbounds and four warnings each. The service and supplied
+profiles had 42 and 35 groups respectively. An earlier subscription rotation
+accounts for the change from 161 outbounds at release.
+
+XUD-711 independently confirmed adoption. No new scheduled geo failures
+appeared in about 11.5 minutes. All 21 controller and process checks over
+300.6 seconds succeeded (0.8–8.4 ms). The same process ran `0.2.19` with zero
+automatic restarts. TCP and UDP TCX, IPv4 and IPv6 table 2023 routes and all
+five saved choices remained intact.
+
+### Local code and next decisions
+
+- `9078b29` checks browser origins before all four WebSocket feeds and active
+  operations on a controller without a secret. Explicit wildcard CORS still
+  permits arbitrary web origins. Authentication remains necessary.
+- `44c6130` refuses a UDP-disabled group reached by isolated selection or
+  policy expansion. Disabled groups on unselected branches remain irrelevant.
+- `9d015f3` adds `geo-update-follow-mode`, off by default. After a separate
+  release and installation, decide whether to enable it for scheduled Linux
+  refreshes. Redirects keep the chosen outbound. Proxy failures never trigger
+  a direct fallback. The installed version still downloads directly. The next
+  scheduled download may encounter the same transport failure.
+
+XUD-700/705/712 verified the combined changes and XUD-702 guides. Keep all
+team records local. IDs through XUD-715 are reserved. XUD-715 covers only
+this round's temporary checkouts, refs and verified scratch data. Preserve
+the eight pre-existing worktrees and protected backups.
+
+## Release checkpoint · 2026-12-29 morning (UTC+8)
 
 [v0.2.19](https://github.com/sukanka/xudao/releases/tag/v0.2.19) is Latest.
 Public `master` and the tag point to `405f429368724ee5008bb3c4bd6f981fb2daf01e`.

@@ -2272,3 +2272,73 @@ depends_on = ["XUD-546", "XUD-512"]
 write_scopes = ["docs/i18n/zh-CN/team/mihomo-compat-v0.2.19.md"]
 acceptance = "Separate raw and modified upstream examples, local candidate tests and published package observations without identifying private inputs."
 result = "111dd2d records the pinned official inputs, both 56-entry matrices, deployment verification and remaining warnings in the private report."
+
+[[tasks]]
+id = "XUD-687"
+title = "Assess post-release service risks and data freshness"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-512"]
+write_scopes = []
+acceptance = "Separate access and TLS exposure, stale defaults and recurring geo failures from ordinary provider refresh behavior."
+result = "XUD-688/695/697 confirmed wildcard controller access without a secret, 29 unpinned Hysteria2 nodes skipping verification and a saved selection masking an invalid default. After repeated direct transport failures, the managed geo bundle was about 61 hours old against a 24-hour interval. An old rule cache timestamp alone cannot establish failed refreshes."
+
+[[tasks]]
+id = "XUD-700"
+title = "Verify controller origin checks and isolated UDP restrictions"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-687"]
+write_scopes = []
+acceptance = "Check browser request handling before side effects and reject disabled paths before isolated launch."
+result = "XUD-692/707/709 produced 9078b29 with 2,127 plus 132 controller cases. XUD-694 produced 44c6130. XUD-704/708 covered 161 inputs and passed both isolated_exec.py cases, restoring the original TUN module state."
+
+[[tasks]]
+id = "XUD-705"
+title = "Verify opt-in routing for scheduled Linux geo refreshes"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-687"]
+write_scopes = []
+acceptance = "Preserve direct defaults, strict DNS, redirect routing and rollback while testing active mode selection."
+result = "XUD-696 became 9d015f3. XUD-698 passed 59 assertions and 19 cases. A separate 60-second check confirmed that the next scheduled fetch followed a changed selection."
+
+[[tasks]]
+id = "XUD-712"
+title = "Integrate the verified maintenance changes locally"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-700", "XUD-705"]
+write_scopes = []
+acceptance = "Verify the combined product and bilingual guides, preserve public history and leave the installed release unchanged."
+result = "XUD-702 completed the product tip at 724fa27. Formatting and Clippy passed, with 2,071 workspace passes, zero failures, 45 ignored and 21 corpus passes. Local merge 0efdb92 left publication, install and settings unchanged."
+
+[[tasks]]
+id = "XUD-714"
+title = "Rehearse recovery of both managed databases"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-687"]
+write_scopes = []
+acceptance = "Verify both configured sources, the released writer and the exact dependency versions before attempting a reversible refresh."
+result = "XUD-699/701/703/706/713 verified staged data and the v0.2.19 dependency graph. A disconnected rehearsal as the service account validated both profile copies and the paired update before live use."
+
+[[tasks]]
+id = "XUD-710"
+title = "Recover the scheduled GeoIP and GeoSite update"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-714"]
+write_scopes = []
+acceptance = "Refresh both configured sources together through the released writer, preserve a rollback copy and verify adoption without a restart."
+result = "The paired cache was published at 21:11:10 UTC+8 on 2026-12-29 and adopted by the original process at 21:15:33. Both profiles passed offline before and after publication. The old bundle has a protected backup."
+
+[[tasks]]
+id = "XUD-711"
+title = "Independently verify live geo adoption and service health"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-710"]
+write_scopes = []
+acceptance = "Confirm the original process adopted both databases and retained routing, capture and saved choices beyond the previous retry interval."
+result = "No new scheduled geo failures for about 11.5 minutes after adoption. All 21 controller and process checks passed in 300.6 seconds with zero automatic restarts. Dual-stack capture and all five saved choices remained intact. The next scheduled download remains unverified."
