@@ -1172,6 +1172,8 @@ impl RunningGeneration {
                 .shared
                 .retain_health(state, current, policy == ReloadPolicy::Provider);
         if policy == ReloadPolicy::Provider {
+            #[cfg(target_os = "linux")]
+            state.restore_recovered_saved_selections(current);
             state.inherit_provider_backups(current);
             if let Some(provider) = retained.changed_provider.as_deref() {
                 state.drop_replaced_winner(current, &retained.outbounds, provider);

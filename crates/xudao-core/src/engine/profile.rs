@@ -250,17 +250,12 @@ impl EngineState {
         Err(unavailable())
     }
 
-    pub(crate) fn restore_recovered_saved_selections(&self) {
-        let Some(source) = &self.config.provider_source else {
+    // The unpublished candidate has already consumed guards for recovered members.
+    // Promote only saved choices that survived reconciliation with live user edits.
+    pub(super) fn restore_recovered_saved_selections(&self, previous: &Self) {
+        let Some(source) = &previous.config.provider_source else {
             return;
         };
-        let active = self
-            .generation_active
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !*active {
-            return;
-        }
         let current = self.group_selection.load();
         let mut selected = Arc::clone(&current);
         for (name, choice) in &current.groups {

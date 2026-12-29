@@ -14,10 +14,11 @@ async fn prepare(base: &Path) -> PreparedConfig {
 }
 
 #[tokio::test]
-async fn deferred_saved_choice_survives_a_checkpoint_until_the_user_selects_a_peer() {
+async fn deferred_choices_recover_once_and_yield_to_manual_changes_and_rotation() {
     let dir = tempfile::tempdir().expect("data directory");
     let base = dir.path();
     let path = base.join("config.yaml");
+    fs::write(base.join("rules.txt"), "blocked.example\n").unwrap();
     fs::write(
         &path,
         r#"
@@ -27,13 +28,20 @@ proxy-providers:
   p: {type: http, proxy: DIRECT, path: p.yaml, url: 'http://127.0.0.1:1/provider'}
 proxy-groups:
   - {name: Manual, type: select, proxies: [DIRECT], use: [p]}
+  - {name: Saved, type: select, proxies: [DIRECT], use: [p]}
+  - {name: Default, type: select, proxies: [DIRECT], use: [p], default-selected: missing-node}
+rule-providers:
+  r: {type: http, proxy: Default, path: rules.txt, url: 'http://127.0.0.1:1/r', behavior: domain, format: text}
 rules: ['MATCH,Manual']
 "#,
     )
     .expect("configure saved selector");
     let store = ProfileStore::new(base);
     store
-        .write(SELECTED, &[("Manual", "missing-node")])
+        .write(
+            SELECTED,
+            &[("Manual", "missing-node"), ("Saved", "MISSING-NODE")],
+        )
         .expect("save fixture");
     let prepared = xudao_config::prepare_daemon_config_with_profile(
         &path,
@@ -53,7 +61,9 @@ rules: ['MATCH,Manual']
             .build_engine(&prepared)
             .expect("build deferred selector"),
     );
-    assert_eq!(engine.group_now("Manual").as_deref(), Some("REJECT"));
+    for group in ["Manual", "Saved", "Default"] {
+        assert_eq!(engine.group_now(group).as_deref(), Some("REJECT"));
+    }
     engine
         .checkpoint_profile()
         .await
@@ -68,6 +78,42 @@ rules: ['MATCH,Manual']
         .await
         .expect("checkpoint explicit choice");
     assert_eq!(store.load_selections().unwrap()["manual"], "DIRECT");
+
+    let server = crate::engine::tests::server_without_listeners(&engine);
+    let publish = |node: &str| {
+        let body = format!("proxies: [{{name: {node}, type: direct}}]\n");
+        let current = engine.current();
+        let (prepared, candidate) = current
+            .stage_provider(
+                xudao_config::ProviderSource::Proxy,
+                "p",
+                Some(body.into_bytes().into()),
+            )
+            .unwrap();
+        server
+            .generation
+            .lock()
+            .unwrap()
+            .install_provider(&current, prepared, candidate)
+            .unwrap();
+    };
+    publish("missing-node");
+    assert_eq!(engine.group_fixed("Manual").as_deref(), Some("DIRECT"));
+    assert_eq!(engine.group_fixed("Saved").as_deref(), Some("missing-node"));
+    assert_eq!(engine.group_now("Default").as_deref(), Some("missing-node"));
+    assert_eq!(engine.group_fixed("Default"), None);
+
+    // The dependency through Default must remain viable after the recovered node leaves.
+    publish("rotated");
+    for group in ["Manual", "Saved", "Default"] {
+        assert_eq!(engine.group_now(group).as_deref(), Some("DIRECT"));
+        assert_eq!(engine.config().groups[group].members, ["DIRECT", "rotated"]);
+    }
+    engine.checkpoint_profile().await.unwrap();
+    assert_eq!(
+        store.load_selections().unwrap(),
+        BTreeMap::from([("manual".into(), "DIRECT".into())])
+    );
 }
 
 #[test]
