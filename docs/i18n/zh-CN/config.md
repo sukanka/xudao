@@ -279,6 +279,26 @@ UDP，即使其他分支可用，也会中止启动。
 
 原生 TOML 中的开关名为 `skip_cert_verify`。所有模式都会验证 TLS 握手签名。指纹不匹配或固定的证书链无效时，握手在发送 Hysteria2 认证请求之前终止。TCP、UDP 和健康检查均遵循这一规则。固定签发者时会校验配置的 TLS 名称，IP 地址必须匹配证书中的 IP SAN。指纹与单独的 `name-cert-verify` 名称覆盖同时设置时，配置校验以 `[hy2-fingerprint-name]` 拒绝。更换固定的证书时须同步更新指纹。 [mihomo TLS 配置](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/component/ca/config.go)
 
+# Hysteria2 Fake-IP UDP/443 地址
+
+[English](../../config.md#hysteria2-fake-ip-udp443-addresses)
+
+当经 Hysteria2 出站的应用 UDP/443 流的原始目标位于 Fake-IP 范围并已反向映射为域名时，
+xudao 可以按配置的 DNS 路由解析一个 IP 并传给 Hysteria2 服务端。原始 Fake-IP 和规则
+匹配使用的域名保持不变。客户端仍然看到来自原始 Fake-IP 的应答。显式域名、字面 IP、
+其他端口、TCP、隔离的 `xudao exec` 流和非 Hysteria2 出站都不受影响。未选中 Hysteria2
+出站的重试也保留原目标。
+
+该查询在严格 DNS 下最多等待 10 秒，非严格模式的可选查询最多等待 1.5 秒，且不会为目标
+域名新增直连 DNS 查询，现有基础设施引导策略仍然适用。严格 DNS 沿用常规严格目标策略，
+拿不到地址时以 DNS 错误使该流失败。非严格模式只使用显式经代理的 `nameserver-policy`
+或显式 `nameservers` 主上游，主上游不可用或查询失败时保留域名并继续使用同一 Hysteria2
+服务端，但套接字保护或标记错误在两种模式下都会中止该流。DNS 出站由配置的 DNS 路由
+独立选择，可能与应用使用的 Hysteria2 服务端不同。DNS 选择器若是共享的
+`load-balance` 组，该查询可能消耗该组的一次正常轮换。Fake-IP 池、回环、未指定、
+链路本地、广播、组播、私有和 IPv6 唯一本地地址都会被忽略。已有的 IP-ASN 解析结果
+不会被用作该地址，也不会再次查询。
+
 # 提供者订阅恢复
 
 开启 `dns.strict` 后，未指定 `proxy` 的 HTTP 提供者仍直连下载，但首次下载和运行时刷新都使用
