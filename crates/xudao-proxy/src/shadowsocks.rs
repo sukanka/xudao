@@ -15,11 +15,11 @@ use crate::address::{decode_socks_addr, encode_socks_addr};
 use crate::dialer::Dialer;
 use crate::error::{ProxyError, Result};
 use crate::target::Target;
+use crate::transport::relay::{self, DUPLEX_BUFFER, Lifetime};
 use crate::udp::{MAX_UDP_DATAGRAM, UdpSession, recv_datagram};
 
 const MAX_V1_CHUNK: usize = 0x3fff;
 const MAX_V2_CHUNK: usize = 0xffff;
-const DUPLEX_BUFFER: usize = 64 * 1024;
 
 const SS2022_HEADER_TYPE_CLIENT: u8 = 0x00;
 const SS2022_HEADER_TYPE_SERVER: u8 = 0x01;
@@ -47,71 +47,20 @@ pub(crate) async fn connect(
     let key = derive_key(kind, password)?;
     let tcp = dialer.connect_proxy_server(server, port).await?;
 
-    let (client, server_side) = tokio::io::duplex(DUPLEX_BUFFER);
     let target = target.clone();
-    let task = tokio::spawn(async move {
-        if let Err(error) = relay(server_side, tcp, kind, key, target).await {
+    let owner = relay::Owner::Stream;
+    #[cfg(target_os = "linux")]
+    let owner = if dialer.isolated_proxy() {
+        relay::Owner::Isolated
+    } else {
+        owner
+    };
+    let transport = relay::spawn(owner, |server_side, lifetime| async move {
+        if let Err(error) = relay(server_side, tcp, kind, key, target, lifetime).await {
             tracing::debug!(%error, "shadowsocks stream closed with error");
         }
     });
-
-    #[cfg(target_os = "linux")]
-    if dialer.isolated_proxy() {
-        return Ok(Box::new(isolated::Stream { client, task }));
-    }
-    drop(task);
-    Ok(Box::new(client))
-}
-
-#[cfg(target_os = "linux")]
-mod isolated {
-    use std::io;
-    use std::pin::Pin;
-    use std::task::{Context, Poll};
-
-    use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
-    use tokio::task::JoinHandle;
-
-    pub(super) struct Stream {
-        pub(super) client: DuplexStream,
-        pub(super) task: JoinHandle<()>,
-    }
-
-    impl AsyncRead for Stream {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.client).poll_read(cx, buf)
-        }
-    }
-
-    impl AsyncWrite for Stream {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            Pin::new(&mut self.client).poll_write(cx, buf)
-        }
-
-        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.client).poll_flush(cx)
-        }
-
-        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.client).poll_shutdown(cx)
-        }
-    }
-
-    impl Drop for Stream {
-        fn drop(&mut self) {
-            // A half-close still allows replies. Only full drop cancels a
-            // downlink that could otherwise outlive the isolated TCP handler.
-            self.task.abort();
-        }
-    }
+    Ok(transport.io)
 }
 
 pub(crate) async fn connect_udp(
@@ -794,6 +743,7 @@ async fn relay(
     kind: CipherKind,
     key: Vec<u8>,
     target: Target,
+    lifetime: Lifetime,
 ) -> Result<()> {
     let (mut plain_read, mut plain_write) = split(server_side);
     let (mut tcp_read, mut tcp_write) = split(tcp);
@@ -862,7 +812,7 @@ async fn relay(
         }
     };
 
-    tokio::try_join!(uplink, downlink)?;
+    tokio::try_join!(uplink, lifetime.downlink(downlink))?;
     Ok(())
 }
 
@@ -1184,9 +1134,17 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn isolated_tcp_relay_survives_half_close_and_stops_on_drop() -> Result<()> {
+        check_tcp_relay_lifetime(Dialer::default().with_isolated_proxy()).await
+    }
+
+    #[tokio::test]
+    async fn tcp_relay_survives_half_close_and_stops_on_drop() -> Result<()> {
+        check_tcp_relay_lifetime(Dialer::default()).await
+    }
+
+    async fn check_tcp_relay_lifetime(dialer: Dialer) -> Result<()> {
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-            let dialer = Dialer::default().with_isolated_proxy();
             let client = connect(
                 "127.0.0.1",
                 listener.local_addr()?.port(),

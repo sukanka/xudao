@@ -22,10 +22,10 @@ use crate::address::encode_port_then_addr;
 use crate::dialer::Dialer;
 use crate::error::{ProxyError, Result};
 use crate::target::Target;
+use crate::transport::relay::{self, Lifetime};
 use crate::transport::{ProxyTransport, StreamTransport, connect_transport};
 use crate::udp::{MAX_UDP_DATAGRAM, UDP_CHANNEL_CAPACITY, UdpSession};
 
-const DUPLEX_BUFFER: usize = 64 * 1024;
 const MAX_WRITE_CHUNK: usize = 8 * 1024;
 const MAX_READ_CHUNK: usize = u16::MAX as usize;
 const MAX_RESPONSE_HEADER: usize = 1024;
@@ -230,7 +230,7 @@ pub(crate) async fn connect(
     transport: &StreamTransport,
     target: &Target,
     dialer: &Dialer,
-    keepalive: bool,
+    pooled: bool,
 ) -> Result<ProxyTransport> {
     let (header, session) = build_request(uuid, cipher, target, COMMAND_TCP)?;
     let stream = connect_transport(
@@ -241,20 +241,20 @@ pub(crate) async fn connect(
         transport,
         &header,
         dialer,
-        keepalive,
+        pooled,
     )
     .await?;
 
-    let (plain, server_side) = tokio::io::duplex(DUPLEX_BUFFER);
-    let relay = tokio::spawn(async move {
-        if let Err(error) = relay(server_side, stream, session).await {
+    let owner = if pooled {
+        relay::Owner::Pool
+    } else {
+        relay::Owner::Stream
+    };
+    Ok(relay::spawn(owner, |server_side, lifetime| async move {
+        if let Err(error) = relay(server_side, stream, session, lifetime).await {
             tracing::debug!(%error, "VMess stream closed with error");
         }
-    });
-    Ok(ProxyTransport {
-        io: Box::new(plain),
-        relay: Some(relay),
-    })
+    }))
 }
 
 /// Open a VMess UDP session for one fixed target.
@@ -536,6 +536,7 @@ async fn relay(
     server_side: tokio::io::DuplexStream,
     stream: BoxedStream,
     session: Session,
+    lifetime: Lifetime,
 ) -> Result<()> {
     let (mut plain_read, mut plain_write) = split(server_side);
     let (mut remote_read, mut remote_write) = split(stream);
@@ -592,7 +593,7 @@ async fn relay(
         }
     };
 
-    tokio::try_join!(uplink, downlink)?;
+    tokio::try_join!(uplink, lifetime.downlink(downlink))?;
     Ok(())
 }
 

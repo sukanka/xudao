@@ -14,13 +14,12 @@ use std::{
     },
 };
 
-use bytes::Bytes;
 use rand::Rng;
 use tokio::sync::mpsc;
 
 use crate::{
     error::{Error, Result},
-    protocol::{frag_udp_message, Defragger, UdpMessage, MAX_DATAGRAM_FRAME_SIZE, MAX_UDP_SIZE},
+    protocol::{Defragger, UdpMessage, UdpPacket, MAX_DATAGRAM_FRAME_SIZE},
 };
 
 /// Per-session inbound queue depth. Like Go's `udpMessageChanSize`, the queue
@@ -196,20 +195,20 @@ impl UdpSender {
     /// without evicting earlier datagrams on the shared connection. The caller
     /// bounds the whole send. Cancellation leaves any queued fragments in place.
     pub async fn send(&self, data: &[u8], addr: &str) -> Result<()> {
-        let msg = UdpMessage {
+        let packet = UdpPacket {
             session_id: self.id,
-            packet_id: 0,
-            frag_id: 0,
-            frag_count: 1,
-            addr: addr.to_string(),
-            data: data.to_vec(),
+            addr,
+            data,
         };
 
-        // Fast path: try to send unfragmented.
-        let mut buf = vec![0u8; msg.size().max(MAX_UDP_SIZE)];
-        if let Some(n) = msg.serialize(&mut buf) {
-            let frame = Bytes::copy_from_slice(&buf[..n]);
-            drop(buf);
+        // Skip encoding a known oversized frame. Quinn still reports unsupported
+        // datagrams and can reject a whole frame if the path MTU shrinks.
+        if self
+            .conn
+            .max_datagram_size()
+            .is_none_or(|max| packet.size() <= max)
+        {
+            let frame = packet.encode(0, 0, 1);
             match self.conn.send_datagram_wait(frame).await {
                 Ok(()) => return Ok(()),
                 Err(quinn::SendDatagramError::TooLarge) => { /* fall through to fragment */ }
@@ -217,26 +216,22 @@ impl UdpSender {
             }
         }
 
-        // Fragment to the current datagram limit and send each piece.
+        // Refresh once, then keep the same split across capacity waits.
         let max = self
             .conn
             .max_datagram_size()
             .unwrap_or(MAX_DATAGRAM_FRAME_SIZE as usize);
-        let fragments = {
-            let mut frag = msg;
-            frag.packet_id = rand::rng().random_range(1..=u16::MAX);
-            frag_udp_message(&frag, max)
-        };
-        if fragments.is_empty() {
-            return Err(Error::Protocol("UDP message cannot be fragmented".into()));
-        }
-        let fragmented = fragments.len() > 1;
-        for f in fragments {
-            let mut fbuf = vec![0u8; f.size()];
-            f.serialize(&mut fbuf)
-                .ok_or_else(|| Error::Protocol("UDP fragment cannot be encoded".into()))?;
+        let packet_id = rand::rng().random_range(1..=u16::MAX);
+        let fragments = packet.fragments(packet_id, max).ok_or_else(|| {
             self.conn
-                .send_datagram_wait(Bytes::from(fbuf))
+                .close_reason()
+                .map(Error::Connection)
+                .unwrap_or_else(|| Error::Protocol("UDP message cannot be fragmented".into()))
+        })?;
+        let fragmented = fragments.len() > 1;
+        for frame in fragments {
+            self.conn
+                .send_datagram_wait(frame)
                 .await
                 .map_err(send_error)?;
         }

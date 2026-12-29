@@ -4,6 +4,7 @@
 set -eu
 export LC_ALL=C
 
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 deb=${1:-}
 if [ -z "$deb" ]; then
     echo "usage: validate-deb.sh <package.deb>" >&2
@@ -33,8 +34,9 @@ case "$version" in
 [0-9]*-[0-9]*) ;;
 *) fail "Version must be upstream-revision, got: $version" ;;
 esac
-[ -n "$(field Architecture)" ] || fail "Architecture is empty"
-[ "$(field Architecture)" != "all" ] || fail "Architecture must be concrete"
+arch=$(field Architecture)
+[ -n "$arch" ] || fail "Architecture is empty"
+[ "$arch" != "all" ] || fail "Architecture must be concrete"
 [ -n "$(field Maintainer)" ] || fail "Maintainer is empty"
 [ -n "$(field Description)" ] || fail "Description is empty"
 [ -n "$(field Depends)" ] || fail "Depends is empty"
@@ -75,6 +77,10 @@ case "$binary_line" in
 -rwxr-xr-x\ 0/0\ *) ;;
 *) fail "binary must be root:root mode 0755" ;;
 esac
+binary=$(mktemp "${TMPDIR:-/tmp}/xudao-deb-bin.XXXXXX")
+trap 'rm -f -- "$binary"' EXIT
+dpkg-deb --fsys-tarfile "$deb" | tar -xOf - ./usr/bin/xudao >"$binary"
+python3 "$script_dir/verify-elf-arch.py" "$arch" "$binary"
 
 for path in \
     ./usr/lib/systemd/system/xudao.service \
@@ -149,6 +155,6 @@ if printf '%s\n' "$postrm" | grep -qF '@CONFIG_SHA256@'; then
     fail "postrm contains an unsubstituted config hash"
 fi
 
-printf 'OK: %s (%s, %s)\n' "$deb" "$version" "$(field Architecture)"
+printf 'OK: %s (%s, %s)\n' "$deb" "$version" "$arch"
 printf '  Depends: %s\n' "$(field Depends)"
 printf '  Recommends: %s\n' "$(field Recommends)"
