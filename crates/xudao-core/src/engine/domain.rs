@@ -39,12 +39,23 @@ fn canonical_target(mut target: Target) -> Target {
     target
 }
 
+/// Narrow provenance for resolving a separate numeric Hysteria2 wire target
+/// after admission. It never derives from sniffing or route metadata.
+#[derive(Clone, Copy, Default)]
+pub(super) struct WireProvenance {
+    /// The original destination was an authoritative Fake-IP reverse mapping.
+    pub(super) fake_ip_host: bool,
+    /// Address the IP-ASN rule path already resolved for this flow, if any.
+    pub(super) ip_asn_memo: Option<IpAddr>,
+}
+
 /// The advertised routing name can differ from both the original and dial targets.
 pub(super) struct FlowTarget {
     pub(super) target: Target,
     original_ip: Option<IpAddr>,
     pub(super) host: Option<String>,
     quic_host_eligible: bool,
+    pub(super) wire: WireProvenance,
     #[cfg(target_os = "linux")]
     domain: DomainMetadata,
 }
@@ -66,6 +77,13 @@ impl EngineState {
         let target = canonical_target(target);
         let original_ip = target.ip();
         let (target, host) = self.map_target(target)?;
+        // An authoritative Fake-IP reverse mapping is the only origin that may
+        // resolve a separate numeric wire target later: the target was an IP,
+        // the resolver mapped it to its domain, and no sniff was involved.
+        let wire = WireProvenance {
+            fake_ip_host: original_ip.is_some() && target.domain().is_some(),
+            ip_asn_memo: None,
+        };
         // Capture explicit and fake-IP names before a forced DNS lookup can
         // supply the last name seen on a shared IP outside Linux.
         let quic_host_eligible = host.is_some();
@@ -99,6 +117,7 @@ impl EngineState {
                 original_ip,
                 host,
                 quic_host_eligible,
+                wire,
                 #[cfg(target_os = "linux")]
                 domain,
             },
@@ -327,6 +346,7 @@ impl EngineState {
                                     .into(),
                             ));
                         };
+                        lookup.flow.wire.ip_asn_memo = Some(address);
                         ordered.memo = Some(address);
                         ordered.start = index;
                         ordered.allow_ip = false;

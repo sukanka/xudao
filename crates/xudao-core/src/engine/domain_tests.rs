@@ -1174,3 +1174,36 @@ async fn strict_process_lookup_is_not_requested_for_a_short_circuited_branch() {
     assert_eq!(record.rule.as_deref(), Some("Match"));
     assert_eq!(resolver.0.load(Ordering::Relaxed), 0);
 }
+
+#[tokio::test]
+async fn fake_ip_reverse_mapping_is_the_only_numeric_wire_provenance() {
+    let mut config = Config::default();
+    config.dns.enable = true;
+    config.dns.mode = ConfigDnsMode::FakeIp;
+    config.dns.fake_ip_range = Some("198.18.0.0/24".parse().unwrap());
+    let engine = Engine::new(config).unwrap();
+    let state = engine.current();
+
+    let fake = state.resolver.fake_ip_for("seen.test").unwrap();
+    let mapped = state
+        .lookup_target(Target::new(TargetHost::Ip(fake), 443).unwrap())
+        .unwrap();
+    assert!(mapped.flow.wire.fake_ip_host);
+    assert!(mapped.flow.wire.ip_asn_memo.is_none());
+
+    let explicit = state
+        .lookup_target(Target::parse_authority("seen.test:443").unwrap())
+        .unwrap();
+    assert!(!explicit.flow.wire.fake_ip_host);
+
+    let literal = state
+        .lookup_target(Target::parse_authority("203.0.113.5:443").unwrap())
+        .unwrap();
+    assert!(!literal.flow.wire.fake_ip_host);
+
+    // SOCKS can carry a literal Fake-IP in its domain field.
+    let socks = state
+        .lookup_target(Target::new(TargetHost::Domain(fake.to_string()), 443).unwrap())
+        .unwrap();
+    assert!(socks.flow.wire.fake_ip_host);
+}

@@ -3,6 +3,10 @@ use xudao_proxy::udp::QuicInitialFilter;
 use super::*;
 use crate::tracker::TrackedConnection;
 
+/// A protected target lookup is a sub-budget of the outbound setup and never
+/// extends an existing admission or retry deadline.
+const TARGET_RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// The first automatic group is the only part of the admitted route that
 /// can change on a QUIC retry. Keep the outer selectors in the tracked chain.
 pub(super) struct RetryRoute<'a> {
@@ -96,6 +100,8 @@ pub(super) struct RelayMeta<'a> {
     pub(super) fallback: Option<quic_fallback::Session<'a>>,
     pub(super) admission_deadline: Option<Instant>,
     pub(super) host: Option<&'a str>,
+    /// Narrow provenance from the admitted flow, never from sniffing.
+    pub(super) wire: domain::WireProvenance,
     pub(super) inbound_type: InboundType,
     pub(super) tracked: Option<&'a TrackedConnection>,
 }
@@ -325,6 +331,91 @@ enum Admission<'a> {
     NewHost(NewHost),
 }
 
+/// Resolve at most once per relay session, after admission and before the
+/// outbound session opens. Returns a temporary numeric target for the wire
+/// only; the admitted flow, rules, tracker and reply identity keep the domain.
+async fn numeric_wire_target(
+    state: &EngineState,
+    route: &Route<'_>,
+    target: &Target,
+    meta: &RelayMeta<'_>,
+) -> xudao_proxy::Result<Option<Target>> {
+    // Only an authoritative Fake-IP reverse mapping of a domain on application
+    // UDP/443 whose final admitted leaf is Hysteria2 may resolve a wire target.
+    if target.port != 443
+        || !meta.wire.fake_ip_host
+        || !matches!(route.outbound, ProxyOutbound::Hysteria2(_))
+    {
+        return Ok(None);
+    }
+    #[cfg(target_os = "linux")]
+    if state.shared.isolated_exec {
+        return Ok(None);
+    }
+    if !state
+        .sockets
+        .permits(xudao_common::net::SocketPath::Hysteria2)
+    {
+        return Err(xudao_common::net::ProtectError.into());
+    }
+    let Some(host) = target.domain() else {
+        return Ok(None);
+    };
+    let address = if let Some(memo) = meta.wire.ip_asn_memo {
+        // The IP-ASN rule already resolved this name. Never query again: only
+        // strict DNS proves protected provenance, and an unusable memo fails
+        // closed rather than promoting an address from an unknown path.
+        if !state.resolver.strict() {
+            return Ok(None);
+        }
+        match state.resolver.protected_target_address(memo) {
+            Some(address) => address,
+            None => {
+                return Err(protected_target_error(DnsError::Policy(
+                    "IP-ASN resolution is not a usable protected wire address",
+                )));
+            }
+        }
+    } else {
+        match tokio::time::timeout(
+            TARGET_RESOLVE_TIMEOUT,
+            state.resolver.resolve_protected_proxy_target(host),
+        )
+        .await
+        {
+            // The resolver only returns addresses its protection policy has
+            // already validated.
+            Ok(Ok(Some(address))) => address,
+            Ok(Ok(None)) if !state.resolver.strict() => return Ok(None),
+            Ok(Ok(None)) => {
+                return Err(protected_target_error(DnsError::Policy(
+                    "no protected target address was available",
+                )));
+            }
+            Ok(Err(error)) => return Err(protected_target_error(error)),
+            // Non-strict expiry keeps the original domain on the same leaf and
+            // never retries the protected lookup or re-enters DNS control
+            // traffic.
+            Err(_) if !state.resolver.strict() => return Ok(None),
+            Err(_) => {
+                // Strict expiry fails closed as a temporary DNS error, not a
+                // transport timeout, so the setup classifier never cools a leaf.
+                return Err(protected_target_error(DnsError::Unavailable(
+                    "protected target resolution timed out".to_string(),
+                )));
+            }
+        }
+    };
+    Target::new(TargetHost::Ip(address), target.port).map(Some)
+}
+
+fn protected_target_error(error: DnsError) -> ProxyError {
+    super::proxy_dns_error(
+        error,
+        format_args!("protected target resolution for Hysteria2 UDP failed"),
+    )
+}
+
 impl Client {
     pub(super) async fn relay(
         &mut self,
@@ -367,7 +458,11 @@ impl Client {
                 .map(|policy| quality::UdpFeedback::new(policy, target, route.outbound_name));
             // One allocation per setup keeps the large dial future off the relay
             // state machine; it is dropped as soon as setup settles or cancels.
-            let setup = setup_outbound(Box::pin(route.outbound.connect_udp(target, &state.dialer)));
+            let setup = setup_outbound(Box::pin(async {
+                let resolved = numeric_wire_target(state, route, target, &meta).await?;
+                let wire = resolved.as_ref().unwrap_or(target);
+                route.outbound.connect_udp(wire, &state.dialer).await
+            }));
             // A new SNI can change the route before the first send. Keep the
             // original admission budget even if the new outbound is DIRECT.
             let setup_deadline = self
@@ -713,6 +808,103 @@ rules: ['MATCH,manual']",
 
     fn adaptive_engine() -> Engine {
         Engine::new(adaptive_config()).unwrap()
+    }
+
+    fn strict_engine() -> Engine {
+        let mut config = adaptive_config();
+        config.dns.enable = true;
+        config.dns.strict = true;
+        Engine::new(config).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wire_target_only_follows_authoritative_fake_ip_hysteria_application_udp() {
+        let _guard = tracing::subscriber::set_default(tracing::subscriber::NoSubscriber::new());
+        let engine = adaptive_engine();
+        let state = engine.current();
+        let hysteria = state.resolve_udp_route("manual", None, 443).unwrap();
+        assert!(matches!(hysteria.outbound, ProxyOutbound::Hysteria2(_)));
+        let direct = state.resolve_udp_route(DIRECT, None, 443).unwrap();
+        let domain = Target::parse_authority("video.test:443").unwrap();
+        let promoted = RelayMeta {
+            wire: domain::WireProvenance {
+                fake_ip_host: true,
+                ip_asn_memo: None,
+            },
+            ..RelayMeta::default()
+        };
+
+        // Every sentinel returns before any resolver call.
+        assert!(
+            numeric_wire_target(&state, &hysteria, &domain, &RelayMeta::default())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            numeric_wire_target(&state, &direct, &domain, &promoted)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let other_port = Target::parse_authority("video.test:53").unwrap();
+        assert!(
+            numeric_wire_target(&state, &hysteria, &other_port, &promoted)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let literal = Target::parse_authority("203.0.113.5:443").unwrap();
+        assert!(
+            numeric_wire_target(&state, &hysteria, &literal, &promoted)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn strict_ip_asn_memo_is_reused_without_another_query() {
+        let _guard = tracing::subscriber::set_default(tracing::subscriber::NoSubscriber::new());
+        let engine = strict_engine();
+        let state = engine.current();
+        let route = state.resolve_udp_route("manual", None, 443).unwrap();
+        let flow = Target::parse_authority("video.test:443").unwrap();
+        let relay = |memo| RelayMeta {
+            wire: domain::WireProvenance {
+                fake_ip_host: true,
+                ip_asn_memo: Some(memo),
+            },
+            ..RelayMeta::default()
+        };
+
+        let wire = numeric_wire_target(&state, &route, &flow, &relay("1.1.1.1".parse().unwrap()))
+            .await
+            .unwrap()
+            .expect("strict memo should be reused");
+        assert_eq!(wire.ip(), Some("1.1.1.1".parse().unwrap()));
+        assert!(wire.domain().is_none());
+
+        let error = numeric_wire_target(&state, &route, &flow, &relay("10.0.0.1".parse().unwrap()))
+            .await
+            .expect_err("an unusable strict memo must fail closed");
+        assert!(matches!(error, ProxyError::Dns { .. }));
+
+        // Non-strict provenance keeps the original domain and never queries.
+        let loose = adaptive_engine();
+        let loose_state = loose.current();
+        let loose_route = loose_state.resolve_udp_route("manual", None, 443).unwrap();
+        assert!(
+            numeric_wire_target(
+                &loose_state,
+                &loose_route,
+                &flow,
+                &relay("1.1.1.1".parse().unwrap())
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
     }
 
     fn video_flow() -> UdpFlow {
