@@ -281,12 +281,11 @@ Native TOML spells the flag `skip_cert_verify`. Every mode verifies the TLS hand
 
 ### Hysteria2 Fake-IP UDP/443 addresses
 
-For an application UDP/443 flow on a Hysteria2 outbound whose original
-destination was in the fake-IP range and mapped back to a domain, xudao can
-resolve one IP address through the configured DNS route and send it to the
-Hysteria2 server. The original fake-IP and the domain used for rule matching
-stay unchanged. The client still sees replies from the original fake IP.
-Explicit domains, literal addresses, other ports, TCP, isolated `xudao exec`
+When a Fake-IP mapping supplies the domain for an application UDP/443 flow,
+xudao selects the outbound first. If it selects Hysteria2, xudao can resolve
+the domain once and use one IP address for the entire outbound session.
+Rules still match the domain and the client sees replies from the original fake IP.
+Explicit domains, real IP addresses, other ports, TCP, isolated `xudao exec`
 flows and non-Hysteria2 outbounds are unchanged, as are retries that do not
 select a Hysteria2 outbound.
 
@@ -294,16 +293,17 @@ The lookup is bounded to 10 seconds in strict DNS and 1.5 seconds for the
 optional non-strict lookup, and adds no new direct DNS queries for the
 destination name, while existing infrastructure bootstrap policy still applies.
 Strict DNS uses the normal strict target policy and fails the flow with a DNS
-error when no address is available. Outside strict mode only an explicitly
-proxied `nameserver-policy` or explicit `nameservers` primary is used, and an
-ineligible or failed lookup keeps the domain and the same Hysteria2 server,
-except that socket protection or mark errors abort the flow in both modes. The
-DNS outbound is selected by the configured DNS route and can differ from the
+error when no address is available. Outside strict mode, xudao checks the
+matching `nameserver-policy` list or, if none matches, the configured
+`nameservers` list. Every entry must explicitly select a proxy. An ineligible
+list, a selector resolving to `DIRECT` or a failed lookup leaves the domain on
+the same Hysteria2 server. Socket protection or mark errors abort the flow in
+both modes. The configured DNS route selects an outbound that can differ from the
 application's Hysteria2 server. A DNS selector that is a shared
-`load-balance` group can consume one normal turn. Fake-pool, loopback,
-unspecified, link-local, broadcast, multicast, private and IPv6 unique-local
-answers are ignored. An existing IP-ASN resolution is not reused or queried
-again.
+`load-balance` group can consume a normal turn. The lookup skips the fake-IP
+pool, `0.0.0.0/8`, `100.64.0.0/10`, loopback, unspecified, link-local,
+broadcast, multicast, private and IPv6 unique-local addresses. If an `IP-ASN`
+rule already resolved the name, the session keeps the domain without a second lookup.
 [中文](i18n/zh-CN/config.md#hysteria2-fake-ip-udp443-地址)
 
 ### SSH outbound
@@ -2596,7 +2596,8 @@ system resolver list once. Proxied endpoints and DoT hostnames are skipped.
 
 Proxied DoQ and DNS over VLESS XUDP need a numeric peer, so xudao resolves
 the DNS server before opening that path. A proxy that
-accepts a hostname can instead resolve it remotely. Bootstrap answers are cached.
+accepts a hostname can instead resolve it remotely. A zero-TTL bootstrap
+answer can serve the current lookup but stays out of the cache.
 
 Proxy-node lookups also keep validated positive A and AAAA answers in a separate
 cache. An answer expires with its TTL, capped at 60 seconds. The cache holds
@@ -2741,6 +2742,10 @@ Resolution behavior:
   standalone TOML. In a TOML overlay, `0` resets the size to 8192 and omission
   preserves an existing YAML DNS section's size. The separate proxy-node cache
   uses the smaller of this capacity and 256.
+- Upstream replies must match the request ID and echo each question's name,
+  type and class. For dialing and bootstrap, xudao uses only A or AAAA records
+  for the queried name or the final name in its CNAME chain. Unrelated records
+  cannot supply a destination address.
 - The response cache keys on lowercased qname, qtype, qclass, and upstream-list
   identity. Entries expire with the smallest answer/authority TTL. Cache hits
   leave TTLs unchanged. Fake-IP synthetic
@@ -3152,7 +3157,8 @@ groups, sniffer settings, mode, geo data, provider definitions, and the eBPF
 rule-map plan apply in process. With the same DNS listener, `strict`,
 `respect_rules`, upstreams, policies, bootstrap and fake-IP filters apply to
 subsequent queries, including on persistent TCP connections. In-flight queries
-keep the old resolver. Connection tracking, health history, the real-IP-to-domain
+keep their resolver and routes through fallback and UDP-to-TCP retries.
+Connection tracking, health history, the real-IP-to-domain
 map, and valid selector choices survive a reload.
 
 For forwarded TC and local TCP DIRECT, xudao stages an eligible kernel plan
