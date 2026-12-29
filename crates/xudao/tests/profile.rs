@@ -20,8 +20,12 @@ impl Drop for Daemon {
 }
 
 fn start(config: &Path, directory: &Path, api: SocketAddr) -> Daemon {
+    let log = fs::File::create(directory.join("daemon.log")).expect("create daemon log");
     let mut daemon = Daemon(
         Command::new(CLI)
+            .env("RUST_LOG", "error")
+            .stdout(log.try_clone().expect("capture stdout"))
+            .stderr(log)
             .arg("run")
             .arg("-f")
             .arg(config)
@@ -125,6 +129,25 @@ fn cli_check_restart_and_sighup_use_explicit_data_directory() {
     drop(occupied);
     fs::write(&config, &yaml).expect("restore original config");
     let daemon = start(&config, data.path(), address);
+    assert_eq!(controller(address, "GET", "")["now"], "REJECT");
+
+    fs::write(
+        &config,
+        format!("{yaml}rule-providers:\n  ads: {{type: http, header: sensitive-header}}\n"),
+    )
+    .expect("write malformed reload");
+    signal(&daemon, "-HUP");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let log = fs::read_to_string(data.path().join("daemon.log")).expect("read daemon log");
+        if log.contains("configuration reload failed") && log.ends_with('\n') {
+            assert!(!log.contains("sensitive-header"));
+            assert!(log.contains("at line ") && log.contains("[config-parse]"));
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing reload diagnostic");
+        thread::sleep(Duration::from_millis(10));
+    }
     assert_eq!(controller(address, "GET", "")["now"], "REJECT");
 
     fs::write(

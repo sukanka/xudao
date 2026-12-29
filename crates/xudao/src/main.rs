@@ -309,9 +309,9 @@ fn base_directory(config: &Path, directory: Option<PathBuf>) -> PathBuf {
     })
 }
 
-fn config_load_error(error: CoreError, redact: bool) -> CoreError {
+fn config_load_error(error: CoreError) -> CoreError {
     match error {
-        CoreError::Config(error) if redact => CoreError::Config(error.without_parse_values()),
+        CoreError::Config(error) => CoreError::Config(error.without_parse_values()),
         other => other,
     }
 }
@@ -332,7 +332,7 @@ async fn isolated(profile: IsolatedProfile, launch: Launch) -> anyhow::Result<Ex
         let store = ProfileStore::new(&base);
         let prepared = prepare_config_offline(profile.config, base)
             .await
-            .map_err(|error| config_load_error(error, true))
+            .map_err(config_load_error)
             .context("failed to load offline configuration [exec-config]")?;
         match (profile.proxy, profile.policy) {
             (Some(name), None) => store.build_isolated(&prepared, &name, profile.dns),
@@ -374,6 +374,7 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
     let base = base_directory(&path, directory);
     let prepared = prepare_config_for_run(path.clone(), base.clone())
         .await
+        .map_err(config_load_error)
         .with_context(|| format!("failed to load config {}", path.display()))?;
     let loaded = &prepared.loaded;
     init_logging(loaded.config.log_level.as_filter()).context("failed to initialize logging")?;
@@ -443,7 +444,7 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
             _ = terminate.recv() => break,
             next = engine.prepare_config_for_reload(path.clone(), base.clone()) => next,
         };
-        match next {
+        match next.map_err(config_load_error) {
             Ok(prepared) => {
                 let loaded = &prepared.loaded;
                 if loaded.config.api != api_config {
@@ -517,7 +518,7 @@ async fn check(
     } else {
         prepare_config(path.clone(), base).await
     }
-    .map_err(|error| config_load_error(error, offline || strict))
+    .map_err(config_load_error)
     .with_context(|| format!("failed to load config {}", path.display()))?;
     let loaded = &prepared.loaded;
     if strict && !loaded.warnings.is_empty() {
