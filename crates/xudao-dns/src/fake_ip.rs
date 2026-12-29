@@ -191,6 +191,10 @@ impl FakeIpAllocator {
             && self.answer_ttl == other.answer_ttl
     }
 
+    pub(crate) fn network(&self) -> IpNet {
+        self.range.trunc()
+    }
+
     pub fn contains(&self, address: IpAddr) -> bool {
         self.range.contains(&address)
     }

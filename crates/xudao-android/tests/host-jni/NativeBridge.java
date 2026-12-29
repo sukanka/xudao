@@ -76,7 +76,7 @@ public final class NativeBridge {
 
     private static void expectProfile(String root, String file, int code, boolean dns, boolean routing) {
         String profile = root + "/" + file;
-        String expected = "{\"code\":" + code + ",\"dns\":" + dns + ",\"routing\":" + routing + "}";
+        String expected = "{\"code\":" + code + ",\"dns\":" + dns + ",\"fakeIpRange\":null,\"routing\":" + routing + "}";
         expect(expected.equals(nativeProfileInfo(root, profile, 1500)));
         expect(nativeValidateConfig(root, profile, 1500) == code);
     }
@@ -171,6 +171,9 @@ public final class NativeBridge {
         // Offline preflight must work before socket protection is registered.
         expectProfile(root, "vpn.yaml", 0, false, true);
         expectProfile(root, "dns-only.yaml", 0, true, false);
+        expectProfile(root, "fake-disabled.yaml", 0, false, false);
+        expect(nativeProfileInfo(root, root + "/fake.yaml", 1500).contains("\"fakeIpRange\":\"198.18.0.0/15\""));
+        expect(nativeProfileInfo(root, root + "/custom.yaml", 1500).contains("\"fakeIpRange\":\"192.168.50.0/24\""));
         expectProfile(root, "proxy-only.yaml", 0, false, true);
         expectProfile(root, "group-only.yaml", 0, false, true);
         expectProfile(root, "defaults.yaml", 0, false, false);
@@ -191,7 +194,7 @@ public final class NativeBridge {
         }
         expect(nativeSubscriptionStatus(root, root + "/unsupported.yaml", 1500) == 10);
         expect(nativeSubscriptionStatus(root, profile, 0) == 1);
-        expect("{\"code\":1,\"dns\":false,\"routing\":false}".equals(nativeProfileInfo(root, profile, 0)));
+        expect("{\"code\":1,\"dns\":false,\"fakeIpRange\":null,\"routing\":false}".equals(nativeProfileInfo(root, profile, 0)));
         expect(nativeValidateConfig(null, profile, 1500) == 1);
         expect(nativeValidateConfig(root, "/" + "a".repeat(4096), 1500) == 1);
         expect(nativeValidateConfig(root, root + "/" + (char) 0xd800, 1500) == 1);
