@@ -107,8 +107,7 @@ HTTP 429。写入超时 5 秒后断开连接。
 快照。升级到 WebSocket 后会立即发送第一份样本，之后每秒发送一次。
 `/memory` 和 `/connections` 共用进程常驻内存采样。设置了控制器密钥时，
 仪表盘可在 WebSocket 升级请求中通过 URL 编码的 `token` 传入密钥。
-普通 HTTP 请求使用 `Authorization: Bearer <secret>`。控制器未设置密钥时，
-这两个端点仅接受来自允许来源的跨源浏览器 WebSocket 请求。
+普通 HTTP 请求使用 `Authorization: Bearer <secret>`。
 
 在 `global` 模式下，新流量使用 `GET /proxies/GLOBAL` 返回的路由目标。显式配置的
 `GLOBAL` 代理组或出站保留原有策略。若未配置，xudao 会在运行时创建一个 `Selector`，
@@ -144,8 +143,18 @@ external-controller-cors:
 配置后，允许的来源会收到 `Access-Control-Allow-Origin` 和 `Vary: Origin`；
 预检请求无需 secret 即可得到响应，因为浏览器不会在预检中附带
 `Authorization`。未配置该块时 CORS 关闭，原生 TOML 暂不暴露此设置。API 永远
-不会设置 `Access-Control-Allow-Credentials`。在无 secret 的回环 API 上使用通配
-来源会让任意网页读取 API；应优先使用明确的来源列表。
+不会设置 `Access-Control-Allow-Credentials`。
+
+未设置控制器密钥时，xudao 在 `/connections`、`/memory`、`/traffic` 和 `/logs` 升级到 WebSocket
+前检查浏览器来源。切换模式或组成员、清理缓存、刷新提供者、断开连接、探测代理或组延迟、
+检查提供者健康状态以及访问 `/dns/query` 也会检查来源。跨源请求须匹配 `allow-origins`。
+应用的自定义来源须显式列出。若通过反向代理提供同源 HTTPS 仪表盘，请保留 `Host` 和
+`Sec-Fetch-Site: same-origin`，或显式允许该来源。跨源请求的来源不在允许列表中，或
+`cross-site`、`same-site` 请求缺少 `Origin` 时，控制器在执行操作前返回 `403 Forbidden`。
+已通过认证的请求、既不携带 `Origin` 也不携带 `Sec-Fetch-Site` 的客户端以及普通 HTTP 快照不受影响。
+
+**CORS 不能替代认证。** 请设置强密钥，仅允许可信的仪表盘来源。
+未设置密钥时，通配符 `*` 允许任意网页来源，即使控制器仅监听回环地址也一样。
 
 `GET /dns/query?name=example.org&type=A` 通过当前解析器的上游策略和缓存查询真实 DNS
 记录。类型助记符区分大小写，默认 `A`。省略名称或传空名称会查询根域 `.`。域名使用 ASCII，

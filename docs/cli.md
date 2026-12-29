@@ -147,9 +147,9 @@ xudao exec --netns NAME -- PROGRAM ARGS...
 ```
 
 `-f` selects a TOML or mihomo YAML profile. `-d` sets the data directory like
-`check` and `run`. `--proxy` pins one exit and keeps its existing behavior. It
-names a proxy or a `select` group. Nested `select` groups use a saved choice
-when `profile.store-selected` is on, otherwise the default or first member.
+`check` and `run`. `--proxy` pins one exit by naming a proxy or a `select`
+group. Nested `select` groups use a saved choice when `profile.store-selected`
+is on, otherwise the default or first member.
 `--policy` opts into constrained selection from a native TOML `[policy.NAME]`
 table. It is mutually exclusive with `--proxy`. Ordinary daemon routing and
 mihomo YAML behavior stay unchanged.
@@ -259,9 +259,10 @@ Several limits apply.
   missing member, stale selection, cycle, limit violation, invalid constraint
   or empty eligible set fails the launch. The launch neither resolves proxy
   hostnames nor refreshes its snapshot.
-- An explicit `udp: false` or `udp=false` on a node disables it for isolated
-  launches. `--proxy` and `--policy` refuse that path even when a group selects
-  it.
+- `exec` and `netns create` refuse a node with `udp: false` or `udp=false`.
+  A `select` group on the chosen `--proxy` path or any group reached by
+  `--policy` aborts launch with `[exec-proxy-udp]` if it sets `disable-udp: true`.
+  Unselected `select` branches do not trigger this check.
 - `xudao netns create` is refused inside either isolated mode.
 - A run has no provider downloads, daemon settings, health checks or rule
   switching. The profile's `mode` and `rules` do not apply.

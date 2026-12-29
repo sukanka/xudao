@@ -1449,14 +1449,21 @@ The candidate must pass routing, DNS and engine validation before publication.
 A failed load leaves the last accepted cache in place. Failed SIGHUP and
 scheduled attempts keep the running snapshot in place as well.
 
-Scheduled refreshes use direct HTTP(S) even with strict DNS. In strict mode,
-these downloads and any live `DIRECT` retries resolve origin and redirect
-hostnames through the active engine, never by falling back to the system
-resolver. Outside strict DNS, direct downloads use system DNS, including for
-cold bootstrap and SIGHUP. A retry after startup keeps the outbound selected
-by the active mode across redirects. A proxy receives the origin name for
-remote resolution. During SIGHUP
-and scheduled refreshes, each TCP connection uses the
+Scheduled Linux refreshes use direct HTTP(S) by default. To follow the active
+mode, set the xudao extension `geo-update-follow-mode: true` at the top level
+of the YAML profile or `geo_update_follow_mode = true` under `[general]` in
+the TOML file that includes it. An explicit TOML `false` overrides YAML `true`.
+Rule mode matches the source URL's hostname or IP and TCP port. Global mode
+uses `GLOBAL` and Direct mode uses `DIRECT`. Redirects keep the selected
+outbound. Unmatched routes, `REJECT` and proxy failures never trigger direct
+fallback. The switch affects only scheduled refreshes. Cold downloads,
+`check`, SIGHUP and pending retries keep their existing behavior.
+
+With strict DNS, live `DIRECT` downloads resolve origin and redirect hostnames
+through the active engine without system DNS fallback. Outside strict DNS,
+direct downloads use system DNS, including for cold bootstrap and SIGHUP.
+A proxy receives the origin name for remote resolution. During SIGHUP and
+scheduled refreshes, each TCP connection uses the
 [active socket policy](#linux-outbound-interface), including any applicable
 interface pin and bypass mark. Cold `run` and online `check` bootstrap without
 the global pin.
@@ -1821,6 +1828,11 @@ launch. Each expanded leaf must support isolated TCP and UDP and have a
 dialable literal IP and nonzero port. A launch never resolves a proxy hostname
 or refreshes the snapshot.
 
+Both `--proxy` and `--policy` reject a `select` group with `disable-udp: true`
+on the chosen path (`[exec-proxy-udp]`). Policy expansion also checks every
+branch of automatic groups before region or cost filters. A disabled group
+anywhere in that expansion aborts launch, even if other branches are usable.
+
 Traversal is bounded to 16 nested groups and 4096 visits. The launch freezes a
 candidate pool of at most 64 eligible proxies after applying constraints. Every
 new TCP or UDP flow selects one leaf from that pool, and selection never
@@ -1871,7 +1883,8 @@ covers:
   `keep-alive-idle`, `keep-alive-interval`,
   `interface-name`, `routing-mark`, `external-controller`,
   `external-controller-cors`, `secret`, `profile`, `geodata-mode`,
-  `geodata-loader`, `geo-auto-update`, `geo-update-interval`, and `geox-url`;
+  `geodata-loader`, `geo-auto-update`, `geo-update-interval`, `geox-url` and
+  the xudao extension `geo-update-follow-mode`;
 - `proxies` and the supported proxy types;
 - `proxy-providers` with local files, HTTP subscription caches, inline payloads,
   `exclude-type`, name prefixes and suffixes, `override.udp` and
@@ -3296,9 +3309,11 @@ With a controller secret,
 WebSocket clients for `/connections`, `/memory`, `/traffic`, and `/logs` may
 send a URL-encoded `token` query parameter. A nonempty token takes precedence
 over the bearer header during the upgrade. HTTP snapshots and mutations use
-`Authorization: Bearer <secret>`. With a secretless controller, a browser
-connecting to either snapshot WebSocket from another origin must match the
-controller CORS allowlist or the upgrade returns 403.
+`Authorization: Bearer <secret>`. Without a secret, [browser origin checks](control-api.md)
+cover all four WebSocket upgrades, provider refreshes, disconnects, delay and
+health probes, `/dns/query`, cache flushes and routing changes. Cross-origin
+requests outside the CORS allowlist receive 403 before the operation runs.
+CORS cannot replace authentication.
 
 `GET /dns/query?name=example.org&type=AAAA` exchanges an Internet-class question
 through the current resolver's upstream policy, fallback and cache. The
