@@ -343,6 +343,21 @@ fn authorize_browser_origin(state: &ApiState, headers: &HeaderMap) -> Result<(),
         if origin.trim().is_empty() {
             return Err(StatusCode::FORBIDDEN);
         }
+        // A local-file or WebView dashboard can send the opaque origin
+        // literally as lowercase `null`. Only an explicit list or wildcard
+        // opt-in admits it; it never establishes same-authority trust.
+        if origin == "null" {
+            let config = state.engine.config();
+            let allowed = config
+                .external_controller_cors
+                .as_ref()
+                .is_some_and(|cors| allowed_cors_origin(cors, origin).is_some());
+            return if allowed {
+                Ok(())
+            } else {
+                Err(StatusCode::FORBIDDEN)
+            };
+        }
         // An origin is a serialized scheme and authority only. Wildcard CORS
         // must not turn a malformed authority into an accepted origin.
         let Some((scheme, authority)) = strict_origin(origin) else {
@@ -366,15 +381,9 @@ fn authorize_browser_origin(state: &ApiState, headers: &HeaderMap) -> Result<(),
         let https_same = scheme.eq_ignore_ascii_case("https") && same_host;
         let config = state.engine.config();
         let cors = config.external_controller_cors.as_ref();
-        let listed = cors.is_some_and(|cors| {
-            cors.allow_origins
-                .iter()
-                .any(|allowed| allowed != "*" && allowed.eq_ignore_ascii_case(origin))
-        });
-        let wildcard =
-            cors.is_some_and(|cors| cors.allow_origins.iter().any(|allowed| allowed == "*"));
-        let standard = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
-        let cors_allowed = listed || (standard && wildcard);
+        // Reuse the same allowlist semantics as HTTP and preflight responses.
+        // Every admitted value reached here through strict origin validation.
+        let cors_allowed = cors.is_some_and(|cors| allowed_cors_origin(cors, origin).is_some());
         // Implicit plaintext same-origin stays narrow and cannot rely on
         // contradictory fetch metadata. Explicit CORS entries take precedence.
         let same_metadata = site.is_none_or(|site| {
