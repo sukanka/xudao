@@ -41,7 +41,7 @@ Options:
   --ebpf-object PATH  Trusted generic eBPF object to require (default:
                       target/ebpf/xudao-ebpf.o, or XUDAO_EBPF_OBJECT)
   --output DIR        Output directory (default: target/packages)
-  --version VERSION   Package version (default: binary --version)
+  --version VERSION   Required for cross builds (native default: binary --version)
   --revision REV      Debian revision (default: 1)
   --arch ARCH         Debian architecture (default: mapped from uname -m)
   --maintainer TEXT   Maintainer field (default: XUDAO_DEB_MAINTAINER or git)
@@ -146,27 +146,19 @@ done
     exit 1
 }
 
-if [ -z "$version" ]; then
-    version=$("$binary" --version 2>/dev/null | awk 'NR == 1 { print $NF }')
-fi
-[ -n "$version" ] || {
-    echo "error: cannot determine version; pass --version" >&2
+case "$(uname -m)" in
+x86_64 | amd64) native_arch=amd64 ;;
+aarch64 | arm64) native_arch=arm64 ;;
+armv7l | armhf) native_arch=armhf ;;
+i386 | i686) native_arch=i386 ;;
+riscv64) native_arch=riscv64 ;;
+*) native_arch="" ;;
+esac
+arch=${arch:-$native_arch}
+[ -n "$arch" ] || {
+    echo "error: unsupported architecture: $(uname -m); pass --arch" >&2
     exit 1
 }
-
-if [ -z "$arch" ]; then
-    case "$(uname -m)" in
-    x86_64 | amd64) arch=amd64 ;;
-    aarch64 | arm64) arch=arm64 ;;
-    armv7l | armhf) arch=armhf ;;
-    i386 | i686) arch=i386 ;;
-    riscv64) arch=riscv64 ;;
-    *)
-        echo "error: unsupported architecture: $(uname -m); pass --arch" >&2
-        exit 1
-        ;;
-    esac
-fi
 
 if [ -z "$maintainer" ]; then
     git_name=$(git -C "$repo_root" config user.name 2>/dev/null || true)
@@ -206,13 +198,6 @@ case "$SOURCE_DATE_EPOCH" in
 esac
 export SOURCE_DATE_EPOCH
 
-# Escape characters that are special in the sed replacement text.
-version_full="$version-$revision"
-version_escaped=$(printf '%s' "$version_full" | sed 's/[\\&|]/\\&/g')
-arch_escaped=$(printf '%s' "$arch" | sed 's/[\\&|]/\\&/g')
-maintainer_escaped=$(printf '%s' "$maintainer" | sed 's/[\\&|]/\\&/g')
-depends_escaped=$(printf '%s' "$depends" | sed 's/[\\&|]/\\&/g')
-
 workdir=$(mktemp -d "${TMPDIR:-/tmp}/xudao-deb.XXXXXX")
 trap 'rm -rf "$workdir"' EXIT HUP INT TERM
 
@@ -226,10 +211,25 @@ if [ "$strip_binary" -eq 1 ] && command -v strip >/dev/null 2>&1; then
     fi
 fi
 
-# Refuse a featureless or empty-object daemon. This is an offline exact-byte
-# check and never executes the binary, so cross-architecture packages work.
+# Verify the final staged bytes before any native version lookup.
+python3 "$script_dir/verify-elf-arch.py" "$arch" "$pkgroot/usr/bin/xudao"
 sh "$script_dir/../common/verify-ebpf-object.sh" embedded \
     "$ebpf_object" "$pkgroot/usr/bin/xudao"
+
+if [ -z "$version" ] && [ "$arch" = "$native_arch" ]; then
+    version=$("$binary" --version 2>/dev/null | awk 'NR == 1 { print $NF }')
+fi
+[ -n "$version" ] || {
+    echo "error: cannot determine version; pass --version" >&2
+    exit 1
+}
+
+# Escape characters that are special in the sed replacement text.
+version_full="$version-$revision"
+version_escaped=$(printf '%s' "$version_full" | sed 's/[\\&|]/\\&/g')
+arch_escaped=$(printf '%s' "$arch" | sed 's/[\\&|]/\\&/g')
+maintainer_escaped=$(printf '%s' "$maintainer" | sed 's/[\\&|]/\\&/g')
+depends_escaped=$(printf '%s' "$depends" | sed 's/[\\&|]/\\&/g')
 
 unitdir="$pkgroot/usr/lib/systemd/system"
 install -Dm0644 "$unit" "$unitdir/xudao.service"
