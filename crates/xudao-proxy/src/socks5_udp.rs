@@ -5,9 +5,8 @@
 //! source address, and each association demultiplexes by destination into
 //! per-target [`UdpFlow`] sessions handled by the engine.
 //!
-//! The relay never parses datagram payloads itself; it only forwards the raw
-//! bytes to the owning association so rule evaluation and fake-IP mapping stay
-//! in the engine's normal UDP path.
+//! The relay removes the SOCKS envelope before queuing the payload. Rule
+//! evaluation and fake-IP mapping stay in the engine's normal UDP path.
 
 use std::collections::HashMap;
 use std::io;
@@ -63,10 +62,10 @@ impl ClientKey {
     }
 }
 
-/// A raw datagram received by the shared relay for one association.
+/// A decoded datagram received by the shared relay for one association.
 struct ClientDatagram {
     source: SocketAddr,
-    payload: Vec<u8>,
+    decoded: Result<(Target, Vec<u8>)>,
 }
 
 struct RelayEntry {
@@ -200,8 +199,7 @@ impl Relay {
                         );
                         continue;
                     }
-                    let payload = self.buffer[..length].to_vec();
-                    self.dispatch(source, &payload);
+                    self.dispatch(source, length);
                 }
                 RelayEvent::Datagram(Err(error)) => {
                     tracing::warn!(%error, "SOCKS5 UDP relay receive failed");
@@ -278,30 +276,29 @@ impl Relay {
         }
     }
 
-    fn dispatch(&mut self, source: SocketAddr, payload: &[u8]) {
+    fn dispatch(&mut self, source: SocketAddr, length: usize) {
         let Some(id) = self.match_association(source) else {
             return;
         };
-        let datagram = ClientDatagram {
-            source,
-            payload: payload.to_vec(),
+        let Some(entry) = self.entries.get(&id) else {
+            return;
         };
-        let outcome = self
-            .entries
-            .get(&id)
-            .map(|entry| entry.datagrams.try_send(datagram));
+        // Copy only the payload after reserving a slot. Queue parse failures too
+        // so the association keeps its source checks and overload behavior.
+        let outcome = entry.datagrams.try_reserve().map(|slot| {
+            let decoded = parse_datagram(&self.buffer[..length])
+                .map(|(target, payload)| (target, payload.to_vec()));
+            slot.send(ClientDatagram { source, decoded });
+        });
         match outcome {
-            Some(Ok(())) => {}
-            Some(Err(mpsc::error::TrySendError::Full(_))) => {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
                 tracing::debug!(
                     %source,
                     "SOCKS5 UDP association queue is full; dropping datagram"
                 );
             }
-            Some(Err(mpsc::error::TrySendError::Closed(_))) => {
-                self.unregister(id);
-            }
-            None => {}
+            Err(mpsc::error::TrySendError::Closed(_)) => self.unregister(id),
         }
     }
 }
@@ -649,7 +646,7 @@ impl Association {
             );
             return false;
         }
-        let (target, payload) = match parse_datagram(&datagram.payload) {
+        let (target, mut payload) = match datagram.decoded {
             Ok(parsed) => parsed,
             Err(error) => {
                 tracing::debug!(
@@ -660,11 +657,9 @@ impl Association {
                 return false;
             }
         };
-        let key = (target.clone(), datagram.source);
-
-        let mut discard = false;
+        let key = (target, datagram.source);
         if let Some(entry) = self.flows.get(&key) {
-            match entry.packets.try_send(payload.to_vec()) {
+            match entry.packets.try_send(payload) {
                 Ok(()) => {
                     self.admit(datagram.source);
                     return true;
@@ -677,11 +672,11 @@ impl Association {
                     );
                     return false;
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => discard = true,
+                Err(mpsc::error::TrySendError::Closed(packet)) => {
+                    self.flows.remove(&key);
+                    payload = packet;
+                }
             }
-        }
-        if discard {
-            self.flows.remove(&key);
         }
 
         if self.flows.len() >= MAX_UDP_FLOWS_PER_ASSOCIATION {
@@ -697,8 +692,8 @@ impl Association {
             }
         }
 
-        let entry = self.spawn_flow(target, datagram.source);
-        let admitted = match entry.packets.try_send(payload.to_vec()) {
+        let entry = self.spawn_flow(key.0.clone(), datagram.source);
+        let admitted = match entry.packets.try_send(payload) {
             Ok(()) => true,
             Err(error) => {
                 tracing::debug!(

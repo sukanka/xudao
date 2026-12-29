@@ -88,8 +88,8 @@ mod tests {
 
     use super::super::tests::{chain_body, dns, packets};
     use super::super::{
-        Capture, DataPathError, DnsTargets, ForwardedDns, apply_udp_socket, health, run_ip,
-        run_ip_program, run_nft, script,
+        Capture, DataPathError, DnsTargets, Families, ForwardedDns, apply_udp_socket, health,
+        run_ip, run_ip_program, run_nft, script,
     };
     use super::*;
 
@@ -228,7 +228,11 @@ mod tests {
                     v6_port: udp6.then_some(34568),
                     ..sockets()
                 });
-                assert_eq!(capture.needs_ipv6_local_route(tcp6), tcp6 || udp6);
+                assert_eq!(
+                    capture.local_routes(Families { v4: true, v6: tcp6 }).v6,
+                    tcp6 || udp6
+                );
+                assert_eq!(capture.local_routes(Families::V6), Families::DUAL);
                 let rules = script(7891, None, false, tcp6, capture);
                 assert_eq!(rules.contains("tproxy ip6 to :7891"), tcp6);
                 assert_eq!(rules.contains("tproxy ip6 to [::1]:34568"), udp6);
@@ -254,7 +258,7 @@ mod tests {
                 ..sockets()
             };
             assert!(matches!(
-                apply_udp_socket(port, None, false, false, udp),
+                apply_udp_socket(port, None, false, Families::V4, udp),
                 Err(DataPathError::ZeroPort)
             ));
         }
@@ -339,7 +343,7 @@ mod tests {
             v6_port: Some(v6.local_addr().unwrap().port()),
             ..sockets()
         };
-        let start = || apply_udp_socket(7891, Some(dns(1053, true)), true, false, udp);
+        let start = || apply_udp_socket(7891, Some(dns(1053, true)), true, Families::V4, udp);
         for family in ["-4", "-6"] {
             for selector in [
                 "pref 90 fwmark 0x4",

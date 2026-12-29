@@ -5,6 +5,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc as sync};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -25,6 +26,7 @@ use crate::{
 };
 
 const START_TIMEOUT: Duration = Duration::from_secs(10);
+const RELOAD_QUEUE_TIMEOUT: Duration = Duration::from_secs(1);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
@@ -133,6 +135,7 @@ type Startup = sync::Receiver<Ready>;
 struct Reload {
     config: Box<Config>,
     same_profile: bool,
+    pending: Arc<AtomicBool>,
     reply: sync::SyncSender<Result<(), ForwarderError>>,
 }
 
@@ -170,8 +173,15 @@ impl AndroidForwarder {
         mtu: i32,
         options: ForwarderOptions,
     ) -> Result<Self, ForwarderError> {
-        let (mut forwarder, started) =
-            Self::launch(private_dir, path, packet.as_raw_fd(), mtu, options, false)?;
+        let (mut forwarder, started) = Self::launch(
+            private_dir,
+            path,
+            packet.as_raw_fd(),
+            mtu,
+            options,
+            false,
+            None,
+        )?;
         forwarder.wait_ready(started)?;
         Ok(forwarder)
     }
@@ -185,9 +195,15 @@ impl AndroidForwarder {
         mtu: i32,
         options: ForwarderOptions,
         global_nodes: bool,
+        expected_dns: Option<bool>,
     ) -> Result<(Self, Startup), ForwarderError> {
         let (profiles, mut loaded) = config::ProfileLoader::open(private_dir, path, mtu)
             .map_err(|error| ForwarderError::from_code(error.code()))?;
+        // The private file can be replaced after Kotlin configures the interface.
+        // Check the snapshot we will run before duplicating its borrowed TUN fd.
+        if expected_dns.is_some_and(|expected| expected != loaded.config.dns.enable) {
+            return Err(ForwarderError::Config);
+        }
         apply_global_consent(&mut loaded.config, global_nodes)?;
         let tcp_defaults = options.tcp_limits;
         let tcp_limits = config::tcp_limits(&loaded.config, tcp_defaults)
@@ -326,16 +342,31 @@ impl AndroidForwarder {
         }
         let (reply, result) = sync::sync_channel(1);
         let same_profile = self.active_profile == path;
+        let pending = Arc::new(AtomicBool::new(true));
         self.reloads
             .try_send(Reload {
                 config: Box::new(loaded.config),
                 same_profile,
+                pending: pending.clone(),
                 reply,
             })
-            .map_err(|_| ForwarderError::NotRunning)?;
-        // Wait for publication or worker exit. An acknowledged config error must
-        // never race a later successful publication of the same request.
-        result.recv().map_err(|_| ForwarderError::NotRunning)??;
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Closed(_) => ForwarderError::NotRunning,
+                mpsc::error::TrySendError::Full(_) => ForwarderError::Io,
+            })?;
+        // A stalled protect callback can starve the reload task and hold up stop.
+        // Only one side can take the pending request. Once the worker claims it,
+        // wait for its actual result so a reported failure cannot publish later.
+        match result.recv_timeout(RELOAD_QUEUE_TIMEOUT) {
+            Ok(status) => status?,
+            Err(sync::RecvTimeoutError::Disconnected) => return Err(ForwarderError::NotRunning),
+            Err(sync::RecvTimeoutError::Timeout) => {
+                if pending.swap(false, Ordering::Relaxed) {
+                    return Err(ForwarderError::Io);
+                }
+                result.recv().map_err(|_| ForwarderError::NotRunning)??;
+            }
+        }
         if !same_profile {
             self.active_profile = path.to_owned();
         }
@@ -438,6 +469,9 @@ impl Worker {
         let control = tokio::spawn(async move {
             let _serving = serving;
             while let Some(change) = changes.recv().await {
+                if !change.pending.swap(false, Ordering::Relaxed) {
+                    continue;
+                }
                 let result = server
                     .reload_embedded_profile(*change.config, change.same_profile)
                     .map_err(ForwarderError::core);

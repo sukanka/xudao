@@ -12,17 +12,20 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
+use std::future::poll_fn;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::task::{Poll, ready};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use ipnet::IpNet;
 use socket2::{Domain, Protocol, Socket, Type};
+use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc::error::TrySendError;
@@ -89,6 +92,8 @@ pub struct HybridOptions {
 
 pub struct HybridServer {
     local_addr: SocketAddr,
+    #[cfg(feature = "ebpf")]
+    ipv4_tcp: bool,
     // The kernel guard stops capture and detaches TCX before the listeners
     // and their sockets (or the TUN device) are released.
     kernel: nft::Guard,
@@ -117,8 +122,8 @@ impl ListenerTasks {
     }
 
     #[cfg(any(feature = "ebpf", test))]
-    fn ipv4_tcp_running(&self, local_addr: SocketAddr) -> bool {
-        local_addr.is_ipv4() && !self.tcp.is_finished()
+    fn ipv4_tcp_running(&self, ipv4_tcp: bool) -> bool {
+        ipv4_tcp && !self.tcp.is_finished()
     }
 
     fn check(&self) -> io::Result<()> {
@@ -177,7 +182,7 @@ impl HybridServer {
 
     #[cfg(feature = "ebpf")]
     pub(crate) fn ipv4_tcp_capture_is_running(&self) -> bool {
-        self.tasks.ipv4_tcp_running(self.local_addr)
+        self.tasks.ipv4_tcp_running(self.ipv4_tcp)
     }
 
     /// Name of the owned TUN, or the empty string for socket capture.
@@ -315,7 +320,7 @@ struct Capture {
     port: u16,
     dns: Option<nft::DnsRedirect>,
     block_quic: bool,
-    ipv6_tcp: bool,
+    families: nft::Families,
     #[cfg(feature = "ebpf")]
     tcp: Option<tproxy::socket::Listeners>,
 }
@@ -331,7 +336,7 @@ impl Capture {
             self.port,
             self.dns,
             self.block_quic,
-            self.ipv6_tcp,
+            self.families,
             Some(udp),
         )
     }
@@ -347,7 +352,7 @@ impl Capture {
             (guard, Some(link))
         } else {
             let guard =
-                nft::prepare_udp_socket(self.port, self.dns, self.block_quic, self.ipv6_tcp, udp)?;
+                nft::prepare_udp_socket(self.port, self.dns, self.block_quic, self.families, udp)?;
             (guard, None)
         };
         let (v4, v6) = sockets.listeners();
@@ -370,7 +375,7 @@ impl Capture {
             self.port,
             self.dns,
             self.block_quic,
-            self.ipv6_tcp,
+            self.families,
             udp,
             nft::TcpSocketCapture { v4_port, v6_port },
         )?;
@@ -398,9 +403,7 @@ fn start_inner(
         Some(listener) => Some(listener.local_addr()?),
         None => None,
     };
-    // A second v6-only listener captures IPv6 alongside the IPv4 listener. An
-    // explicit IPv6 listener is also treated as IPv6-capable.
-    let ipv6_tcp = listener_v6.is_some() || local_addr.is_ipv6();
+    let families = tproxy::listener_families(&listener, local_addr, listener_v6.is_some())?;
 
     let dns_listener = options
         .dns
@@ -417,7 +420,7 @@ fn start_inner(
     };
     if dns_targets.tcp.is_some()
         && let Some(redirect) = dns_redirect
-        && ((local_addr.is_ipv4() && !redirect.tcp_v4) || (ipv6_tcp && !redirect.tcp_v6))
+        && ((families.v4 && !redirect.tcp_v4) || (families.v6 && !redirect.tcp_v6))
     {
         tracing::warn!(
             redirect_ipv4 = redirect.tcp_v4,
@@ -440,10 +443,10 @@ fn start_inner(
         port: tcp_port,
         dns: dns_redirect,
         block_quic: options.block_quic,
-        ipv6_tcp,
+        families,
         #[cfg(feature = "ebpf")]
         tcp: matches!(mode, CaptureMode::TcpSocket | CaptureMode::BothSockets)
-            .then(|| tproxy::socket::Listeners::bind(local_addr, listener_v6.is_some()))
+            .then(|| tproxy::socket::Listeners::bind(families))
             .transpose()
             .map_err(DataPathError::TcpSocketCapture)?,
     };
@@ -478,19 +481,10 @@ fn start_inner(
             (kernel, UdpBackend::Socket(sockets), reader, writer)
         }
         _ => {
-            let mut tun = TunDevice::create(
+            let tun = TunDevice::create(
                 options.tun_device.as_deref(),
                 options.tun_mtu.unwrap_or(DEFAULT_MTU),
             )?;
-            let file = tun
-                .take_file()
-                .ok_or_else(|| DataPathError::Tun("TUN descriptor is missing".into()))?;
-            // SAFETY: AsyncFd takes sole ownership of the newly opened,
-            // nonblocking TUN descriptor until deregistration and close.
-            let fd =
-                Arc::new(unsafe { AsyncFd::register(file) }.map_err(|error| {
-                    DataPathError::Tun(format!("cannot register TUN fd: {error}"))
-                })?);
             let kernel = capture.with_tun(UdpCapture {
                 device: &tun.name,
                 ipv6: ipv6_udp,
@@ -498,8 +492,8 @@ fn start_inner(
                 route_exclude: &options.route_exclude,
             })?;
             let (reader, writer) = spawn_udp(
-                reader_loop(Arc::clone(&fd), relay),
-                writer_loop(fd, replies),
+                reader_loop(Arc::downgrade(&tun.fd), relay),
+                writer_loop(Arc::downgrade(&tun.fd), replies),
             );
             (kernel, UdpBackend::Tun(tun), reader, writer)
         }
@@ -529,8 +523,8 @@ fn start_inner(
     if !tcp_sockets.is_empty() {
         tracing::info!(
             tcp_port,
-            ipv4_tcp = local_addr.is_ipv4(),
-            ipv6_tcp,
+            ipv4_tcp = families.v4,
+            ipv6_tcp = families.v6,
             udp_socket = matches!(udp, UdpBackend::Socket(_)),
             "eBPF TCP socket datapath started"
         );
@@ -539,7 +533,7 @@ fn start_inner(
         UdpBackend::Tun(tun) => tracing::info!(
             device = %tun.name,
             tcp_port,
-            ipv6_tcp,
+            ipv6_tcp = families.v6,
             ipv6_udp,
             local_addr_v6 = ?local_addr_v6,
             dns_hijack_tcp = dns_targets.tcp.is_some(),
@@ -549,7 +543,7 @@ fn start_inner(
         #[cfg(feature = "ebpf")]
         UdpBackend::Socket(_) => tracing::info!(
             tcp_port,
-            ipv6_tcp,
+            ipv6_tcp = families.v6,
             ipv6_udp,
             dns_hijack_tcp = dns_targets.tcp.is_some(),
             dns_hijack_udp = dns_targets.udp.is_some(),
@@ -559,6 +553,8 @@ fn start_inner(
 
     Ok(HybridServer {
         local_addr,
+        #[cfg(feature = "ebpf")]
+        ipv4_tcp: families.v4,
         kernel,
         #[cfg(feature = "ebpf")]
         tcp_sockets,
@@ -654,7 +650,39 @@ impl WriterReplies {
     }
 }
 
-async fn writer_loop(tun: Arc<AsyncFd<File>>, mut replies: WriterReplies) {
+// Aborting a Tokio task does not synchronously drop its future. Borrow the
+// descriptor only for a nonblocking poll so sleeping tasks cannot keep the
+// nonpersistent link alive after the server drops. There is one waiter per side.
+async fn tun_io(
+    tun: &Weak<AsyncFd<File>>,
+    interest: Interest,
+    mut operation: impl FnMut(&File) -> io::Result<usize>,
+) -> Option<io::Result<usize>> {
+    poll_fn(|cx| {
+        let Some(fd) = tun.upgrade() else {
+            return Poll::Ready(None);
+        };
+        let readiness = if interest.is_readable() {
+            fd.poll_read_ready(cx)
+        } else {
+            fd.poll_write_ready(cx)
+        };
+        let mut guard = match ready!(readiness) {
+            Ok(guard) => guard,
+            Err(error) => {
+                tracing::debug!(%error, ?interest, "TUN readiness failed");
+                return Poll::Ready(None);
+            }
+        };
+        let result = guard.try_io(|inner| operation(inner.get_ref()));
+        Poll::Ready(Some(
+            result.unwrap_or_else(|_| Err(io::ErrorKind::WouldBlock.into())),
+        ))
+    })
+    .await
+}
+
+async fn writer_loop(tun: Weak<AsyncFd<File>>, mut replies: WriterReplies) {
     let mut buffer = vec![0; MAX_IP_PACKET];
     while let Some(reply) = replies.recv().await {
         let Some(packet) = reply.encode(&mut buffer) else {
@@ -662,72 +690,54 @@ async fn writer_loop(tun: Arc<AsyncFd<File>>, mut replies: WriterReplies) {
         };
         let mut attempts = 0;
         loop {
-            let mut readiness = match tun.writable().await {
-                Ok(readiness) => readiness,
-                Err(error) => {
-                    tracing::debug!(%error, "TUN writer stopped");
-                    return;
-                }
+            let Some(result) =
+                tun_io(&tun, Interest::WRITABLE, |mut file| file.write(packet)).await
+            else {
+                return;
             };
-            match readiness.try_io(|inner| {
-                let mut file = inner.get_ref();
-                file.write(packet)
-            }) {
-                Ok(Ok(written)) if written == packet.len() => break,
-                Ok(Ok(written)) => {
+            match result {
+                Ok(written) if written == packet.len() => break,
+                Ok(written) => {
                     tracing::debug!(written, expected = packet.len(), "TUN short write");
                     break;
                 }
-                Ok(Err(error)) => {
-                    tracing::debug!(%error, "TUN write failed");
-                    break;
-                }
-                Err(_) if attempts < READY_RETRIES => {
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && attempts < READY_RETRIES =>
+                {
                     attempts += 1;
                     continue;
                 }
-                Err(_) => break,
+                Err(error) => {
+                    tracing::debug!(%error, "TUN write failed");
+                    break;
+                }
             }
         }
     }
 }
 
-async fn reader_loop(tun: Arc<AsyncFd<File>>, relay: UdpRelay) {
+async fn reader_loop(tun: Weak<AsyncFd<File>>, relay: UdpRelay) {
     let mut buffer = vec![0u8; READ_BUFFER];
-    let mut attempts = 0;
     loop {
-        let mut readiness = match tun.readable().await {
-            Ok(readiness) => readiness,
-            Err(error) => {
-                tracing::debug!(%error, "TUN reader stopped");
-                return;
-            }
+        let Some(result) =
+            tun_io(&tun, Interest::READABLE, |mut file| file.read(&mut buffer)).await
+        else {
+            return;
         };
-        match readiness.try_io(|inner| {
-            let mut file = inner.get_ref();
-            file.read(&mut buffer)
-        }) {
-            Ok(Ok(0)) => {
+        match result {
+            Ok(0) => {
                 tracing::debug!("TUN reader reached EOF");
                 return;
             }
-            Ok(Ok(length)) => {
-                attempts = 0;
+            Ok(length) => {
                 if let Some(packet) = parse_udp(&buffer[..length]) {
                     relay.dispatch(packet);
                 }
             }
-            Ok(Err(error)) => {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(error) => {
                 tracing::debug!(%error, "TUN read failed");
                 return;
-            }
-            Err(_) if attempts < READY_RETRIES => {
-                attempts += 1;
-                continue;
-            }
-            Err(_) => {
-                attempts = 0;
-                continue;
             }
         }
     }
@@ -1376,7 +1386,9 @@ fn checksum(data: &[u8]) -> u16 {
 
 struct TunDevice {
     name: String,
-    file: Option<File>,
+    // Closing this nonpersistent TUN removes only the owned link, even when
+    // an unrelated device has since taken its original name.
+    fd: Arc<AsyncFd<File>>,
 }
 
 fn open_tun_file() -> io::Result<File> {
@@ -1427,24 +1439,18 @@ impl TunDevice {
         let mtu = mtu.to_string();
         nft::run_ip(&["link", "set", "dev", name, "up", "mtu", &mtu])?;
         tune_rp_filter(name)?;
+        Self::register(name, file)
+    }
 
+    fn register(name: &str, file: File) -> Result<Self, DataPathError> {
+        // SAFETY: AsyncFd owns the newly opened nonblocking TUN descriptor
+        // until deregistration and close.
+        let fd = unsafe { AsyncFd::register(file) }
+            .map_err(|error| DataPathError::Tun(format!("cannot register TUN fd: {error}")))?;
         Ok(Self {
             name: name.to_string(),
-            file: Some(file),
+            fd: Arc::new(fd),
         })
-    }
-
-    fn take_file(&mut self) -> Option<File> {
-        self.file.take()
-    }
-}
-
-impl Drop for TunDevice {
-    fn drop(&mut self) {
-        // Close the descriptor first; the link is non-persistent. The explicit
-        // delete also covers setups where the descriptor was moved elsewhere.
-        self.file.take();
-        let _ = nft::run_ip(&["link", "del", "dev", &self.name]);
     }
 }
 
@@ -1658,6 +1664,33 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn pending_udp_tasks_release_tun_without_an_executor_turn() {
+        use std::os::fd::OwnedFd;
+
+        let (device, _peer) = tokio::net::UnixDatagram::pair().unwrap();
+        let file = File::from(OwnedFd::from(device.into_std().unwrap()));
+        let tun = TunDevice::register("fixture", file).unwrap();
+        let fd = Arc::downgrade(&tun.fd);
+        let (record, _flows) = mpsc::channel(1);
+        let (relay, replies) = UdpRelay::new(
+            "transparent".into(),
+            7893,
+            None,
+            Arc::new(RecordFlow(record)),
+        );
+        let (reader, writer) = spawn_udp(
+            reader_loop(fd.clone(), relay),
+            writer_loop(fd.clone(), replies),
+        );
+        tokio::task::yield_now().await;
+        assert!(!reader.is_finished() && !writer.is_finished());
+        reader.abort();
+        writer.abort();
+        drop(tun);
+        assert!(fd.upgrade().is_none());
+    }
+
     fn fill_flow_table(relay: &UdpRelay) -> mpsc::Receiver<Vec<u8>> {
         let (sender, receiver) = mpsc::channel(1);
         let mut table = lock_table(&relay.table);
@@ -1748,8 +1781,8 @@ mod tests {
                 writer: idle(),
             };
             tasks.check().expect("healthy listeners");
-            assert!(tasks.ipv4_tcp_running(v4_client()));
-            assert!(!tasks.ipv4_tcp_running(v6_client()));
+            assert!(tasks.ipv4_tcp_running(true));
+            assert!(!tasks.ipv4_tcp_running(false));
             let stopped = match index {
                 0 => &mut tasks.tcp,
                 1 => tasks.tcp_v6.as_mut().expect("sibling"),
@@ -1759,7 +1792,7 @@ mod tests {
             stopped.abort();
             assert!(stopped.await.expect_err("stopped").is_cancelled());
             assert!(tasks.check().is_err());
-            assert_eq!(tasks.ipv4_tcp_running(v4_client()), index != 0);
+            assert_eq!(tasks.ipv4_tcp_running(true), index != 0);
             assert_eq!(tasks.udp_running(), index < 2);
 
             let remaining = [
@@ -2021,7 +2054,7 @@ mod tests {
         let start = || start_inner(&options, (true, true), CaptureMode::UdpSocket);
         // Without CAP_BPF or CAP_SYS_ADMIN even attempting attachment would
         // return UdpSocketLink, masking either of these conflicts.
-        let owner = nft::apply(7891, None, false, true, None).unwrap();
+        let owner = nft::apply(7891, None, false, nft::Families::DUAL, None).unwrap();
         assert!(matches!(start(), Err(DataPathError::NftOwnership(_))));
         owner.check_capture().unwrap();
         drop(owner);

@@ -183,7 +183,9 @@ fn netns_generated_capture_rules() {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    use crate::nft::{Capture, DnsListener, ForwardedDns, TcpRules, UdpCapture, capture_script};
+    use crate::nft::{
+        Capture, DnsListener, Families, ForwardedDns, TcpRules, UdpCapture, capture_script,
+    };
 
     let listener = DnsListener::new("127.0.0.1:1053".parse().unwrap(), (false, false));
     let dns_targets = ForwardedDns {
@@ -191,7 +193,14 @@ fn netns_generated_capture_rules() {
         udp: Some(listener.udp_targets()),
     };
     let check = |capture, tcp, tcp_state, udp_state| {
-        let script = capture_script(7891, Some(listener.redirect()), true, true, capture, tcp);
+        let script = capture_script(
+            7891,
+            Some(listener.redirect()),
+            true,
+            Families::DUAL,
+            capture,
+            tcp,
+        );
         let mut child = Command::new("unshare")
             .args([
                 "--user",

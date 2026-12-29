@@ -6,8 +6,8 @@ use std::fmt::Write;
 pub(super) use xudao_ebpf::abi::tcp_socket::{ASSIGNED_MARK, CONNTRACK_MARK, REQUEST_MARK};
 
 use super::{
-    Capture, DataPathError, DnsRedirect, Guard, MARK, OUTBOUND_MARK, SocketCapture, TcpRules,
-    UdpCapture, prepare_capture, tcp_labels, tcp_owner_match,
+    Capture, DataPathError, DnsRedirect, Families, Guard, MARK, OUTBOUND_MARK, SocketCapture,
+    TcpRules, UdpCapture, prepare_capture, tcp_labels, tcp_owner_match,
 };
 
 #[cfg(test)]
@@ -35,14 +35,17 @@ pub(crate) fn prepare_tcp_socket(
     port: u16,
     dns: Option<DnsRedirect>,
     block_quic: bool,
-    ipv6_tcp: bool,
+    families: Families,
     udp: TcpSocketUdp<'_>,
     tcp: TcpSocketCapture,
 ) -> Result<Guard, DataPathError> {
     if tcp.v4_port == Some(0) || tcp.v6_port == Some(0) {
         return Err(DataPathError::ZeroPort);
     }
-    if (tcp.v4_port.is_none() && tcp.v6_port.is_none()) || (!ipv6_tcp && tcp.v6_port.is_some()) {
+    if (tcp.v4_port.is_none() && tcp.v6_port.is_none())
+        || (!families.v4 && tcp.v4_port.is_some())
+        || (!families.v6 && tcp.v6_port.is_some())
+    {
         return Err(DataPathError::NftCapture(
             "invalid TCP socket listener families",
         ));
@@ -61,7 +64,7 @@ pub(crate) fn prepare_tcp_socket(
         TcpSocketUdp::Tun(tun) => Capture::Tun(tun),
         TcpSocketUdp::Socket(socket) => Capture::Socket(socket),
     };
-    prepare_capture(port, dns, block_quic, ipv6_tcp, capture, Some(tcp.rules()))
+    prepare_capture(port, dns, block_quic, families, capture, Some(tcp.rules()))
 }
 
 impl TcpSocketCapture {

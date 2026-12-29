@@ -1125,6 +1125,14 @@ impl Resolver {
             .domain_for_ip(address)
     }
 
+    /// Effective network that VPN routes must capture when fake-IP is active.
+    pub fn fake_ip_range(&self) -> Result<Option<IpNet>, DnsError> {
+        self.fake
+            .as_ref()
+            .map(|fake| fake.lock_allocator().map(|pool| pool.network()))
+            .transpose()
+    }
+
     /// Whether `address` lies in the configured fake-IP range.
     pub fn is_fake_ip(&self, address: IpAddr) -> bool {
         self.fake
@@ -2920,6 +2928,24 @@ mod tests {
         let mut message = Message::new(7, MessageType::Query, OpCode::Query);
         message.add_query(Query::query(Name::from_ascii(domain).expect("name"), qtype));
         message.to_vec().expect("encode")
+    }
+
+    #[test]
+    fn fake_ip_range_reports_the_active_network() {
+        for (mode, configured, expected) in [
+            (DnsMode::FakeIp, None, Some(DEFAULT_FAKE_IP_RANGE)),
+            (DnsMode::FakeIp, Some("192.0.2.1/24"), Some("192.0.2.0/24")),
+            (DnsMode::Normal, Some("192.0.2.1/24"), None),
+        ] {
+            let mut options = fake_options();
+            options.mode = mode;
+            options.fake_ip_range = configured.map(|net| net.parse().unwrap());
+            let resolver = Resolver::new(options).unwrap();
+            assert_eq!(
+                resolver.fake_ip_range().unwrap(),
+                expected.map(|net| net.parse().unwrap())
+            );
+        }
     }
 
     #[tokio::test]

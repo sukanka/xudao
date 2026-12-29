@@ -6,7 +6,7 @@ use std::time::Instant;
 use serde_json::Value;
 
 use super::{
-    DataPathError, Guard, MARK, NFT_PROGRAM, OUTBOUND_MARK, RULE_PRIORITY, TABLE_NAME,
+    DataPathError, Families, Guard, MARK, NFT_PROGRAM, OUTBOUND_MARK, RULE_PRIORITY, TABLE_NAME,
     TCP_ROUTE_TABLE, fast_path, health, mark_number, policy, rule_excludes_mark, tcp_socket,
     udp_socket,
 };
@@ -123,21 +123,30 @@ pub(super) struct Mode {
 impl Mode {
     /// Check both families before installing even the first route. A foreign rule
     /// referencing the empty table would start using our default on activation.
-    pub(super) fn check_reservation(self, ipv6: bool) -> Result<(), DataPathError> {
-        self.check(ipv6, None, health::deadline())
+    pub(super) fn check_reservation(self, local: Families) -> Result<(), DataPathError> {
+        self.check(local, None, health::deadline())
     }
 
     pub(super) fn recheck(self, guard: &Guard, deadline: Instant) -> Result<(), DataPathError> {
         if !self.tcp && !self.udp {
             return Ok(());
         }
-        let ipv6 = guard.routes.iter().any(|route| route.ipv6 && !route.udp);
-        self.check(ipv6, Some(guard), deadline)
+        let installed = |ipv6| {
+            guard
+                .routes
+                .iter()
+                .any(|route| route.ipv6 == ipv6 && !route.udp)
+        };
+        let local = Families {
+            v4: installed(false),
+            v6: installed(true),
+        };
+        self.check(local, Some(guard), deadline)
     }
 
     fn check(
         self,
-        ipv6: bool,
+        families: Families,
         guard: Option<&Guard>,
         deadline: Instant,
     ) -> Result<(), DataPathError> {
@@ -150,8 +159,8 @@ impl Mode {
             super::local_tcp::check_legacy_xtables()
                 .map_err(|error| DataPathError::NftOwnership(error.to_string()))?;
         }
-        for family in ["-4", "-6"] {
-            if family == "-6" && !ipv6 {
+        for (family, needed) in [("-4", families.v4), ("-6", families.v6)] {
+            if !needed {
                 continue;
             }
             let query = |args: &[&str]| {
@@ -217,10 +226,10 @@ impl Mode {
         if let Some(guard) = guard {
             exclude_owned(&mut entries, guard)?;
         }
-        self.check_ruleset(&entries, ipv6)
+        self.check_ruleset(&entries, families)
     }
 
-    fn check_ruleset(self, entries: &[Value], ipv6: bool) -> Result<(), DataPathError> {
+    fn check_ruleset(self, entries: &[Value], families: Families) -> Result<(), DataPathError> {
         // A map or conntrack copy can synthesize a request. Mark matches alone
         // are harmless. Only TCP reserves a connection mark across packets.
         for stmt in entries
@@ -253,10 +262,10 @@ impl Mode {
             }
         }
         if self.tcp {
-            check_firewall(entries, ipv6, true)?;
+            check_firewall(entries, families, true)?;
         }
         if self.udp {
-            check_firewall(entries, ipv6, false)?;
+            check_firewall(entries, families, false)?;
         }
         Ok(())
     }
@@ -264,7 +273,7 @@ impl Mode {
 
 // TUN traffic traverses FORWARD, but transparent sockets use INPUT. Also,
 // the FIB exemptions run before destination NAT can change the local tuple.
-fn check_firewall(entries: &[Value], ipv6: bool, tcp: bool) -> Result<(), DataPathError> {
+fn check_firewall(entries: &[Value], families: Families, tcp: bool) -> Result<(), DataPathError> {
     let other = if tcp { "udp" } else { "tcp" };
     let dormant: HashSet<_> = entries
         .iter()
@@ -294,8 +303,9 @@ fn check_firewall(entries: &[Value], ipv6: bool, tcp: bool) -> Result<(), DataPa
         };
         let family = field("family")?;
         let table = field("table")?;
-        if !(matches!(family, "ip" | "inet")
-            || ipv6 && family == "ip6"
+        if !(family == "inet"
+            || families.v4 && family == "ip"
+            || families.v6 && family == "ip6"
             || tcp && family == "netdev")
             || dormant.contains(&(family, table))
         {
@@ -542,7 +552,7 @@ mod tests {
             json!({"rule":{"family":"inet","table":"fw","chain":"out","expr":[{"jump":{"target":"helper"}}]}}),
             json!({"rule":{"family":"inet","table":"fw","chain":"helper","expr":[{"match":{"left":{"ct":{"key":"mark"}},"op":"==","right":64}},{"counter":{}},{"drop":null}]}}),
         ];
-        both.check_ruleset(&entries, true).unwrap();
+        both.check_ruleset(&entries, Families::DUAL).unwrap();
         let rule = |expr: Value| json!({"rule":{"family":"inet","table":"fw","chain":"helper","expr":expr}});
         for stmt in [
             json!({"mangle":{"key":{"meta":{"key":"mark"}},"value":{"ct":{"key":"mark"}}}}),
@@ -559,8 +569,14 @@ mod tests {
             json!({"vmap":{}}),
         ] {
             entries.push(rule(json!([stmt])));
-            assert!(tcp.check_ruleset(&entries, true).is_err(), "{stmt}");
-            assert!(both.check_ruleset(&entries, true).is_err(), "{stmt}");
+            assert!(
+                tcp.check_ruleset(&entries, Families::DUAL).is_err(),
+                "{stmt}"
+            );
+            assert!(
+                both.check_ruleset(&entries, Families::DUAL).is_err(),
+                "{stmt}"
+            );
             entries.pop();
         }
         for (protocol, permitted, rejected) in [("udp", tcp, udp), ("tcp", udp, tcp)] {
@@ -568,14 +584,14 @@ mod tests {
                 {"match":{"left":{"payload":{"protocol":protocol,"field":"dport"}},"op":"==","right":443}},
                 {"redirect":{"port":9000}}
             ])));
-            permitted.check_ruleset(&entries, true).unwrap();
-            assert!(rejected.check_ruleset(&entries, true).is_err());
-            assert!(both.check_ruleset(&entries, true).is_err());
+            permitted.check_ruleset(&entries, Families::DUAL).unwrap();
+            assert!(rejected.check_ruleset(&entries, Families::DUAL).is_err());
+            assert!(both.check_ruleset(&entries, Families::DUAL).is_err());
             entries.pop();
         }
         entries.push(json!({"chain":{"family":"ip","table":"fw","name":"fwd","hook":"forward","policy":"drop"}}));
-        tcp.check_ruleset(&entries, true).unwrap();
-        assert!(both.check_ruleset(&entries, true).is_err());
+        tcp.check_ruleset(&entries, Families::DUAL).unwrap();
+        assert!(both.check_ruleset(&entries, Families::DUAL).is_err());
     }
 
     #[test]
@@ -594,10 +610,10 @@ mod tests {
             json!({"rule":{"family":"inet","table":"fw","chain":"helper","expr":[{"redirect":null}]}}),
             json!({"rule":{"family":"ip","table":"fw","chain":"f","expr":[{"drop":null}]}}),
         ];
-        assert!(check_firewall(&entries, true, false).is_ok());
+        assert!(check_firewall(&entries, Families::DUAL, false).is_ok());
         entries.push(json!({"rule":{"family":"inet","table":"fw","chain":"o","expr":[{"goto":{"target":"helper"}}]}}));
         assert!(
-            matches!(check_firewall(&entries, true, false), Err(DataPathError::NftOwnership(reason)) if reason.contains("redirect"))
+            matches!(check_firewall(&entries, Families::DUAL, false), Err(DataPathError::NftOwnership(reason)) if reason.contains("redirect"))
         );
         entries.pop();
         entries.push(json!({"chain":{"family":"ip6","table":"fw","name":"f","hook":"forward","policy":"accept"}}));
@@ -605,9 +621,9 @@ mod tests {
         entries.push(
             json!({"rule":{"family":"ip6","table":"fw","chain":"block","expr":[{"reject":null}]}}),
         );
-        assert!(check_firewall(&entries, false, false).is_ok());
+        assert!(check_firewall(&entries, Families::V4, false).is_ok());
         assert!(
-            matches!(check_firewall(&entries, true, false), Err(DataPathError::NftOwnership(reason)) if reason.contains("FORWARD"))
+            matches!(check_firewall(&entries, Families::DUAL, false), Err(DataPathError::NftOwnership(reason)) if reason.contains("FORWARD"))
         );
     }
 }

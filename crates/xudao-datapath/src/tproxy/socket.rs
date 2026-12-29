@@ -11,6 +11,7 @@ use tokio::task::JoinHandle;
 use xudao_proxy::{InboundType, TrafficHandler};
 
 use super::{Delivery, accept};
+use crate::nft::Families;
 use crate::{DataPathError, OUTBOUND_MARK};
 
 pub(crate) struct Listeners {
@@ -24,13 +25,14 @@ struct Listener {
 }
 
 impl Listeners {
-    pub(crate) fn bind(primary: SocketAddr, has_v6_sibling: bool) -> io::Result<Self> {
+    pub(crate) fn bind(families: Families) -> io::Result<Self> {
         Ok(Self {
-            v4: primary
-                .is_ipv4()
+            v4: families
+                .v4
                 .then(|| Listener::bind(Ipv4Addr::LOCALHOST.into()))
                 .transpose()?,
-            v6: (primary.is_ipv6() || has_v6_sibling)
+            v6: families
+                .v6
                 .then(|| Listener::bind(Ipv6Addr::LOCALHOST.into()))
                 .transpose()?,
         })
@@ -308,7 +310,7 @@ mod tests {
         let listener = crate::tproxy::create_listener("127.0.0.1:0".parse().unwrap()).unwrap();
         let primary = listener.local_addr().unwrap();
         let port = primary.port();
-        let private = Listeners::bind(primary, false).unwrap();
+        let private = Listeners::bind(Families::V4).unwrap();
         let private_port = private.ports().0.unwrap();
         let rules = format!(
             "add table inet test_admission\n\
@@ -379,15 +381,14 @@ mod tests {
         run_ip(&["addr", "add", "203.0.113.7/32", "dev", "lo"]).unwrap();
         run_ip(&["addr", "add", "2001:db8::7/128", "dev", "lo", "nodad"]).unwrap();
 
-        for primary in ["127.0.0.1:7893", "[::]:7893"] {
-            let primary: SocketAddr = primary.parse().unwrap();
-            let sockets = Listeners::bind(primary, false).unwrap();
+        for families in [Families::V4, Families::V6] {
+            let sockets = Listeners::bind(families).unwrap();
             let (v4, v6) = sockets.fds();
-            assert_eq!(v4.is_some(), primary.is_ipv4());
-            assert_eq!(v6.is_some(), primary.is_ipv6());
+            assert_eq!(v4.is_some(), families.v4);
+            assert_eq!(v6.is_some(), families.v6);
         }
         let primary: SocketAddr = "0.0.0.0:7893".parse().unwrap();
-        let sockets = Listeners::bind(primary, true).unwrap();
+        let sockets = Listeners::bind(Families::DUAL).unwrap();
         let (v4, v6) = sockets.ports();
         let (v4, v6) = (v4.unwrap(), v6.unwrap());
         // Require the bypass mark on both the SYN-ACK and the data reply.

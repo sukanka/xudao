@@ -64,7 +64,16 @@ internal object VpnProfiles {
             val dns = info.opt("dns") as? Boolean ?: return Validation(NativeErrorCode.INTERNAL)
             val routing = info.opt("routing") as? Boolean ?: return Validation(NativeErrorCode.INTERNAL)
             if (requireRouting && !routing) return Validation(NativeErrorCode.CONFIG)
+            if (dns && routes.excluded.isNotEmpty()) {
+                val pool = info.get("fakeIpRange")
+                if (pool !== JSONObject.NULL) {
+                    if (pool !is String) return Validation(NativeErrorCode.INTERNAL)
+                    if (!routes.captures(VpnRoutes.parseNetwork(pool))) return Validation(NativeErrorCode.CONFIG)
+                }
+            }
             Validation(code, root, dns, routes)
+        } catch (_: IllegalArgumentException) {
+            Validation(NativeErrorCode.INTERNAL)
         } catch (_: JSONException) {
             Validation(NativeErrorCode.INTERNAL)
         } catch (_: IOException) {
@@ -98,7 +107,10 @@ internal class NativeVpnEngine(private val privateDirectory: () -> File) : VpnEn
 
     override fun start(tunFd: Int): EngineStartResult {
         val root = validated?.root ?: return EngineStartResult.Failed(NativeErrorCode.error(NativeErrorCode.CONFIG))
-        val code = NativeBridge.start(id, root.path, File(root, profileName).path, tunFd, XudaoVpnService.DEFAULT_MTU, globalNodes)
+        val code = NativeBridge.start(
+            id, root.path, File(root, profileName).path, tunFd, XudaoVpnService.DEFAULT_MTU,
+            globalNodes = globalNodes, dnsEnabled = dnsEnabled,
+        )
         return if (code == NativeErrorCode.OK) EngineStartResult.Started
         else EngineStartResult.Failed(NativeErrorCode.error(code))
     }
