@@ -2392,3 +2392,153 @@ depends_on = ["XUD-725"]
 write_scopes = []
 acceptance = "Verify package identity and replay isolated LAN and geo controls without modifying the host."
 result = "The extracted x86_64 program passed 28/28 and 246/246 LAN checks. XUD-731 prepared the isolated geo fixture and XUD-730 passed all four cases. The last verified installation remains 0.2.19-1."
+
+[[tasks]]
+id = "XUD-782"
+title = "Compare Hysteria2 UDP session targets with the same Fake-IP admission"
+owner = "qa"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Hold the route and profile fixed in isolation and distinguish HTTP/3 transport from browser access."
+result = "XUD-761/778 reproduced domain failures on one route while both literal families returned HTTP/3 200. In one private build comparison the domain failed and one strict proxied lookup yielded HTTP/3 200. Fragmentation also changed. All four fresh browser runs ended at a challenge."
+
+[[tasks]]
+id = "XUD-796"
+title = "Review protected Hysteria2 UDP/443 target resolution on Linux"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-782"]
+write_scopes = []
+acceptance = "Verify DNS privacy, answer ownership and session stability after routing, then run the workspace and compatibility checks."
+result = "XUD-791/792 added protected resolution in 7ad8317 and d54b281. XUD-804/806 tightened answer validation and excluded prior IP-ASN lookups in eed68af and 912e13c. XUD-795 updated both guides in 72a0379. The combined 0707793 passed formatting, Clippy, 2,092 workspace tests and 21 corpus cases with 45 workspace tests ignored."
+
+[[tasks]]
+id = "XUD-800"
+title = "Verify dual-stack HTTP/3 and host TUN behavior"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-796"]
+write_scopes = []
+acceptance = "Exercise socket and hybrid TUN capture in isolated namespaces and run the ignored Android host TUN cases explicitly."
+result = "On 0707793 all 28 HTTP/3 exchanges returned 200 and all four host TUN cases passed. These exchanges used literals. XUD-793 separately checked Fake-IP session targets and DNS with a synthetic Hysteria2 peer."
+
+[[tasks]]
+id = "XUD-811"
+title = "Verify the portable Hysteria2 candidate"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-796"]
+write_scopes = []
+acceptance = "Check that the consolidated tests and Android warning fixes preserve the reviewed behavior before packaging."
+result = "XUD-808/809/810 produced 80dd0f8 with 2,087 Linux workspace passes, 45 ignored and 21 corpus passes. Table-driven tests account for five fewer test functions. XUD-803 passed host JNI checks and verified 16 KB alignment for all three Android API 34 ABIs. Device execution remains untested."
+
+[[tasks]]
+id = "XUD-798"
+title = "Compare HTTP/3 connectivity across two Hysteria2 routes"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-796"]
+write_scopes = []
+acceptance = "Compare the candidate with the installed build in isolation and check the existing UDP/443 block separately."
+result = "HTTP/3 succeeded in 7/7 candidate and 5/8 baseline attempts. The affected baseline route later recovered. The sample sizes differ and two exact-domain block controls were separate."
+
+[[tasks]]
+id = "XUD-829"
+title = "Compare anonymous browser responses on the same route"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-798"]
+write_scopes = []
+acceptance = "Repeat the XUD-817 public navigations with the candidate's exact UDP/443 block and with stock mihomo. Record the negotiated protocol and challenge status."
+result = "All three conditions returned HTTP/2 200 on the first path and a 403 challenge on the second. The challenge used HTTP/3 on the unblocked candidate and mihomo, and HTTP/2 on the blocked candidate. These were anonymous main-frame requests."
+
+[[tasks]]
+id = "XUD-799"
+title = "Qualify the private Arch package in isolation"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-811"]
+write_scopes = []
+acceptance = "Check the reviewed build and exercise the packaged service before installation."
+result = "The local 0.2.20-2 package built from 80dd0f8 passed a 120-cycle soak. The qualification run left the installed package unchanged."
+
+[[tasks]]
+id = "XUD-813"
+title = "Accept the Hysteria2 correction on local master"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-800", "XUD-829", "XUD-799"]
+write_scopes = []
+acceptance = "Review transport, browser, package and rollback evidence and keep private records outside product history."
+result = "XUD-818 passed 46/46 isolated recovery scenarios. The integrator merged 80dd0f8 into local master at c9a4f7a without publication or installation."
+
+[[tasks]]
+id = "XUD-833"
+title = "Verify DNS answer ownership and routing across reloads"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-813"]
+write_scopes = []
+acceptance = "Check the echoed question and terminal owner and keep the original routing snapshot for in-flight DNS retries."
+result = "The intermediate XUD-830/831 merge 5b49ab7 passed 735 DNS, core and API tests with 17 ignored, four Android DNS host tests and 479 independent lifetime scenarios."
+
+[[tasks]]
+id = "XUD-853"
+title = "Review architecture corrections by subsystem"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-833"]
+write_scopes = []
+acceptance = "Verify the repairs against the observed failures and isolate the combined product for platform testing."
+result = "5bc71bb covered transport and startup safeguards, d264aee covered socket and VPN lifetimes, and 44bb502 covered routing, provider recovery and stale UDP replies. All three passed focused tests and strict Clippy. XUD-856 updated twelve guide files at e7fd963 without changing code."
+
+[[tasks]]
+id = "XUD-866"
+title = "Rehearse recovery with the combined Arch package"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-853"]
+write_scopes = []
+acceptance = "Verify the exact replacement package, rollback media and failure handling in isolation."
+result = "XUD-864 built 0.2.20-3 from e7fd963 and XUD-874 verified a standalone archive checksum. All 63 isolated upgrade and recovery controls passed."
+
+[[tasks]]
+id = "XUD-877"
+title = "Verify the corrected dual-stack UDP forwarding fixture"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-853"]
+write_scopes = []
+acceptance = "Reproduce the extra local deliveries and verify actual veth ingress without changing production rules or weakening checks."
+result = "XUD-875/876 traced the extra fallback packets to synthetic LAN traffic taking loopback. The test-only 1e6e5ad passed five runs with IPv4 and IPv6 ingress confirmed. Of the 45 ignored workspace cases, 44 ran on e7fd963 and this one on the corrected fixture. Two kernel-only checks were additional."
+
+[[tasks]]
+id = "XUD-868"
+title = "Accept the combined product and private Arch package"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-866", "XUD-877"]
+write_scopes = []
+acceptance = "Verify the package source, test-only successor, platform results and recovery evidence before local integration."
+result = "The integrator verified 2,118 workspace passes and byte-identical daemon builds from e7fd963 and 1e6e5ad. Local merge 514d44d joined c9a4f7a and 1e6e5ad. The accepted 0.2.20-3 archive uses e7fd963."
+
+[[tasks]]
+id = "XUD-814"
+title = "Install the accepted local Arch package under rollback protection"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-868"]
+write_scopes = []
+acceptance = "Verify the running version, settings, selections, LAN access and dual-stack capture after one controlled restart."
+result = "The 0.2.19-1 to 0.2.20-3 upgrade completed at 04:02:35 UTC+8 on 2026-12-30 with one restart and no rollback. The API reported 0.2.20. Configuration, saved and live selections, pins, controller and LAN access, the domain UDP/443 block and dual-stack nftables and TCX state matched the baseline."
+
+[[tasks]]
+id = "XUD-870"
+title = "Independently verify service stability after the upgrade"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-814"]
+write_scopes = []
+acceptance = "Verify the package, daemon and rollback guard, observe at least five minutes of passive health and recheck routing and access."
+result = "All 11 samples from 04:04:54 to 04:09:54 UTC+8 passed over 300.129 seconds with zero automatic restarts. At 04:10:15 the integrator confirmed the accepted package and daemon, successful guard removal and unchanged settings, selections, LAN access, gateway, dual-stack capture and domain block."
