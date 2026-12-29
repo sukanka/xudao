@@ -814,7 +814,7 @@ impl Resolver {
     /// fake-pool addresses (including IPv4-mapped ones), loopback, unspecified,
     /// 0.0.0.0/8, shared 100.64.0.0/10, link-local, broadcast, multicast,
     /// private and ULA addresses.
-    pub fn protected_target_address(&self, address: IpAddr) -> Option<IpAddr> {
+    fn protected_target_address(&self, address: IpAddr) -> Option<IpAddr> {
         let address = address.to_canonical();
         if self.is_fake_ip(address) {
             return None;

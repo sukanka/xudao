@@ -16,10 +16,12 @@ use crate::model::{
 };
 use crate::native;
 use crate::provider_files::{
-    CACHE_PUBLICATION, DirectSeedFetcher, DirectSeedResponseFetcher, ObservedProviders,
-    PENDING_ROUTE, ProviderFiles, ProviderSeedFetcher, ProviderSeedResponseFetcher, SeedFetcher,
-    SelectionLoader, cache_conflicts_with_input, cache_target, publish_seeds,
+    CACHE_PUBLICATION, DirectSeedFetcher, ObservedProviders, PENDING_ROUTE, ProviderFiles,
+    ProviderSeedFetcher, SeedFetcher, SelectionLoader, cache_conflicts_with_input, cache_target,
+    publish_seeds,
 };
+#[cfg(target_os = "linux")]
+use crate::provider_files::{DirectSeedResponseFetcher, ProviderSeedResponseFetcher};
 use crate::provider_update::{ProviderInputs, ProviderSource};
 use crate::refresh::{ProviderCacheStatus, ProviderRefreshError, store_provider_cache};
 
