@@ -2829,6 +2829,24 @@ enum RoutePurpose {
     NestedApplication,
     Infrastructure,
     Preview,
+    NestedPreview,
+}
+
+impl RoutePurpose {
+    fn is_preview(self) -> bool {
+        matches!(self, Self::Preview | Self::NestedPreview)
+    }
+
+    fn below(self, group: &ProxyGroup) -> Self {
+        if group.kind == GroupKind::Select {
+            return self;
+        }
+        match self {
+            Self::Application => Self::NestedApplication,
+            Self::Preview => Self::NestedPreview,
+            purpose => purpose,
+        }
+    }
 }
 
 /// One automatic-group decision. `Secondary` carries the verified URL-test and
@@ -3310,7 +3328,9 @@ impl EngineState {
         }
         let name = global.as_deref().unwrap_or(name);
         if let Some(outbound) = self.find_outbound(name) {
-            self.activate_provider_node(outbound.0);
+            if !purpose.is_preview() {
+                self.activate_provider_node(outbound.0);
+            }
             return Some(outbound);
         }
         let (canonical, group) = self.find_group(name)?;
@@ -3329,31 +3349,28 @@ impl EngineState {
                     return None;
                 }
                 on_group(url_test);
-                self.activate_group(url_test);
-                self.activate_provider_node(leaf);
+                if !purpose.is_preview() {
+                    self.activate_group(url_test);
+                    self.activate_provider_node(leaf);
+                }
                 return Some((leaf, outbound));
             }
         };
         // A disabled selector rules out alignment for its entire path. Keep
         // ordinary application ranking and setup retries on the TCP route.
         let allow_udp_alignment = allow_udp_alignment && !group.disable_udp;
-        let (member, purpose) =
-            if purpose == RoutePurpose::Application && group.kind != GroupKind::Select {
-                let member = if allow_udp_alignment {
-                    self.udp_alternative(canonical, group, selected, depth + 1, &member)
-                        .unwrap_or(&member)
-                } else {
-                    &member
-                };
-                (member, RoutePurpose::NestedApplication)
-            } else {
-                (&member, purpose)
-            };
+        let next = purpose.below(group);
+        let member = if allow_udp_alignment && next != purpose {
+            self.udp_alternative(canonical, group, selected, depth + 1, &member)
+                .unwrap_or(&member)
+        } else {
+            &member
+        };
         self.walk_tcp(
             member,
             depth + 1,
             selected,
-            purpose,
+            next,
             allow_udp_alignment,
             on_group,
         )
@@ -3379,16 +3396,19 @@ impl EngineState {
         selected: &Selections,
     ) -> Option<MemberChoice<'a>> {
         let first = group.members.first()?;
-        self.activate_group(canonical);
+        if !purpose.is_preview() {
+            self.activate_group(canonical);
+        }
         if let Some(member) = self.live_preference(canonical, group, selected) {
             return Some(MemberChoice::Member(member.clone()));
         }
-        let health = self.group_health_view(canonical, group);
+        let health = HealthView {
+            activate_nested_groups: !purpose.is_preview(),
+            ..self.group_health_view(canonical, group)
+        };
         let backup = match purpose {
-            RoutePurpose::Application | RoutePurpose::NestedApplication | RoutePurpose::Preview => {
-                tcp::preferred(self, group, health, selected)
-            }
             RoutePurpose::Infrastructure => None,
+            _ => tcp::preferred(self, group, health, selected),
         };
         // Do not revisit the failed pin during ranking and wake its lazy children.
         let dead_pin = selected.preference(canonical, group);
@@ -3499,7 +3519,7 @@ impl EngineState {
                 } else {
                     alive
                 };
-                let advance = purpose != RoutePurpose::Preview;
+                let advance = !purpose.is_preview();
                 let index = self.balance_index(canonical, Rotation::Shared, advance);
                 members
                     .get(index % members.len())
@@ -4251,13 +4271,12 @@ impl EngineState {
     fn group_now(&self, name: &str) -> Option<String> {
         let selected = self.group_selection.load();
         let (canonical, group) = self.find_group(name)?;
+        self.activate_group(canonical);
         self.preview_choice(canonical, group, &selected)
             .map(MemberChoice::into_member)
     }
 
-    /// Control-API preview: the configured member spelling plus the public
-    /// health record of a resolved secondary leaf. Ordinary selections keep
-    /// the existing health-entry and group-delay fallback.
+    /// Configured member spelling and the public record of its selected leaf.
     fn group_preview(&self, name: &str) -> Option<(String, u32, Option<MemberHealth>)> {
         let selected = self.group_selection.load();
         self.group_preview_with_udp(name, &selected)
@@ -4271,52 +4290,39 @@ impl EngineState {
         name: &str,
         selected: &Selections,
     ) -> Option<(String, u32, Option<MemberHealth>, bool)> {
-        // An unknown name is not an empty group. Confirm the group first so a
-        // same-named outbound is never activated by the fallback.
         let (canonical, group) = self.find_group(name)?;
+        // Only the queried group gets a first-use notification. Following its
+        // selected path for metrics must not activate additional checks.
+        self.activate_group(canonical);
         let Some(choice) = self.preview_choice(canonical, group, selected) else {
             // An empty enabled LoadBalance follows only its own flag.
             let udp = !group.disable_udp && group.kind == GroupKind::LoadBalance;
-            return Some((
-                String::new(),
-                self.preview_fallback_delay(name, selected),
-                None,
-                udp,
-            ));
-        };
-        let (now, delay, health, member) = match &choice {
-            MemberChoice::Member(now) => {
-                let health = if now.is_empty() {
-                    None
-                } else {
-                    self.health_entry(now)
-                };
-                let delay = health
-                    .as_ref()
-                    .and_then(|entry| entry.delay)
-                    .unwrap_or_else(|| self.preview_fallback_delay(name, selected));
-                (now.clone(), delay, health, now.as_str())
-            }
-            MemberChoice::Secondary { member, leaf, .. } => {
-                let health = self.shared.health.get(leaf);
-                let delay = health.as_ref().and_then(|entry| entry.delay).unwrap_or(0);
-                ((*member).to_owned(), delay, health, *member)
-            }
+            return Some((String::new(), 0, None, udp));
         };
         // The root group owns its disable flag; LoadBalance reports only that
         // flag. Configured groups start at depth 1, synthetic GLOBAL at 0.
         let implicit_global =
             canonical.eq_ignore_ascii_case(GLOBAL) && !self.config.groups.contains_key(canonical);
         let root_depth = usize::from(!implicit_global);
+        let health = match &choice {
+            MemberChoice::Secondary { leaf, .. } => self.shared.health.get(leaf),
+            MemberChoice::Member(member) => self
+                .walk_tcp(
+                    member,
+                    root_depth,
+                    selected,
+                    RoutePurpose::Preview.below(group),
+                    !group.disable_udp,
+                    &mut |_| {},
+                )
+                .and_then(|(leaf, _)| self.shared.health.get(leaf)),
+        };
+        let delay = health.as_ref().and_then(|entry| entry.delay).unwrap_or(0);
+        let now = choice.into_member();
         let udp = !group.disable_udp
             && (group.kind == GroupKind::LoadBalance
-                || self.group_udp_at(member, selected, root_depth));
+                || self.group_udp_at(&now, selected, root_depth));
         Some((now, delay, health, udp))
-    }
-
-    fn preview_fallback_delay(&self, name: &str, selected: &Selections) -> u32 {
-        self.member_delay(name, 0, self.activate_health(name), selected)
-            .unwrap_or(0)
     }
 
     fn activate_health(&self, name: &str) -> HealthView<'_> {
@@ -4981,7 +4987,7 @@ impl Engine {
         self.current().group_now(name)
     }
 
-    /// Current preview with the public health record of a resolved secondary leaf.
+    /// Current preview with the public health record of the selected leaf.
     pub fn group_preview(&self, name: &str) -> Option<(String, u32, Option<MemberHealth>)> {
         self.current().group_preview(name)
     }

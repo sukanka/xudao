@@ -524,6 +524,8 @@ fn alignment_stops_at_a_udp_disabled_selector_only_on_that_path() {
     .unwrap();
     let state = engine.current();
     engine.select_group(GLOBAL, "outer").unwrap();
+    engine.health().record("a", Some(10));
+    engine.health().record("b", Some(30));
     let tcp = || state.resolve_flow_route(GLOBAL, None).unwrap();
     assert_eq!(tcp().outbound_name, "a");
     fail_two_sessions(&state, "auto");
@@ -533,12 +535,46 @@ fn alignment_stops_at_a_udp_disabled_selector_only_on_that_path() {
     assert_eq!(blocked.groups, [GLOBAL, "outer", "off", "inner", "auto"]);
     assert_eq!(blocked.outbound_name, "a");
     assert!(blocked.tcp.is_some());
+    let disabled = engine.proxy_view();
 
     engine.select_group("outer", "inner").unwrap();
     assert_eq!(route(&state, GLOBAL).outbound_name, "b");
     assert_eq!(tcp().outbound_name, "b");
+    let enabled = engine.proxy_view();
     engine.select_group("auto", "a").unwrap();
     assert_eq!(tcp().outbound_name, "a");
+    for (view, expected) in [(disabled, 10), (enabled, 30), (engine.proxy_view(), 10)] {
+        let (now, delay, health) = view.group_preview(GLOBAL).unwrap();
+        assert_eq!(now, "outer");
+        assert_eq!(delay, expected);
+        assert_eq!(health.unwrap().delay, Some(expected));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn preview_reports_the_verified_secondary_leaf_through_a_selector() {
+    let engine = Engine::new(config(
+        "  - {name: auto, type: fallback, proxies: [pick, Fast]}
+  - {name: pick, type: select, proxies: [a, b]}
+  - {name: Fast, type: url-test, proxies: [b, hy]}
+  - {name: outer, type: select, proxies: [auto]}",
+    ))
+    .unwrap();
+    engine.select_group("Fast", "hy").unwrap();
+    engine.health().record("a", None);
+    engine.health().record("b", Some(5));
+    engine.health().record("hy", Some(40));
+    let state = engine.current();
+    let tcp = state.resolve_flow_route("outer", None).unwrap();
+    assert_eq!(tcp.groups, ["outer", "auto", "Fast"]);
+    assert_eq!(tcp.outbound_name, "hy");
+    for (group, member) in [("auto", "Fast"), ("outer", "auto")] {
+        let (now, delay, health) = engine.group_preview(group).unwrap();
+        assert_eq!(now, member);
+        assert_eq!(delay, 40);
+        assert_eq!(health.unwrap().history.back().unwrap().delay, Some(40));
+    }
 }
 
 #[test]
