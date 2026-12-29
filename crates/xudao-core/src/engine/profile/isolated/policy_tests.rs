@@ -49,6 +49,17 @@ async fn offline(base: &Path, policy: &str) -> PreparedConfig {
     prepare_config_offline(path, base.into()).await.unwrap()
 }
 
+async fn offline_profile(base: &Path, policy: &str, profile: &str) -> PreparedConfig {
+    fs::write(base.join("profile.yaml"), profile).unwrap();
+    let path = base.join("config.toml");
+    fs::write(
+        &path,
+        format!("version = 1\ninclude = 'profile.yaml'\n[policy.Work]\n{policy}"),
+    )
+    .unwrap();
+    prepare_config_offline(path, base.into()).await.unwrap()
+}
+
 fn work(prepared: &mut PreparedConfig) -> &mut PathPolicy {
     prepared.loaded.config.policies.get_mut("Work").unwrap()
 }
@@ -197,6 +208,56 @@ async fn filtering_cannot_mask_forbidden_or_unsupported_paths() {
     }
     let prepared = offline(dir.path(), "allowed_paths = ['Tokyo', 'Disabled']").await;
     rejects(freeze(&prepared, "work"), "[exec-proxy-udp]");
+}
+
+#[tokio::test]
+async fn reached_disabled_udp_groups_fail_before_freezing_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ProfileStore::new(dir.path());
+    let profile = r#"
+mixed-port: 7890
+mode: direct
+max-tcp-connections: 2
+profile: {store-selected: true}
+proxies:
+  - {name: Tokyo, type: socks5, server: 127.0.0.1, port: 1080}
+  - {name: Osaka, type: socks5, server: 127.0.0.1, port: 1081}
+proxy-groups:
+  - {name: OffGroup, type: select, proxies: [Tokyo], disable-udp: true}
+  - {name: NestedOff, type: select, proxies: [OffGroup, Tokyo], default-selected: OffGroup}
+  - {name: Outer, type: select, proxies: [NestedOff, Tokyo], default-selected: Tokyo}
+  - {name: AutoMix, type: fallback, proxies: [NestedOff, Tokyo]}
+dns: {nameserver: [192.0.2.53]}
+rules: ['MATCH,DIRECT']
+"#;
+    let mut prepared = offline_profile(dir.path(), "allowed_paths = ['Tokyo']", profile).await;
+
+    // Explicit exec follows only its selected path: a reached disabled group
+    // fails, while an unselected disabled branch does not.
+    rejects(
+        store.build_isolated(&prepared, "NestedOff", None),
+        "[exec-proxy-udp]",
+    );
+    rejects(
+        store.build_isolated(&prepared, "OffGroup", None),
+        "[exec-proxy-udp]",
+    );
+    store
+        .build_isolated(&prepared, "outer", None)
+        .expect("unselected disabled branch must not break exec");
+
+    // Policy expansion reaches the disabled group through both the select and
+    // automatic forms, before dedup/region/cost filtering can discard it.
+    for allowed in [["NestedOff"], ["AutoMix"], ["OffGroup"]] {
+        work(&mut prepared).allowed_paths = allowed.iter().map(|name| (*name).into()).collect();
+        rejects(freeze(&prepared, "work"), "[exec-proxy-udp]");
+    }
+
+    // An enabled duplicate leaf remains admitted once after first-seen dedup,
+    // and an unrelated disabled-free branch stays usable.
+    work(&mut prepared).allowed_paths = vec!["OUTER".into(), "tokyo".into()];
+    let frozen = freeze(&prepared, "work").expect("enabled policy");
+    assert_eq!(frozen.candidates, [("Tokyo".into(), 0)]);
 }
 
 #[tokio::test]
