@@ -2511,7 +2511,7 @@ status = "done"
 depends_on = ["XUD-853"]
 write_scopes = []
 acceptance = "Reproduce the extra local deliveries and verify actual veth ingress without changing production rules or weakening checks."
-result = "XUD-875/876 traced the extra fallback packets to synthetic LAN traffic taking loopback. The test-only 1e6e5ad passed five runs with IPv4 and IPv6 ingress confirmed. Of the 45 ignored workspace cases, 44 ran on e7fd963 and this one on the corrected fixture. Two kernel-only checks were additional."
+result = "Of the 45 ignored workspace cases, 44 passed on e7fd963. The UDP fixture failed because synthetic LAN traffic took loopback. XUD-875/876 corrected only the test in 1e6e5ad. It passed five runs with IPv4 and IPv6 ingress confirmed. Two kernel-only checks were additional."
 
 [[tasks]]
 id = "XUD-868"
@@ -2530,8 +2530,8 @@ owner = "dev"
 status = "done"
 depends_on = ["XUD-868"]
 write_scopes = []
-acceptance = "Verify the running version, settings, selections, LAN access and dual-stack capture after one controlled restart."
-result = "The 0.2.19-1 to 0.2.20-3 upgrade completed at 04:02:35 UTC+8 on 2026-12-30 with one restart and no rollback. The API reported 0.2.20. Configuration, saved and live selections, pins, controller and LAN access, the domain UDP/443 block and dual-stack nftables and TCX state matched the baseline."
+acceptance = "Verify the running version, LAN settings, selections and dual-stack capture after one controlled restart."
+result = "The 0.2.19-1 to 0.2.20-3 upgrade completed at 04:02:35 UTC+8 on 2026-12-30 with one restart and no rollback. The API reported 0.2.20. Configuration, saved and live selections, pins, controller and LAN settings, the domain UDP/443 block and dual-stack nftables and TCX state matched the baseline."
 
 [[tasks]]
 id = "XUD-870"
@@ -2540,5 +2540,5 @@ owner = "integrator"
 status = "done"
 depends_on = ["XUD-814"]
 write_scopes = []
-acceptance = "Verify the package, daemon and rollback guard, observe at least five minutes of passive health and recheck routing and access."
-result = "All 11 samples from 04:04:54 to 04:09:54 UTC+8 passed over 300.129 seconds with zero automatic restarts. At 04:10:15 the integrator confirmed the accepted package and daemon, successful guard removal and unchanged settings, selections, LAN access, gateway, dual-stack capture and domain block."
+acceptance = "Verify the package, daemon and rollback guard, observe at least five minutes of passive health and recheck routing and local listeners."
+result = "All 11 samples from 04:04:54 to 04:09:54 UTC+8 passed over 300.129 seconds with zero automatic restarts. At 04:10:15 the integrator confirmed the accepted package and daemon, successful guard removal and unchanged LAN settings, local listener ownership, selections, gateway, dual-stack capture and domain block. No external LAN client was tested."

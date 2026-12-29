@@ -5,14 +5,16 @@
 XUD-868 accepted the combined product on local `master` at `514d44d` and the
 private Arch package `0.2.20-3` built from `e7fd963`. Its successor `1e6e5ad`
 changed only a test. The public release remains `v0.2.20` (`a1d95c5`). Keep
-these records private. IDs through XUD-879 are reserved. XUD-873 still needs
-to review the private records and clean up this round's temporary resources.
+these records private. IDs through XUD-879 are reserved. XUD-873 covers final
+review of the private records and cleanup of this round's temporary resources.
+That work was in progress at handoff.
 
 XUD-814 upgraded `0.2.19-1` to `0.2.20-3` at 04:02:35 with one controlled
-restart and no rollback. XUD-870 saw zero automatic restarts over five minutes
-and confirmed LAN access, selections, pins, the existing UDP/443 block and
-dual-stack capture at 04:10:15. XUD-879 received HTTP/2 200 on the normal TCP
-route once before and once after the upgrade. The active proxy was unknown.
+restart and no rollback. XUD-870 saw zero automatic restarts over five minutes.
+At 04:10:15 the integrator confirmed unchanged LAN settings, local listener
+ownership, gateway, selections, pins, the UDP/443 block and dual-stack capture.
+No external LAN client was tested. XUD-879 received HTTP/2 200 on the normal
+TCP route once before and once after the upgrade. The active proxy was unknown.
 
 XUD-853/856 combined the architecture corrections and guides at `e7fd963`
 (tree `78e8bf1`). XUD-869 passed seven checks in total across Rust 1.88
