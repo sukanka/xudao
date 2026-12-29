@@ -86,6 +86,8 @@ Linux 快照还包含 `udpQueues`，显示透明 UDP 队列的字节上限、预
 `{"type":"info","payload":"..."}` 格式的 tracing 日志。每个控制器的 `/traffic` 和 `/logs`
 各有 8 个 WebSocket 名额，`/connections` 与 `/memory` 共用另外 8 个。超额升级请求返回
 HTTP 429。写入超时 5 秒后断开连接。
+四个端点即使在空闲时也会用携带相同载荷的 Pong 响应 Ping。收到有效的 Close 帧后，
+控制器会先回复 Close 再断开连接。
 
 `GET /proxies/<name>/delay?url=...` 会通过当前选中路由执行一次按需 HTTP(S)
 探测，记录成功结果并返回 `{"delay":<毫秒>}`，失败则返回 504。
@@ -97,8 +99,13 @@ HTTP 429。写入超时 5 秒后断开连接。
 `expected=*` 或 `expected=` 接受任意状态码，省略 `expected` 时接受任意 2xx 状态码。
 无效的 `timeout` 或 `expected` 值以及超过 8 KiB 的原始查询字符串返回 400。
 
-`GET /providers/proxies/<name>/healthcheck` 使用 provider 的健康检查 URL（未设置
-时使用默认健康 URL）按需探测 provider 中的每个节点，探测结束后返回 204。
+`GET /providers/proxies/<name>/healthcheck` 共用上述 16 个探测名额，按 provider 的健康检查
+URL 和 `expected-status` 探测各个节点。未配置时使用默认健康检查 URL，接受任意 2xx 状态码。
+每个节点的 `timeout` 从获得名额时开始计算。HTTP 204 表示本批探测已结束，部分节点仍可能探测失败。
+
+同一次仪表盘延迟探测或健康检查沿用请求开始时的组成员和手动选择，排队期间也保持不变。
+只有成功的探测才更新历史记录。旧配置失效后才返回的结果不会写入新配置的历史记录。
+
 启用健康检查的 provider 还会按自己的周期检查所有节点。启用 `lazy` 时，首次使用会启动该周期。
 向 `/providers/proxies/<name>` 或 `/providers/rules/<name>` 发送 PUT 会等待指定提供者更新，
 成功后返回 204。[单个提供者热更新](provider-live-updates.md)
@@ -160,7 +167,8 @@ external-controller-cors:
 **CORS 不能替代认证。** 未设置密钥时，`"*"` 允许任意有效来源，即使控制器仅监听回环地址也一样。
 
 `GET /dns/query?name=example.org&type=A` 通过当前解析器的上游策略和缓存查询真实 DNS
-记录。类型助记符区分大小写，默认 `A`。省略名称或传空名称会查询根域 `.`。域名使用 ASCII，
+记录。重载时，进行中的查询仍使用原解析器及其路由。类型助记符区分大小写，默认 `A`。
+省略名称或传空名称会查询根域 `.`。域名使用 ASCII，
 每个标签至多 63 字节，去掉末尾点后总长至多 253 字节，原始查询串上限为 1 KiB。
 应答包含数值型 `Status`、`Question` 及 `TC`、`RD`、`RA`、`AD`、`CD` 标志。
 有记录时返回 `Answer`、`Authority` 或 `Additional`。`NXDOMAIN` 对应 HTTP 200 和
