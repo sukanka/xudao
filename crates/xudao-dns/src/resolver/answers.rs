@@ -22,7 +22,7 @@ pub(super) fn address_question(request: &Message) -> Option<&Query> {
 
 /// Result of walking the alias chain from the echoed question to its owner.
 pub(super) enum TerminalAnswer<'a> {
-    Address { owner: &'a Name, ttl: u32 },
+    Address(&'a Name, u32),
     NoData,
     Invalid,
 }
@@ -67,7 +67,7 @@ pub(super) fn terminal_answer<'a>(
                 }
                 owner = next;
             }
-            None if has_address => return TerminalAnswer::Address { owner, ttl },
+            None if has_address => return TerminalAnswer::Address(owner, ttl),
             None => return TerminalAnswer::NoData,
         }
     }
@@ -85,7 +85,7 @@ pub(super) fn terminal_owner<'a>(
     alias: Option<&'a Name>,
 ) -> Option<(&'a Name, u32)> {
     match terminal_answer(question, answers, alias) {
-        TerminalAnswer::Address { owner, ttl } if ttl != 0 => Some((owner, ttl)),
+        TerminalAnswer::Address(owner, ttl) if ttl != 0 => Some((owner, ttl)),
         _ => None,
     }
 }
@@ -149,7 +149,7 @@ pub(super) fn terminal_addresses(
         ));
     }
     match terminal_answer(echo.name(), &response.answers, None) {
-        TerminalAnswer::Address { owner, .. } => Ok(response
+        TerminalAnswer::Address(owner, _ttl) => Ok(response
             .answers
             .iter()
             .filter(|record| record.dns_class == DNSClass::IN && record.name.eq_ignore_root(owner))
