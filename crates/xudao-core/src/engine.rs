@@ -3189,9 +3189,10 @@ impl EngineState {
     #[cfg(target_os = "linux")]
     pub(crate) fn stage_geo_refresh(
         &self,
-        pending: Option<(GeoDatabase, &GeoFetcher<'_>)>,
+        db: Option<GeoDatabase>,
+        fetch: &GeoFetcher<'_>,
     ) -> Result<Option<(PreparedGeoUpdate, Arc<Self>)>, CoreError> {
-        let prepared = if let Some((db, fetch)) = pending {
+        let prepared = if let Some(db) = db {
             self.config
                 .prepare_pending_geo(&self.rules_for_update(), db, fetch)?
         } else {
@@ -3201,10 +3202,15 @@ impl EngineState {
             }) {
                 return Ok(None);
             }
-            crate::with_geo_fetcher(Some(self), |fetch| {
+            if self.config.geo_update_follow_mode {
                 self.config
-                    .prepare_geo_refresh(&self.rules_for_update(), fetch)
-            })?
+                    .prepare_geo_refresh(&self.rules_for_update(), fetch)?
+            } else {
+                crate::with_geo_fetcher(Some(self), |fetch| {
+                    self.config
+                        .prepare_geo_refresh(&self.rules_for_update(), fetch)
+                })?
+            }
         };
         let Some(mut prepared) = prepared else {
             return Ok(None);

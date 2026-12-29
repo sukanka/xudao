@@ -150,7 +150,7 @@ xudao exec --netns NAME -- PROGRAM ARGS...
 ```
 
 `-f` 指定 TOML 或 mihomo YAML 配置。`-d` 与 `check`、`run` 一样设置数据目录。
-`--proxy` 固定一个出口，行为与之前一致。它指定代理或 `select` 分组。启用
+`--proxy` 通过指定代理或 `select` 分组固定一个出口。启用
 `profile.store-selected` 时，嵌套的 `select` 分组使用已保存的选择，否则使用默认或
 第一个成员。`--policy` 使用原生 TOML `[policy.NAME]` 表启用受约束的选择。它不能与
 `--proxy` 同时使用。守护进程路由和 mihomo YAML 的行为保持不变。
@@ -237,8 +237,9 @@ OverlayFS 支持，主机 `/etc` 存在子挂载时改用绑定挂载。私有 `
   隔离环境中的 TCP 和 UDP，并具有字面量 IP 和非零端口。成员缺失、选择过期、出现环、
   超出限制、约束无效或没有符合条件的节点时不会启动。启动期间不会解析代理主机名，也不会
   刷新快照。
-- 节点上显式设置 `udp: false` 或 `udp=false` 会使其无法用于隔离启动。即使代理组选择了
-  该节点，`--proxy` 和 `--policy` 也会拒绝这条路径。
+- `exec` 和 `netns create` 拒绝设有 `udp: false` 或 `udp=false` 的节点。若 `--proxy` 选中路径上的
+  `select` 组或 `--policy` 遍历到的任何组设有 `disable-udp: true`，启动失败并报 `[exec-proxy-udp]`。
+  `select` 未选中的分支不会触发此检查。
 - 在两种隔离模式中，`xudao netns create` 都会被拒绝。
 - 运行期间没有 provider 下载、守护进程设置、健康检查或规则切换。配置中的 `mode`
   和 `rules` 不生效。

@@ -88,6 +88,8 @@ struct MihomoConfig {
     #[serde(default, deserialize_with = "crate::present")]
     adaptive_quic: Option<bool>,
     #[serde(default, deserialize_with = "crate::present")]
+    geo_update_follow_mode: Option<bool>,
+    #[serde(default, deserialize_with = "crate::present")]
     max_tcp_connections: Option<usize>,
     #[serde(default)]
     find_process_mode: Option<String>,
@@ -622,6 +624,9 @@ impl MihomoConfig {
         self.max_tcp_connections = general.max_tcp_connections.or(self.max_tcp_connections);
         // An explicit native `false` must override an inherited YAML `true` (ADR 0047).
         self.adaptive_quic = general.adaptive_quic.or(self.adaptive_quic);
+        self.geo_update_follow_mode = general
+            .geo_update_follow_mode
+            .or(self.geo_update_follow_mode);
         self.interface_name = general.interface_name.take().or(self.interface_name.take());
         if let Some(value) = general.find_process_mode.take() {
             native::parse_find_process_mode(&value)?;
@@ -1205,6 +1210,7 @@ pub(crate) fn parse_with_files(
         unified_delay: raw.unified_delay,
         tcp_concurrent: raw.tcp_concurrent,
         adaptive_quic: raw.adaptive_quic.unwrap_or(false),
+        geo_update_follow_mode: raw.geo_update_follow_mode.unwrap_or(false),
         max_tcp_connections: raw.max_tcp_connections,
         find_process_mode,
         keep_alive_idle_secs: raw.keep_alive_idle,

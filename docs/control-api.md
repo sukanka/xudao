@@ -121,8 +121,7 @@ Linux and Android. A WebSocket upgrade sends the first sample immediately and
 then one sample per second. The controller shares process RSS samples between
 `/memory` and `/connections`. When a controller secret is configured, dashboards
 can pass it as a URL-encoded `token` on WebSocket upgrades. HTTP requests use
-`Authorization: Bearer <secret>`. With a secretless controller, cross-origin
-browser WebSockets for these two endpoints require an allowed origin.
+`Authorization: Bearer <secret>`.
 
 In `global` mode, new flows use the target shown by `GET /proxies/GLOBAL`.
 A configured `GLOBAL` group or outbound keeps its own policy. Otherwise xudao
@@ -169,8 +168,22 @@ When configured, allowed origins receive `Access-Control-Allow-Origin` and
 `Vary: Origin`, and preflight requests are answered without a secret because
 browsers do not attach `Authorization` to preflight. CORS is disabled when the
 block is absent, and native TOML does not expose it yet. The API never sets
-`Access-Control-Allow-Credentials`. A wildcard origin on a loopback API without
-a secret lets any web page read the API; prefer an explicit origin list.
+`Access-Control-Allow-Credentials`.
+
+Without a controller secret, xudao checks browser origins before upgrading
+`/connections`, `/memory`, `/traffic` or `/logs`, changing modes or selections,
+flushing caches, refreshing providers, closing connections, running proxy or
+group delay probes, checking provider health or serving `/dns/query`.
+Cross-origin requests must match `allow-origins`. List custom app origins
+explicitly. For a same-origin HTTPS dashboard behind a reverse proxy, preserve
+`Host` and `Sec-Fetch-Site: same-origin` or list its origin. Disallowed origins
+and `cross-site` or `same-site` requests missing `Origin` receive `403 Forbidden`
+before the operation runs. Authenticated requests, clients sending neither
+`Origin` nor `Sec-Fetch-Site`, and ordinary HTTP snapshots are unaffected.
+
+**CORS cannot replace authentication.** Set a strong secret and allow only
+trusted dashboard origins. On a controller without a secret, `*` allows
+arbitrary web origins even on loopback.
 
 `GET /dns/query?name=example.org&type=A` returns real DNS records from the
 current resolver, including its nameserver policy and cache. `type` defaults

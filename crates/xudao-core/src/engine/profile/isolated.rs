@@ -123,6 +123,9 @@ fn selected_proxy<'a>(
             ));
         }
         validate_snapshot(prepared)?;
+        if group.disable_udp {
+            return Err(udp_required());
+        }
         member = selected_member(prepared, name, group)?;
     }
     Err(group_depth())

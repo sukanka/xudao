@@ -6,7 +6,7 @@ use xudao_config::{Config, GroupKind, Outbound, PathObjective, PathPolicy, Prepa
 
 use super::{
     CoreError, Isolated, MAX_GROUP_DEPTH, SharedState, group_depth, missing_proxy, named,
-    selected_member, validate_endpoint, validate_snapshot,
+    selected_member, udp_required, validate_endpoint, validate_snapshot,
 };
 use crate::engine::{profile::MAX_NAME_BYTES, quality};
 
@@ -48,6 +48,9 @@ impl<'a> Expansion<'a> {
         }
         if group.members.is_empty() {
             return Err(missing_proxy());
+        }
+        if group.disable_udp {
+            return Err(udp_required());
         }
         self.stack.push(name);
         match group.kind {

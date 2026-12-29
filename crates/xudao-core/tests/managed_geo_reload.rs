@@ -592,3 +592,120 @@ async fn scheduled_geosite_refresh_updates_live_matchers_and_keeps_last_good_bun
     .await
     .expect("managed GeoSite lifecycle deadline");
 }
+
+fn follow_profile(origin: SocketAddr, follow: bool, reject_origin: bool) -> String {
+    let flag = if follow {
+        "geo-update-follow-mode: true\n"
+    } else {
+        ""
+    };
+    let rules = if reject_origin {
+        "rules:\n  - 'IP-CIDR,127.0.0.1/32,REJECT'\n  - 'RULE-SET,local,REJECT'\n  - 'MATCH,DIRECT'\n"
+    } else {
+        "rules:\n  - 'RULE-SET,local,REJECT'\n  - 'MATCH,DIRECT'\n"
+    };
+    profile(origin)
+        .replace("mode: rule\n", &format!("mode: rule\n{flag}"))
+        .replace(
+            "rules: ['RULE-SET,local,REJECT', 'MATCH,DIRECT']",
+            rules.trim_end(),
+        )
+}
+
+async fn seed_scheduled(
+    path: &Path,
+    provider: &Path,
+    bundle: &Path,
+    origin: &TcpListener,
+    body: &[u8],
+) -> Vec<u8> {
+    fs::write(provider, PROVIDER).expect("write local rule provider");
+    let (prepared, ()) = tokio::join!(prepare(path), serve_geosite(origin, GEOSITE, body));
+    prepared
+        .expect("prepare initial GeoSite")
+        .publish()
+        .expect("seed accepted cache");
+    age_geosite_v1(bundle);
+    fs::read(bundle).expect("read accepted bundle")
+}
+
+#[tokio::test]
+async fn scheduled_refresh_opt_in_routing_and_direct_default() {
+    timeout(Duration::from_secs(20), async {
+        // Opt-in: the active rule rejects the origin, so the refresh must fail
+        // without any direct attempt and retain the accepted generation.
+        let data = tempfile::tempdir().expect("opt-in data");
+        let path = data.path().join("profile.yaml");
+        let provider = data.path().join("rules.txt");
+        let bundle = data.path().join(BUNDLE);
+        let origin = TcpListener::bind(LOOPBACK).await.expect("bind origin");
+        let address = origin.local_addr().expect("origin address");
+        fs::write(&path, follow_profile(address, true, true)).expect("write opt-in profile");
+        let retained = seed_scheduled(&path, &provider, &bundle, &origin, &geosite(FIRST)).await;
+        let engine = build_engine(prepare_cached(&path, &origin).await);
+        let server = Arc::clone(&engine).start().await.expect("start opt-in");
+        assert_generation(&server, FIRST, ROTATED).await;
+        assert!(
+            timeout(Duration::from_millis(900), origin.accept())
+                .await
+                .is_err(),
+            "opt-in scheduled refresh must not reach a rejected direct origin"
+        );
+        assert_generation(&server, FIRST, ROTATED).await;
+        assert_eq!(
+            fs::read(&bundle).expect("retained bundle"),
+            retained,
+            "rejected origin must retain the accepted cache"
+        );
+        server.shutdown();
+
+        // Opt-in success: allowed origin refreshes through the routed fetcher.
+        let data = tempfile::tempdir().expect("opt-in success data");
+        let path = data.path().join("profile.yaml");
+        let provider = data.path().join("rules.txt");
+        let bundle = data.path().join(BUNDLE);
+        let origin = TcpListener::bind(LOOPBACK).await.expect("bind origin");
+        let address = origin.local_addr().expect("origin address");
+        fs::write(&path, follow_profile(address, true, false)).expect("write profile");
+        seed_scheduled(&path, &provider, &bundle, &origin, &geosite(FIRST)).await;
+        let engine = build_engine(prepare_cached(&path, &origin).await);
+        let server = Arc::clone(&engine)
+            .start()
+            .await
+            .expect("start opt-in success");
+        assert_generation(&server, FIRST, ROTATED).await;
+        serve_geosite(&origin, GEOSITE, &geosite(ROTATED)).await;
+        timeout(WAIT, async {
+            while !routes_to_reject(&server.engine(), ROTATED) {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("opt-in scheduled refresh uses the routed origin");
+        server.shutdown();
+
+        // Default: the direct scheduled path ignores the same REJECT rule.
+        let data = tempfile::tempdir().expect("default data");
+        let path = data.path().join("profile.yaml");
+        let provider = data.path().join("rules.txt");
+        let bundle = data.path().join(BUNDLE);
+        let origin = TcpListener::bind(LOOPBACK).await.expect("bind origin");
+        let address = origin.local_addr().expect("origin address");
+        fs::write(&path, follow_profile(address, false, true)).expect("write default profile");
+        seed_scheduled(&path, &provider, &bundle, &origin, &geosite(FIRST)).await;
+        let engine = build_engine(prepare_cached(&path, &origin).await);
+        let server = Arc::clone(&engine).start().await.expect("start default");
+        assert_generation(&server, FIRST, ROTATED).await;
+        serve_geosite(&origin, GEOSITE, &geosite(ROTATED)).await;
+        timeout(WAIT, async {
+            while !routes_to_reject(&server.engine(), ROTATED) {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("default scheduled refresh uses the direct origin");
+        server.shutdown();
+    })
+    .await
+    .expect("scheduled refresh routing test");
+}

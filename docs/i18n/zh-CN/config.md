@@ -223,6 +223,10 @@ ASCII 大小写。自动分组按配置顺序展开为候选列表。`select` �
 选择过期、出现环或超出限制时不会启动。展开后的每个叶子节点都必须支持隔离环境中的 TCP
 和 UDP，并具有可拨号的字面量 IP 和非零端口。启动期间不会解析代理主机名，也不会刷新快照。
 
+`--proxy` 和 `--policy` 选中的路径上若有 `select` 组设置了 `disable-udp: true`，启动失败并报
+`[exec-proxy-udp]`。策略展开还会在区域和费用过滤前检查自动组的所有分支。只要其中有组禁用
+UDP，即使其他分支可用，也会中止启动。
+
 遍历最多 16 层嵌套分组和 4096 次访问。启动时在应用约束后冻结一个候选池，最多包含 64
 个符合条件的代理。每条新的 TCP 或 UDP 流从该池中选择一个叶子节点，选择过程不会重新展开
 分组或重新应用约束。
@@ -701,8 +705,14 @@ mihomo YAML 的 HTTP 提供者须配置有效 URL。省略 `path` 或设为 `""`
 Linux 上的 mihomo YAML 可配置 GeoIP 和 GeoSite 的托管来源。打包服务将托管缓存保存在
 `/var/lib/xudao/.xudao-geo/`。**开启 `dns.strict` 后**，`run`、`check` 和 SIGHUP 都要求事先备好
 所需托管数据库的本地文件或来源 URL 匹配的缓存，包括仅 DNS 使用的 GeoSite。缺失时加载失败
-（`[dns-strict-geo]`），不会尝试下载或推迟到启动后再试。定时更新仍使用 HTTP(S) 直连；严格模式下，
-定时下载和运行时 `DIRECT` 重试都通过当前引擎解析源站及重定向目标域名，不回退到系统 DNS。
+（`[dns-strict-geo]`），不会尝试下载或推迟到启动后再试。严格模式下，运行时 `DIRECT` 下载
+通过当前引擎解析源站及重定向目标域名，不回退到系统 DNS。
+
+Linux 定时更新默认直连。若要按当前模式选路，可在 YAML 顶层设置 xudao 扩展
+`geo-update-follow-mode: true`，或在引用该 YAML 的 TOML 文件中为 `[general]` 设置
+`geo_update_follow_mode = true`。TOML 显式设置的 `false` 可覆盖 YAML 的 `true`。
+重定向沿用已选出站。遇到 `REJECT`、无匹配路由或代理失败时不会改用直连。此开关不影响
+冷启动下载、`check`、SIGHUP 或待获取数据库的重试。
 
 **未开启严格 DNS 时**，冷启动、在线 `check` 和 SIGHUP 可直连下载缺失的数据库，直连下载使用系统 DNS。
 冷启动时，每个缺失数据库的直连尝试最多 5 秒，超时、连接失败或服务器返回错误状态时，xudao 会先启动，
@@ -1269,8 +1279,10 @@ Linux 上的 HTTP 和 WebSocket 快照还通过顶层对象 `udpQueues` 报告[�
 普通 HTTP 快照不占用名额。如果设置了控制器密钥，浏览器可在
 `/connections`、`/memory`、`/traffic` 和 `/logs` 的 WebSocket 升级请求中发送 URL 编码的
 `token`。非空 `token` 优先于 Authorization 请求头。普通 HTTP 请求使用
-`Authorization: Bearer <secret>`。控制器未设置密钥时，两个快照 WebSocket 的跨源浏览器请求
-须匹配控制器的 CORS 允许列表，否则返回 403。 [English](../../config.md#58-control-api-compatibility)
+`Authorization: Bearer <secret>`。控制器未设置密钥时，[浏览器来源检查](control-api.md)覆盖这四个
+WebSocket 升级、提供者刷新、断开连接、延迟和健康探测、`/dns/query`、缓存清理及路由变更。
+若跨源请求的来源不在 CORS 允许列表中，执行操作前即返回 403。CORS 不能替代认证。
+[English](../../config.md#58-control-api-compatibility)
 
 # eBPF 快速路径
 

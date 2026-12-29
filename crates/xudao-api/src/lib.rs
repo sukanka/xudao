@@ -313,30 +313,177 @@ fn authorize_flush(state: &ApiState, headers: &HeaderMap) -> Result<(), StatusCo
 }
 
 fn authorize_browser_origin(state: &ApiState, headers: &HeaderMap) -> Result<(), StatusCode> {
-    if state.secret.is_none()
-        && let Some(origin) = headers.get(ORIGIN)
+    // A valid bearer secret authenticates the caller without browser metadata.
+    if state.secret.is_some() {
+        return Ok(());
+    }
+    let mut origins = headers.get_all(ORIGIN).iter();
+    let origin = origins.next();
+    if origins.next().is_some() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let mut sites = headers.get_all("sec-fetch-site").iter();
+    let site = sites.next();
+    if sites.next().is_some() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let site = site
+        .map(|value| value.to_str().map_err(|_| StatusCode::FORBIDDEN))
+        .transpose()?;
+    if let Some(site) = site
+        && !matches!(
+            site.to_ascii_lowercase().as_str(),
+            "same-origin" | "same-site" | "cross-site" | "none"
+        )
     {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if let Some(origin) = origin {
         let origin = origin.to_str().map_err(|_| StatusCode::FORBIDDEN)?;
-        let host = headers.get(HOST).and_then(|host| host.to_str().ok());
-        let same_origin = headers
-            .get("sec-fetch-site")
-            .is_some_and(|site| site == "same-origin")
-            || origin
-                .strip_prefix("http://")
-                .zip(host)
-                .is_some_and(|(authority, host)| authority.eq_ignore_ascii_case(host));
-        if !same_origin
-            && !state
-                .engine
-                .config()
-                .external_controller_cors
-                .as_ref()
-                .is_some_and(|cors| allowed_cors_origin(cors, origin).is_some())
-        {
+        if origin.trim().is_empty() {
             return Err(StatusCode::FORBIDDEN);
         }
+        // An origin is a serialized scheme and authority only. Wildcard CORS
+        // must not turn a malformed authority into an accepted origin.
+        let Some((scheme, authority)) = strict_origin(origin) else {
+            return Err(StatusCode::FORBIDDEN);
+        };
+        // Implicit same-authority matching needs one unambiguous Host header.
+        // Explicit CORS entries do not depend on it and keep precedence.
+        let mut hosts = headers.get_all(HOST).iter();
+        let host = hosts.next();
+        let duplicate_host = hosts.next().is_some();
+        let host = if duplicate_host {
+            None
+        } else {
+            host.and_then(|host| host.to_str().ok())
+        };
+        // Plaintext same-origin stays narrow. An https origin on the same
+        // authority is only accepted for a credible same-origin reverse-proxy
+        // handshake, or through the explicit allowlist.
+        let same_host = host.is_some_and(|host| same_authority(scheme, authority, host));
+        let http_same = scheme.eq_ignore_ascii_case("http") && same_host;
+        let https_same = scheme.eq_ignore_ascii_case("https") && same_host;
+        let config = state.engine.config();
+        let cors = config.external_controller_cors.as_ref();
+        let listed = cors.is_some_and(|cors| {
+            cors.allow_origins
+                .iter()
+                .any(|allowed| allowed != "*" && allowed.eq_ignore_ascii_case(origin))
+        });
+        let wildcard =
+            cors.is_some_and(|cors| cors.allow_origins.iter().any(|allowed| allowed == "*"));
+        let standard = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
+        let cors_allowed = listed || (standard && wildcard);
+        // Implicit plaintext same-origin stays narrow and cannot rely on
+        // contradictory fetch metadata. Explicit CORS entries take precedence.
+        let same_metadata = site.is_none_or(|site| {
+            site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none")
+        });
+        let implicit = (http_same && same_metadata)
+            || (https_same && site.is_some_and(|site| site.eq_ignore_ascii_case("same-origin")));
+        let allowed = cors_allowed || implicit;
+        if !allowed {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        return Ok(());
+    }
+    if let Some(site) = site
+        && (site.eq_ignore_ascii_case("cross-site") || site.eq_ignore_ascii_case("same-site"))
+    {
+        return Err(StatusCode::FORBIDDEN);
     }
     Ok(())
+}
+
+/// Split a serialized origin into its scheme and authority, rejecting paths,
+/// queries, fragments, userinfo, lists and malformed host or port fields.
+fn strict_origin(value: &str) -> Option<(&str, &str)> {
+    // A serialized origin is scheme://authority only. Reject paths (including
+    // a trailing slash), backslashes, queries, fragments, whitespace, userinfo
+    // and comma-joined values before the URL parser normalizes anything.
+    let (scheme, authority) = value.split_once("://")?;
+    if scheme.is_empty()
+        || !scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+        || authority.is_empty()
+        || authority.ends_with(':')
+        || authority.bytes().any(|byte| {
+            byte.is_ascii_whitespace() || matches!(byte, b'/' | b'\\' | b'?' | b'#' | b'@' | b',')
+        })
+    {
+        return None;
+    }
+    // Validate the original spelling first, so a malformed authority cannot be
+    // repaired by stripping a default port.
+    let url = url::Url::parse(value).ok()?;
+    let host = url.host_str()?;
+    if host.is_empty() {
+        return None;
+    }
+    // Standard web origins must round-trip exactly so a default port or other
+    // normalized spelling is not smuggled through. Custom schemes may have an
+    // opaque origin, so validate their parts here and let the explicit
+    // allowlist decide acceptance.
+    let serialized = url.origin().ascii_serialization();
+    let canonical = strip_default_port(scheme, value).unwrap_or(value);
+    if serialized != "null" && !serialized.eq_ignore_ascii_case(canonical) {
+        return None;
+    }
+    Some((scheme, authority))
+}
+
+/// Compare an origin authority with a Host header, treating the scheme default
+/// port as equivalent to an omitted port on either side.
+fn same_authority(scheme: &str, authority: &str, host: &str) -> bool {
+    if !valid_host_authority(host) {
+        return false;
+    }
+    let origin = strip_default_port(scheme, authority).unwrap_or(authority);
+    let host = strip_default_port(scheme, host).unwrap_or(host);
+    origin.eq_ignore_ascii_case(host)
+}
+
+/// Strip only the exact textual default port for HTTP or HTTPS.
+fn strip_default_port<'a>(scheme: &str, value: &'a str) -> Option<&'a str> {
+    let suffix = if scheme.eq_ignore_ascii_case("http") {
+        ":80"
+    } else if scheme.eq_ignore_ascii_case("https") {
+        ":443"
+    } else {
+        return None;
+    };
+    value.strip_suffix(suffix)
+}
+
+/// Validate one Host authority without removing brackets or allocating.
+fn valid_host_authority(value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    if let Some(rest) = value.strip_prefix('[') {
+        let Some((host, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        if tail.is_empty() {
+            return true;
+        }
+        let Some(port) = tail.strip_prefix(':') else {
+            return false;
+        };
+        return !port.is_empty() && port.parse::<u16>().is_ok();
+    }
+    if value.matches(':').count() > 1 {
+        return false;
+    }
+    match value.split_once(':') {
+        Some((host, port)) => !host.is_empty() && !port.is_empty() && port.parse::<u16>().is_ok(),
+        None => true,
+    }
 }
 
 async fn flush_fake_ip(
@@ -709,6 +856,7 @@ async fn provider_healthcheck(
     headers: HeaderMap,
 ) -> Result<StatusCode, StatusCode> {
     authorize(&state, &headers)?;
+    authorize_browser_origin(&state, &headers)?;
     let config = state.engine.config();
     let Some((_, provider)) = find_proxy_provider(&config, &name) else {
         return Err(StatusCode::NOT_FOUND);
@@ -939,6 +1087,7 @@ async fn proxy_delay(
     headers: HeaderMap,
 ) -> Result<Json<Value>, StatusCode> {
     authorize(&state, &headers)?;
+    authorize_browser_origin(&state, &headers)?;
     if !state.engine.knows_proxy(&name) {
         return Err(StatusCode::NOT_FOUND);
     }
@@ -961,6 +1110,7 @@ async fn group_delay(
     headers: HeaderMap,
 ) -> Result<Json<BTreeMap<String, u32>>, StatusCode> {
     authorize(&state, &headers)?;
+    authorize_browser_origin(&state, &headers)?;
     let view = state.engine.proxy_view();
     let Some((_, group)) = view.find_group(&name) else {
         return Err(StatusCode::NOT_FOUND);
@@ -1069,6 +1219,7 @@ async fn close_connections(
     headers: HeaderMap,
 ) -> Result<StatusCode, StatusCode> {
     authorize(&state, &headers)?;
+    authorize_browser_origin(&state, &headers)?;
     state.engine.tracker().close_all();
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1079,6 +1230,7 @@ async fn close_connection(
     headers: HeaderMap,
 ) -> Result<StatusCode, StatusCode> {
     authorize(&state, &headers)?;
+    authorize_browser_origin(&state, &headers)?;
     let id = id.parse::<u64>().map_err(|_| StatusCode::BAD_REQUEST)?;
     if state.engine.tracker().close(id) {
         Ok(StatusCode::NO_CONTENT)
