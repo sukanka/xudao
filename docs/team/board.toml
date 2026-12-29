@@ -2342,3 +2342,53 @@ depends_on = ["XUD-710"]
 write_scopes = []
 acceptance = "Confirm the original process adopted both databases and retained routing, capture and saved choices beyond the previous retry interval."
 result = "No new scheduled geo failures for about 11.5 minutes after adoption. All 21 controller and process checks passed in 300.6 seconds with zero automatic restarts. Dual-stack capture and all five saved choices remained intact. The next scheduled download remains unverified."
+
+[[tasks]]
+id = "XUD-718"
+title = "Compare LAN dashboard access with v0.2.19"
+owner = "qa"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Exercise native and browser clients in isolation without changing deployed access controls."
+result = "The provisional wildcard check rejected three previously allowed origins covering app, Tauri and literal null."
+
+[[tasks]]
+id = "XUD-728"
+title = "Preserve explicitly allowed dashboard origins"
+owner = "dev"
+status = "done"
+depends_on = ["XUD-718"]
+write_scopes = ["crates/xudao-api/src/lib.rs", "crates/xudao-api/src/live/tests.rs"]
+acceptance = "Honor matching entries and explicit wildcards without widening restricted or absent allowlists."
+result = "96477b6 restored all three origin cases. XUD-717 and XUD-729 aligned both guides and release highlights in f22d117. XUD-716 and XUD-721 verified the public base and release input."
+
+[[tasks]]
+id = "XUD-723"
+title = "Qualify the v0.2.20 release revision"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-728"]
+write_scopes = []
+acceptance = "Check the exact versioned tree, compatibility corpus, release helpers and isolated LAN workflows."
+result = "XUD-719 set the release metadata at a1d95c5. XUD-720/723 recorded 2,074 workspace passes, zero failures, 45 ignored, 21 corpus passes and 39 helper passes. The fix passed 1,389 LAN and opaque-origin checks. XUD-724 repeated LAN tests on the versioned candidate."
+
+[[tasks]]
+id = "XUD-725"
+title = "Publish and verify v0.2.20"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-723"]
+write_scopes = []
+acceptance = "Verify public-only history, workflows, stable tag, Latest status and every release asset."
+result = "XUD-722/725 advanced public master seven commits from 405f429 to a1d95c5. All six workflows passed on their first attempt. All nine downloads matched their digests. Local product merge 1df2c83 preserved private history."
+
+[[tasks]]
+id = "XUD-726"
+title = "Check the published Arch package without installing it"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-725"]
+write_scopes = []
+acceptance = "Verify package identity and replay isolated LAN and geo controls without modifying the host."
+result = "The extracted x86_64 program passed 28/28 and 246/246 LAN checks. XUD-731 prepared the isolated geo fixture and XUD-730 passed all four cases. The last verified installation remains 0.2.19-1."

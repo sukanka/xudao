@@ -1,6 +1,31 @@
 # xudao project handoff
 
-## Current checkpoint · 2026-12-29 evening (UTC+8)
+## Current checkpoint · v0.2.20 publication · 2026-12-29 (UTC+8)
+
+GitHub marked `v0.2.20` Latest at 23:54:54. Public `master` and the tag point
+to `a1d95c512d39fcc61909e635e5ecb575d186a18f`, seven commits after `405f429`.
+The local product merge is `1df2c83`. **Preserve the user's existing LAN access
+without imposing new security settings.** This release made no host, service,
+bind, authentication, CORS or profile changes. The last verified installation
+remains `0.2.19-1`. Scheduled geo refreshes stay direct unless explicitly opted
+in with `geo-update-follow-mode` on a supporting version.
+
+XUD-718 found three provisional wildcard regressions. XUD-728 (`96477b6`)
+restored valid app and Tauri origins and literal lowercase `Origin: null`
+when explicitly allowed by a matching entry or `"*"`. A restricted list
+still rejects unlisted origins. XUD-729 (`f22d117`) updated both languages.
+The published release also includes the isolated UDP launch checks and
+scheduled geo routing from the previous checkpoint.
+
+XUD-722/725 verified all six candidate and master workflows on the first
+attempt, all eight package checksums and all nine download digests. XUD-726
+tested the official Arch x86_64 package in isolation. The package SHA-256 was
+`554537b0df066438a3659feeb86940ad2c92658343898de888e6223da46f3d75` and the
+extracted executable's SHA-256 began `5f8f4533`. See the [board](board.toml)
+for the candidate and package checks. XUD-727 covers local review and cleanup
+of this release's temporary work only. Keep team records private.
+
+## Maintenance checkpoint · 2026-12-29 evening (UTC+8)
 
 Public `master`, the `v0.2.19` tag and the installed `0.2.19-1` package remain
 at `405f429`. XUD-712 merged local product tip
