@@ -1298,11 +1298,11 @@ fn websocket_accept(key: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
 }
 
-async fn write_text_frame<W>(writer: &mut W, payload: &[u8]) -> std::io::Result<()>
+async fn write_websocket_frame<W>(writer: &mut W, opcode: u8, payload: &[u8]) -> std::io::Result<()>
 where
     W: AsyncWrite + Unpin,
 {
-    writer.write_all(&[0x81]).await?;
+    writer.write_all(&[0x80 | opcode]).await?;
     if payload.len() < 126 {
         writer.write_all(&[payload.len() as u8]).await?;
     } else if payload.len() <= u16::MAX as usize {
@@ -1320,7 +1320,30 @@ where
     writer.flush().await
 }
 
-async fn read_websocket<R>(reader: &mut R) -> std::io::Result<()>
+enum WebSocketControl {
+    Ping(Vec<u8>),
+    Close(Vec<u8>),
+}
+
+fn close_reply(payload: Vec<u8>) -> Vec<u8> {
+    // Echo a valid status and UTF-8 reason. Reserved codes cannot go on the wire.
+    if payload.is_empty() {
+        return payload;
+    }
+    let [hi, lo, reason @ ..] = payload.as_slice() else {
+        return 1002u16.to_be_bytes().to_vec();
+    };
+    let status = u16::from_be_bytes([*hi, *lo]);
+    if !matches!(status, 1000..=1003 | 1007..=1014 | 3000..=4999) {
+        return 1002u16.to_be_bytes().to_vec();
+    }
+    if std::str::from_utf8(reason).is_err() {
+        return 1007u16.to_be_bytes().to_vec();
+    }
+    payload
+}
+
+async fn read_websocket_control<R>(reader: &mut R) -> std::io::Result<WebSocketControl>
 where
     R: AsyncRead + Unpin,
 {
@@ -1330,6 +1353,10 @@ where
         let opcode = header[0] & 0x0f;
         let masked = header[1] & 0x80 != 0;
         let mut length = u64::from(header[1] & 0x7f);
+        if opcode >= 0x08 && (!masked || header[0] & 0xf0 != 0x80 || length > 125 || opcode > 0x0a)
+        {
+            return Ok(WebSocketControl::Close(1002u16.to_be_bytes().to_vec()));
+        }
         if length == 126 {
             let mut extended = [0u8; 2];
             reader.read_exact(&mut extended).await?;
@@ -1356,8 +1383,10 @@ where
                 *byte ^= mask[index % 4];
             }
         }
-        if opcode == 0x08 {
-            return Ok(());
+        match opcode {
+            0x08 => return Ok(WebSocketControl::Close(close_reply(payload))),
+            0x09 => return Ok(WebSocketControl::Ping(payload)),
+            _ => continue,
         }
     }
 }
