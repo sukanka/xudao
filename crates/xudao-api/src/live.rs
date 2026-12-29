@@ -51,6 +51,7 @@ pub(super) async fn traffic(
     request: Request,
 ) -> Result<Response, StatusCode> {
     authorize_websocket(&state, &request)?;
+    authorize_browser_origin(&state, request.headers())?;
     state
         .live
         .traffic
@@ -62,6 +63,7 @@ pub(super) async fn logs(
     request: Request,
 ) -> Result<Response, StatusCode> {
     authorize_websocket(&state, &request)?;
+    authorize_browser_origin(&state, request.headers())?;
     state
         .live
         .logs

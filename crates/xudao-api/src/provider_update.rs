@@ -33,6 +33,9 @@ async fn update(
     if let Err(status) = authorize(state, headers) {
         return status.into_response();
     }
+    if let Err(status) = crate::authorize_browser_origin(state, headers) {
+        return status.into_response();
+    }
     match state.engine.refresh_provider(source, name).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => {

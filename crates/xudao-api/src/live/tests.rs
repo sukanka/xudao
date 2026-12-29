@@ -508,7 +508,7 @@ async fn secretless_snapshot_websockets_check_browser_origin() {
     let address = server.address();
     let cross_origin = format!("Origin: {LOOKALIKE}\r\n");
     let allowed_origin = format!("Origin: {YACD}\r\n");
-    for path in ["/connections", "/memory"] {
+    for path in ["/connections", "/memory", "/traffic", "/logs"] {
         let response = request(address, &handshake(path, &cross_origin)).await;
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         if path == "/memory" {
@@ -881,4 +881,314 @@ async fn connections_snapshot_serializes_protocol_field_order_types_and_escapes(
     assert_eq!(meta["process"], "pr\"oc");
     assert_eq!(meta["processPath"], "/tmp/a\\b");
     assert_eq!(row["rule"], "DomainSuffix,exa\"mple");
+}
+
+#[tokio::test]
+async fn secretless_active_operations_check_browser_origin() {
+    let (_engine, server) = controller(None).await;
+    let address = server.address();
+    let cross = "Origin: https://lookalike.example\r\n";
+    for request_line in [
+        "GET /providers/proxies/none/healthcheck HTTP/1.1",
+        "PUT /providers/proxies/none HTTP/1.1",
+        "PUT /providers/rules/none HTTP/1.1",
+        "GET /dns/query?name=example.org HTTP/1.1",
+        "DELETE /connections HTTP/1.1",
+        "DELETE /connections/1 HTTP/1.1",
+        "GET /proxies/DIRECT/delay?url=http://127.0.0.1/ HTTP/1.1",
+        "GET /group/GLOBAL/delay?url=http://127.0.0.1/ HTTP/1.1",
+    ] {
+        let response = request(
+            address,
+            &format!("{request_line}\r\nHost: localhost\r\n{cross}Connection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(
+            response.starts_with("HTTP/1.1 403"),
+            "{request_line}: {response}"
+        );
+    }
+
+    let same = "Origin: http://localhost\r\n";
+    let response = request(
+        address,
+        &format!(
+            "DELETE /connections HTTP/1.1\r\nHost: localhost\r\n{same}Connection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+
+    let response = request(
+        address,
+        "DELETE /connections HTTP/1.1\r\nHost: localhost\r\nOrigin: https://localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+
+    let response = request(
+        address,
+        "DELETE /connections HTTP/1.1\r\nHost: localhost\r\nOrigin: https://localhost\r\nSec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+
+    let response = request(
+        address,
+        "DELETE /connections HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nSec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+
+    let response = request(
+        address,
+        "DELETE /connections HTTP/1.1\r\nHost: localhost\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+
+    let response = request(
+        address,
+        "DELETE /connections HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+
+    let response = request(
+        address,
+        "DELETE /connections HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+
+    let (_engine, secret_server) = controller(Some("test-secret")).await;
+    let response = request(
+        secret_server.address(),
+        &format!(
+            "DELETE /connections HTTP/1.1\r\nHost: localhost\r\n{cross}Authorization: Bearer test-secret\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+}
+
+async fn controller_with_origins(origins: &[&str]) -> (Arc<Engine>, ApiServer) {
+    let config = Config {
+        external_controller_cors: Some(ExternalControllerCors {
+            allow_origins: origins.iter().map(|origin| (*origin).to_owned()).collect(),
+            allow_private_network: false,
+        }),
+        ..Config::default()
+    };
+    let engine = Arc::new(Engine::new(config).expect("engine"));
+    let server = start_controller(Arc::clone(&engine), None).await;
+    (engine, server)
+}
+
+#[tokio::test]
+async fn wildcard_cors_rejects_malformed_origins_before_browser_work() {
+    let (_engine, server) = controller_with_origins(&["*"]).await;
+    let address = server.address();
+    let mut paths = vec!["/traffic", "/logs", "/connections"];
+    if cfg!(any(target_os = "linux", target_os = "android")) {
+        paths.push("/memory");
+    }
+    for origin in [
+        "http://localhost?x=1",
+        "http://localhost#frag",
+        "http://user:secret@localhost",
+        "http://localhost:abc",
+        "http://localhost:70000",
+        "http://",
+        "http://[bad]",
+        "http://localhost,http://evil.example",
+        "http://localhost/",
+        "http://999.1.1.1",
+        "http://localhost:8080:80",
+        "https://localhost:443:80",
+        "http://[::1]:8080:80",
+    ] {
+        for path in &paths {
+            let response =
+                request(address, &handshake(path, &format!("Origin: {origin}\r\n"))).await;
+            assert!(
+                response.starts_with("HTTP/1.1 403"),
+                "{origin} {path}: {response}"
+            );
+        }
+        let response = request(
+            address,
+            &format!(
+                "DELETE /connections HTTP/1.1\r\nHost: localhost\r\nOrigin: {origin}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 403"), "{origin}: {response}");
+    }
+
+    let _ = open_websocket(address, "/traffic", "Origin: https://dashboard.example\r\n").await;
+    let response = request(
+        address,
+        "DELETE /connections HTTP/1.1\r\nHost: localhost\r\nOrigin: https://dashboard.example\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+}
+
+#[tokio::test]
+async fn explicitly_listed_custom_scheme_origins_stay_functional() {
+    let (_engine, server) =
+        controller_with_origins(&["tauri://localhost", "app://shell.test"]).await;
+    let address = server.address();
+    for origin in ["tauri://localhost", "app://shell.test"] {
+        let _ = open_websocket(address, "/traffic", &format!("Origin: {origin}\r\n")).await;
+        let response = request(
+            address,
+            &format!(
+                "DELETE /connections HTTP/1.1\r\nHost: localhost\r\nOrigin: {origin}\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 204"), "{origin}: {response}");
+    }
+    let response = request(
+        address,
+        "DELETE /connections HTTP/1.1\r\nHost: localhost\r\nOrigin: https://not-listed.example\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+}
+
+#[tokio::test]
+async fn origin_authority_edges_keep_trusted_spellings_and_reject_conflicts() {
+    let (_engine, server) = controller(None).await;
+    let address = server.address();
+    let delete = |origin: &str, host: &str, site: &str| {
+        format!(
+            "DELETE /connections HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n{site}Connection: close\r\n\r\n"
+        )
+    };
+    for (origin, host, site) in [
+        ("http://localhost:80", "localhost", ""),
+        ("http://[::1]:8080", "[::1]:8080", ""),
+        ("http://[::1]:80", "[::1]", ""),
+        ("http://[::1]:80", "[::1]:80", ""),
+        (
+            "https://localhost:443",
+            "localhost",
+            "Sec-Fetch-Site: same-origin\r\n",
+        ),
+        (
+            "https://[::1]:443",
+            "[::1]",
+            "Sec-Fetch-Site: same-origin\r\n",
+        ),
+        (
+            "https://[::1]:443",
+            "[::1]:443",
+            "Sec-Fetch-Site: same-origin\r\n",
+        ),
+    ] {
+        let response = request(address, &delete(origin, host, site)).await;
+        assert!(response.starts_with("HTTP/1.1 204"), "{origin}: {response}");
+    }
+    let response = request(
+        address,
+        &delete(
+            "http://localhost",
+            "localhost",
+            "Sec-Fetch-Site: cross-site\r\n",
+        ),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    for host in ["demo.test:9130:80", "demo.test:+80", "demo.test:080:80"] {
+        let response = request(address, &delete("http://demo.test:9130", host, "")).await;
+        assert!(response.starts_with("HTTP/1.1 403"), "{host}: {response}");
+    }
+    for (first, second) in [("localhost", "other.test"), ("other.test", "localhost")] {
+        let response = request(
+            address,
+            &format!(
+                "DELETE /connections HTTP/1.1\r\nHost: {first}\r\nHost: {second}\r\nOrigin: http://localhost\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            response.starts_with("HTTP/1.1 403"),
+            "{first},{second}: {response}"
+        );
+    }
+    let response = request(
+        address,
+        "DELETE /connections HTTP/1.1\r\nHost: localhost\r\nHost: other.test\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+
+    let (_engine, listed) = controller_with_origins(&["https://dashboard.example:443"]).await;
+    let response = request(
+        listed.address(),
+        &delete(
+            "https://dashboard.example:443",
+            "localhost",
+            "Sec-Fetch-Site: cross-site\r\n",
+        ),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+    let response = request(
+        listed.address(),
+        "DELETE /connections HTTP/1.1\r\nHost: localhost\r\nHost: other.test\r\nOrigin: https://dashboard.example:443\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+
+    let (_engine, wildcard) = controller_with_origins(&["*"]).await;
+    let response = request(
+        wildcard.address(),
+        &delete(
+            "http://[::1]:80",
+            "localhost",
+            "Sec-Fetch-Site: cross-site\r\n",
+        ),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+    let response = request(
+        wildcard.address(),
+        &delete(
+            "https://xn--bcher-kva.example",
+            "localhost",
+            "Sec-Fetch-Site: cross-site\r\n",
+        ),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+
+    let (_engine, exact) = controller_with_origins(&["https://[::1]:443"]).await;
+    let response = request(
+        exact.address(),
+        &delete(
+            "https://[::1]:443",
+            "localhost",
+            "Sec-Fetch-Site: cross-site\r\n",
+        ),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+
+    let (_engine, empty_port) = controller_with_origins(&["app://shell.test:"]).await;
+    let response = request(
+        empty_port.address(),
+        &delete("app://shell.test:", "localhost", ""),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    let response = request(
+        empty_port.address(),
+        &handshake("/traffic", "Origin: app://shell.test:\r\n"),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
 }
