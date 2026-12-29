@@ -556,6 +556,8 @@ pub(crate) enum NativeRule {
     RuleSet {
         provider: String,
         target: String,
+        #[serde(default, alias = "no-resolve")]
+        no_resolve: bool,
     },
     And {
         rules: Vec<NativeCondition>,
@@ -992,15 +994,22 @@ pub(crate) fn convert_rules(
     let mut rules = Vec::with_capacity(entries.len());
     for rule in entries {
         match rule {
-            NativeRule::RuleSet { provider, target } => {
+            NativeRule::RuleSet {
+                provider,
+                target,
+                no_resolve,
+            } => {
                 validate_nonempty(&provider, "rule-set provider")?;
                 validate_nonempty(&target, "rule target")?;
-                let expanded = providers.expand_with_files(files, &provider, &target)?;
-                files.inputs.borrow_mut().record_use(
+                let expanded = providers
+                    .expand_with_files_no_resolve(files, &provider, &target, no_resolve)?;
+                files.inputs.borrow_mut().record_guarded_use(
                     &provider,
                     &target,
                     rules.len(),
                     expanded.len(),
+                    no_resolve,
+                    None,
                 );
                 rules.extend(expanded);
             }
@@ -2670,6 +2679,46 @@ target = "DIRECT"
         ));
         assert_eq!(result.config.rule_providers["ads"].format, "yaml");
         assert_eq!(result.config.rule_provider_caches["ads"].path, path);
+    }
+
+    #[test]
+    fn native_rule_set_options_survive_refresh() {
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("networks.txt");
+        let path = dir.path().join("config.toml");
+        let native = r#"version = 1
+inbounds.mixed.listen = '127.0.0.1:7890'
+rule-providers.net = { type = 'file', behavior = 'classical', format = 'text', path = 'networks.txt' }
+rules = [{ type = 'rule-set', provider = 'net', target = 'DIRECT', no_resolve = true },
+         { type = 'match', target = 'REJECT' }]
+"#;
+        // Check DNS demand before ASN database expansion.
+        fs::write(&file, "IP-ASN,64500\n").unwrap();
+        let parsed = parse_at(native, Some(dir.path())).unwrap();
+        assert!(!xudao_rules::Engine::new(parsed.config.rules).needs_lazy_ip());
+
+        fs::write(dir.path().join("base.yaml"), "rules: ['MATCH,DIRECT']\n").unwrap();
+        let overlay = format!(
+            "include = 'base.yaml'\n{}",
+            native.replace("no_resolve", "no-resolve")
+        );
+        for input in [native, &overlay] {
+            fs::write(&path, input).unwrap();
+            fs::write(&file, "IP-CIDR,192.0.2.0/24\n").unwrap();
+            let config = crate::load_from_path(&path).unwrap().config;
+            fs::write(&file, "IP-CIDR,203.0.113.0/24\n").unwrap();
+            let updated = config
+                .prepare_provider_update(&config.rules, crate::ProviderSource::Rule, "net", None)
+                .unwrap()
+                .config
+                .unwrap();
+            for rules in [&config.rules, &updated.rules] {
+                assert!(rules[0].no_resolve());
+                assert_eq!(rules[1].target(), "REJECT");
+            }
+        }
     }
 
     #[test]

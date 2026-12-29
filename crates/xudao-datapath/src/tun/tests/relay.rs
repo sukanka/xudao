@@ -70,6 +70,7 @@ fn packet(port: u16, payload: &[u8]) -> UdpPacket<'_> {
 
 fn assert_released(relay: &UdpRelay) {
     assert!(lock_table(&relay.table).entries.is_empty());
+    assert!(lock_table(&relay.table).pending.is_empty());
     let snapshot = relay.queues.snapshot();
     assert_eq!(snapshot.ingress.charged_bytes, 0);
     assert_eq!(snapshot.replies.charged_bytes, 0);
@@ -92,7 +93,7 @@ fn readmit_closed_flow(relay: &UdpRelay) -> (ActiveFlow, FlowInput) {
     let (fresh, input) = relay
         .admit(packet(443, b"initial"))
         .expect("closed receiver must not lose the next Initial");
-    assert_eq!(fresh.key, old.key);
+    assert_eq!(fresh.generation.key, old.generation.key);
     drop(old);
     assert!(relay.admit(packet(443, b"next")).is_none());
     assert_eq!(lock_table(&relay.table).entries.len(), 1);
@@ -226,10 +227,77 @@ async fn supersession_before_first_poll_skips_handler() {
 }
 
 #[tokio::test]
+async fn completed_flow_reuse_discards_only_prior_queued_replies() {
+    let (relay, mut replies) = relay(128, 384);
+    for (first, last) in [
+        (b"old-1", b"old-2"),
+        (b"mid-1", b"mid-2"),
+        (b"new-1", b"new-2"),
+    ] {
+        let (flow, input) = relay.admit(packet(443, first)).expect("admitted");
+        relay.dispatch(packet(443, last));
+        flow.run(input).await;
+        assert!(lock_table(&relay.table).entries.is_empty());
+        assert_eq!(lock_table(&relay.table).pending.len(), 1);
+    }
+    assert_eq!(relay.queues.snapshot().replies.charged_bytes, 384);
+    assert_eq!(replies.recv().await.unwrap().payload, b"new-1");
+    assert_eq!(relay.queues.snapshot().replies.charged_bytes, 64);
+    assert_eq!(replies.recv().await.unwrap().payload, b"new-2");
+    assert_released(&relay);
+}
+
+#[tokio::test]
+async fn completed_flow_replies_survive_refused_reuse() {
+    let (relay, mut replies) = relay(128, 128);
+    let (flow, input) = relay.admit(packet(443, b"first")).unwrap();
+    relay.dispatch(packet(443, b"last"));
+    flow.run(input).await;
+    assert!(relay.admit(packet(443, &[0; 129])).is_none());
+    assert_eq!(relay.queues.snapshot().ingress.byte_drops, 1);
+    assert_eq!(replies.recv().await.unwrap().payload, b"first");
+    let _rx = fill_flow_table(&relay);
+    assert!(relay.admit(packet(443, b"no room")).is_none());
+    assert_eq!(relay.queues.snapshot().flow_drops, 1);
+    assert_eq!(replies.recv().await.unwrap().payload, b"last");
+    lock_table(&relay.table).entries.clear();
+    assert_released(&relay);
+}
+
+#[tokio::test]
+async fn pending_generations_are_bounded_by_writer_slots_and_released_on_close() {
+    let (mut relay, _) = relay(128, 256);
+    let (writer, replies) = mpsc::channel(2);
+    relay.writer = writer;
+    for port in 10000..10032 {
+        let request = UdpPacket {
+            src: SocketAddr::from(([192, 0, 2, 10], port)),
+            ..packet(443, b"reply")
+        };
+        let (mut flow, input) = relay.admit(request).unwrap();
+        drop(input);
+        flow.drive(
+            async |sender| {
+                sender.send(vec![1]).await.unwrap();
+                Ok(())
+            },
+            UdpQueues::try_reply,
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(replies.len(), 2);
+    assert_eq!(lock_table(&relay.table).pending.len(), 2);
+    assert_eq!(relay.queues.snapshot().writer_slot_drops, 30);
+    drop(replies);
+    assert_released(&relay);
+}
+
+#[tokio::test]
 async fn replacement_discards_queued_and_late_replies_only_after_admission() {
     let (relay, mut replies) = relay(128, 192);
     let (mut old, input) = relay.admit(packet(443, b"old")).expect("first flow");
-    let superseded = Arc::clone(&old.superseded);
+    let generation = Arc::clone(&old.generation);
     let mut replacement = None;
     old.drive(
         async |sender| {
@@ -239,7 +307,7 @@ async fn replacement_discards_queued_and_late_replies_only_after_admission() {
             drop(input);
             assert!(relay.admit(packet(443, &[0; 129])).is_none());
             assert_eq!(relay.queues.snapshot().ingress.byte_drops, 1);
-            assert!(!superseded.load(Ordering::Relaxed));
+            assert!(!generation.superseded.load(Ordering::Relaxed));
             replacement = relay.admit(packet(443, b"fresh"));
             let late = relay.queues.try_reply(b"late".to_vec()).expect("budget");
             sender.send(late).await.expect("late reply");
@@ -333,7 +401,7 @@ fn hijacked_dns_uses_the_shared_budget_even_for_plain_handlers() {
     charged.dns_targets = targets;
     for relay in [&plain, &charged] {
         let (flow, input) = relay.admit(packet(53, b"query")).expect("DNS flow");
-        assert_eq!(flow.key.target, packet(53, &[]).dst);
+        assert_eq!(flow.generation.key.target, packet(53, &[]).dst);
         assert!(
             matches!(input, FlowInput::Charged(ChargedTarget::Dns(target), _) if target == dns)
         );
@@ -384,7 +452,7 @@ async fn plain_handler_keeps_running_after_a_writer_byte_refusal() {
 async fn live_and_final_drains_keep_one_charge_until_writer_dequeue() {
     let (relay, mut replies) = relay(64, 64);
     let (flow, input) = relay.admit(packet(443, b"first")).expect("admitted");
-    let key = flow.key;
+    let key = flow.generation.key;
     let task = tokio::spawn(flow.run(input));
     wait_for_reply(&replies).await;
     assert!(!task.is_finished());
@@ -464,13 +532,11 @@ async fn losing_either_endpoint_stops_the_peer_and_releases_a_racing_send() {
         let queues = Arc::clone(&relay.queues);
         let table = Arc::clone(&relay.table);
         let (flow, input) = relay.admit(packet(443, b"live")).expect("admitted");
-        let key = flow.key;
-        let superseded = Arc::clone(&flow.superseded);
+        let generation = Arc::clone(&flow.generation);
         let task = tokio::spawn(flow.run(input));
         wait_for_reply(&replies).await;
         let late = QueuedReply {
-            key,
-            superseded,
+            generation,
             payload: queues.try_reply(vec![1]).expect("racing reply"),
         };
         let permit = relay
@@ -502,6 +568,7 @@ async fn losing_either_endpoint_stops_the_peer_and_releases_a_racing_send() {
         .expect("endpoint shutdown");
         drop(permit.send(late));
         assert!(lock_table(&table).entries.is_empty());
+        assert!(lock_table(&table).pending.is_empty());
         let snapshot = queues.snapshot();
         assert_eq!(snapshot.ingress.charged_bytes, 0);
         assert_eq!(snapshot.replies.charged_bytes, 0);

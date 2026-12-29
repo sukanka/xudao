@@ -426,7 +426,8 @@ impl ProviderSet {
         Ok(())
     }
 
-    pub fn expand_with_files(
+    #[cfg(test)]
+    fn expand_with_files(
         &mut self,
         files: &ProviderFiles<'_>,
         name: &str,

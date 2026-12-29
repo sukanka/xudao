@@ -329,14 +329,7 @@ async fn update(
             prepared.warnings = latest.warnings;
             candidate = rebuilt;
         }
-        #[cfg(target_os = "linux")]
-        let installed = candidate.clone();
-        let status = live.install_provider(&current, prepared, candidate)?;
-        #[cfg(target_os = "linux")]
-        if let Some(installed) = installed {
-            installed.restore_recovered_saved_selections();
-        }
-        Ok(status)
+        live.install_provider(&current, prepared, candidate)
     })
     .await
     .map_err(worker_error)?

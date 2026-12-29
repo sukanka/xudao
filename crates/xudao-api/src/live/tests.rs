@@ -579,6 +579,77 @@ async fn connections_rejects_invalid_websocket_handshake() {
     assert!(response.starts_with("HTTP/1.1 426"), "{response}");
 }
 
+#[test]
+fn close_replies_preserve_application_codes_and_require_valid_reasons() {
+    let application = b"\x0f\xa0leaving"; // 4000
+    assert_eq!(crate::close_reply(application.to_vec()), application);
+    for invalid in [&[0][..], &[0x03, 0xee], &[0x03, 0xf7]] {
+        assert_eq!(crate::close_reply(invalid.to_vec()), 1002u16.to_be_bytes());
+    }
+    assert_eq!(
+        crate::close_reply(vec![0x03, 0xe8, 0xff]),
+        1007u16.to_be_bytes()
+    );
+}
+
+#[tokio::test]
+async fn idle_snapshot_replies_to_masked_ping_and_close_without_waiting_for_a_tick() {
+    let (_, server) = controller(None).await;
+    let mut stream = open_websocket(server.address(), "/connections?interval=60000", "").await;
+    read_snapshot(&mut stream).await;
+    timeout(Duration::from_secs(2), async {
+        for (opcode, reply, payload) in [
+            (0x89, 0x8a, &[0x7f; 125][..]),
+            (0x89, 0x8a, &[]),
+            (0x88, 0x88, &b"\x03\xe8done"[..]),
+        ] {
+            let mask = [1, 2, 3, 4];
+            let mut frame = vec![opcode, 0x80 | payload.len() as u8];
+            frame.extend(mask);
+            frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+            stream.write_all(&frame).await.unwrap();
+            let mut response = vec![0; 2 + payload.len()];
+            stream.read_exact(&mut response).await.unwrap();
+            assert_eq!(response[..2], [reply, payload.len() as u8]);
+            assert_eq!(&response[2..], payload);
+        }
+        assert_stream_ends(&mut stream).await;
+    })
+    .await
+    .expect("control replies before the next snapshot");
+}
+
+#[tokio::test]
+async fn ping_during_a_stalled_log_frame_preserves_the_frame_boundary() {
+    let (client, server) = tokio::io::duplex(8);
+    let (mut reader, mut writer) = tokio::io::split(client);
+    let (logs, receiver) = broadcast::channel(1);
+    let task = tokio::spawn(Feed::Logs(receiver).serve(server));
+    logs.send(LogEvent {
+        level: "info".into(),
+        message: "message".into(),
+    })
+    .unwrap();
+    timeout(Duration::from_secs(2), async {
+        assert_eq!(reader.read_u8().await.unwrap(), 0x81);
+        let length = reader.read_u8().await.unwrap();
+        writer.write_all(&[0x89, 0x80, 1, 2, 3, 4]).await.unwrap();
+        let mut payload = vec![0; usize::from(length)];
+        reader.read_exact(&mut payload).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&payload).unwrap()["payload"],
+            "message"
+        );
+        assert_eq!(reader.read_u16().await.unwrap(), 0x8a00);
+        writer.write_all(&[0x88, 0x80, 1, 2, 3, 4]).await.unwrap();
+        assert_eq!(reader.read_u16().await.unwrap(), 0x8800);
+        task.await.unwrap();
+    })
+    .await
+    .expect("serialized data and control frames");
+    assert_eq!(logs.receiver_count(), 0);
+}
+
 #[tokio::test]
 async fn live_subscribers_are_bounded_and_close_without_waiting_for_a_tick() {
     let (_engine, server) = controller(None).await;
@@ -717,6 +788,31 @@ async fn stalled_writes_time_out_and_release_slots_and_log_subscription() {
 #[tokio::test]
 async fn shutdown_cancels_stalled_writes_before_the_deadline() {
     check_stalled_writes(true).await;
+}
+
+#[tokio::test]
+async fn shutdown_cancels_a_stalled_pong_and_releases_the_log_slot() {
+    let (_, server) = controller(None).await;
+    let state = Arc::clone(&server.state);
+    let subscribers = &state.live.logs;
+    let (logs, _) = broadcast::channel(1);
+    let mut client = slow_client("/logs", subscribers, || Feed::Logs(logs.subscribe())).await;
+    timeout(Duration::from_secs(1), async {
+        client
+            .write_all(&[0x89, 0x81, 1, 2, 3, 4, 42])
+            .await
+            .unwrap();
+        assert_eq!(client.read_u8().await.unwrap(), 0x8a);
+        drop(server);
+        let _all = subscribers
+            .slots
+            .acquire_many(MAX_STREAMS as u32)
+            .await
+            .unwrap();
+        assert_eq!(logs.receiver_count(), 0);
+    })
+    .await
+    .expect("release the stalled reply before the write timeout");
 }
 
 async fn check_stalled_writes(shutdown: bool) {
