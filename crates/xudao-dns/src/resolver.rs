@@ -36,6 +36,7 @@ use crate::hosts::{HostMatch, HostsTable, ResolverHosts};
 use crate::policy::{DomainSet, PolicySet};
 use crate::upstream::{Nameserver, NameserverKind, NameserverSet, scan_fragment};
 
+mod answers;
 #[cfg(target_os = "linux")]
 mod evidence;
 mod proxy_cache;
@@ -294,6 +295,16 @@ impl QueryScope {
     fn protected(self) -> bool {
         self == Self::Protected
     }
+}
+
+/// One accepted upstream answer plus any addresses already validated for the
+/// protected path. Ordinary lookups leave `addresses` empty and keep the
+/// encoded response untouched.
+struct QueryAnswer {
+    response: Vec<u8>,
+    message: Message,
+    local: bool,
+    addresses: Option<Vec<IpAddr>>,
 }
 
 impl UpstreamRoute {
@@ -799,10 +810,10 @@ impl Resolver {
 
     /// Canonicalize and validate one address for a protected wire target.
     ///
-    /// Rejects fake-pool addresses (including IPv4-mapped ones), loopback,
-    /// unspecified, link-local, broadcast, multicast, private and ULA
-    /// addresses. The engine also applies this to IP-ASN memos before reusing
-    /// them as a wire target.
+    /// This is a denylist, not a general global-unicast guarantee: it rejects
+    /// fake-pool addresses (including IPv4-mapped ones), loopback, unspecified,
+    /// 0.0.0.0/8, shared 100.64.0.0/10, link-local, broadcast, multicast,
+    /// private and ULA addresses.
     pub fn protected_target_address(&self, address: IpAddr) -> Option<IpAddr> {
         let address = address.to_canonical();
         if self.is_fake_ip(address) {
@@ -810,8 +821,11 @@ impl Resolver {
         }
         let real = match address {
             IpAddr::V4(address) => {
+                let octets = address.octets();
                 !(address.is_loopback()
                     || address.is_unspecified()
+                    || octets[0] == 0
+                    || (octets[0] == 100 && (octets[1] & 0xc0) == 0x40)
                     || address.is_link_local()
                     || address.is_broadcast()
                     || address.is_multicast()
@@ -940,19 +954,29 @@ impl Resolver {
                     return Ok(addresses);
                 }
                 match self
-                    .query_set(&bytes, request_id, set, scope, Some((host, *qtype)))
+                    .query_set(
+                        &bytes,
+                        request_id,
+                        set,
+                        scope,
+                        Some((&request, host, *qtype)),
+                    )
                     .await
                 {
-                    Ok((_, message)) => {
-                        let addresses = extract_addresses(&message, *qtype);
+                    Ok(answer) => {
                         if protected {
-                            if addresses.is_empty() {
-                                // A NODATA answer must let an enabled AAAA or
-                                // the next eligible set answer the lookup.
-                                continue;
+                            if answer.local {
+                                // The configured nameserver answered locally
+                                // (for example rcode://name_error). This is
+                                // terminal across sets and families.
+                                return Err(DnsError::Policy(
+                                    "a local DNS response code is not a protected target",
+                                ));
                             }
-                            return Ok(addresses);
+                            return Ok(answer.addresses.unwrap_or_default());
                         }
+                        let message = answer.message;
+                        let addresses = extract_addresses(&message, *qtype);
                         let cacheable = key.and_then(|key| {
                             let received_at = Instant::now();
                             let ttl = cacheable_ttl(&request, &message, &addresses)?;
@@ -981,6 +1005,15 @@ impl Resolver {
                         drop(owner);
                         if error.is_socket_policy_error() {
                             return Err(error);
+                        }
+                        if protected && !self.strict {
+                            // A selected DIRECT route is terminal across every
+                            // family; any other exchange failure is optional and
+                            // must not trigger a second lookup. A NODATA result
+                            // still allows the enabled AAAA or another set.
+                            if !matches!(error, DnsError::NoAddresses(_)) {
+                                return Err(error);
+                            }
                         }
                         remember_dns_error(&mut last_error, error);
                     }
@@ -1136,7 +1169,7 @@ impl Resolver {
     ) -> Option<Message> {
         let query = request.queries.first()?;
         #[cfg(target_os = "linux")]
-        let evidence = evidence::address_question(request).map(|query| query.name().to_ascii());
+        let evidence = answers::address_question(request).map(|query| query.name().to_ascii());
         let mut response = None;
         for &address in addresses {
             let data = match (query.query_type, address) {
@@ -1308,7 +1341,7 @@ impl Resolver {
             // The cache can outlive routing evidence. Only address questions
             // need decoding, and a hit must never restart the upstream TTL.
             #[cfg(target_os = "linux")]
-            if evidence::address_question(request).is_some()
+            if answers::address_question(request).is_some()
                 && let Ok(message) = Message::from_vec(&cached)
             {
                 self.learn_answers(request, &message, _alias, Some(_expires));
@@ -1316,7 +1349,9 @@ impl Resolver {
             return Ok(cached);
         }
 
-        let (response, message) = self
+        let QueryAnswer {
+            response, message, ..
+        } = self
             .query_set(request_bytes, request_id, set, QueryScope::Normal, None)
             .await?;
         #[cfg(target_os = "linux")]
@@ -1416,8 +1451,8 @@ impl Resolver {
         request_id: u16,
         set: &NameserverSet,
         scope: QueryScope,
-        lookup: Option<(&str, RecordType)>,
-    ) -> Result<(Vec<u8>, Message), DnsError> {
+        lookup: Option<(&Message, &str, RecordType)>,
+    ) -> Result<QueryAnswer, DnsError> {
         let direct_only = scope.direct_only();
         let protected = scope.protected();
         let mut last_error = None;
@@ -1438,18 +1473,18 @@ impl Resolver {
                 if direct_only {
                     continue;
                 }
-                if protected {
-                    return Err(DnsError::Policy(
-                        "a local DNS response code is not a protected target",
-                    ));
-                }
                 let parsed = Message::from_vec(request)
                     .map_err(|error| DnsError::Invalid(error.to_string()))?;
                 let mut response = synth_response(&parsed, None);
                 response.metadata.response_code = *code;
                 let encoded = encode_message(response.clone())?;
                 self.trace_path(Some(set.id()), "rcode", "local");
-                return Ok((encoded, response));
+                return Ok(QueryAnswer {
+                    response: encoded,
+                    message: response,
+                    local: true,
+                    addresses: None,
+                });
             }
             let path = if direct_only {
                 "proxy-bootstrap"
@@ -1520,21 +1555,57 @@ impl Resolver {
                                     ResponseCode::ServFail | ResponseCode::Refused
                                 ) =>
                         {
-                            if let Some((host, qtype)) = lookup {
-                                #[cfg(not(target_os = "linux"))]
-                                if !protected {
-                                    self.record_answers(&message);
+                            if let Some((request_message, host, qtype)) = lookup {
+                                if protected {
+                                    match answers::terminal_addresses(
+                                        request_message,
+                                        &message,
+                                        qtype,
+                                    ) {
+                                        Ok(addresses) => {
+                                            let usable: Vec<_> = addresses
+                                                .into_iter()
+                                                .filter_map(|address| {
+                                                    self.protected_target_address(address)
+                                                })
+                                                .collect();
+                                            if usable.is_empty() {
+                                                remember_dns_error(
+                                                    &mut last_error,
+                                                    DnsError::NoAddresses(host.to_owned()),
+                                                );
+                                                continue;
+                                            }
+                                            return Ok(QueryAnswer {
+                                                response,
+                                                message,
+                                                local: false,
+                                                addresses: Some(usable),
+                                            });
+                                        }
+                                        Err(error) => {
+                                            remember_dns_error(&mut last_error, error);
+                                            continue;
+                                        }
+                                    }
                                 }
+                                #[cfg(not(target_os = "linux"))]
+                                self.record_answers(&message);
                                 if let Err(error) = validate_address_response(&message, host, qtype)
                                 {
                                     remember_dns_error(&mut last_error, error);
-                                    if protected || (self.strict && !direct_only) {
+                                    if self.strict && !direct_only {
                                         continue;
                                     }
                                     break 'servers;
                                 }
                             }
-                            return Ok((response, message));
+                            return Ok(QueryAnswer {
+                                response,
+                                message,
+                                local: false,
+                                addresses: None,
+                            });
                         }
                         Ok(message) if message.metadata.id != request_id => {
                             DnsError::Invalid(format!("{label}: response id mismatch"))
