@@ -159,15 +159,17 @@ impl ProviderCachePublication {
                     .map_err(|error| ConfigError::Invalid(format!("{error} [{}]", error.code())))?;
             }
         }
-        publish_seeds(&prepared.seeds)?;
+        publish_seeds(&prepared.seeds, || {
+            #[cfg(target_os = "linux")]
+            if let Some(mut geo) = prepared.geo {
+                geo.publish()?;
+            }
+            Ok(())
+        })?;
         prepared
             .loaded
             .config
             .persist_seed_subscriptions(&prepared.seeds);
-        #[cfg(target_os = "linux")]
-        if let Some(mut geo) = prepared.geo {
-            geo.publish()?;
-        }
         Ok(prepared.loaded)
     }
 }
@@ -3416,6 +3418,44 @@ proxy-providers:
             geosite_rs::encode_geosite(geosite),
         )
         .expect("write geosite");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_geo_commit_rolls_back_provider_seeds() {
+        use std::fs;
+
+        let data = tempfile::tempdir().unwrap();
+        let base = data.path();
+        let fixtures = tempfile::tempdir().unwrap();
+        write_geo_data(fixtures.path());
+        let path = base.join("config.yaml");
+        fs::write(&path, r#"
+mixed-port: 7890
+geodata-mode: true
+geodata-loader: standard
+geox-url: {geosite: 'https://data.invalid/site'}
+rule-providers:
+  a: {type: http, proxy: DIRECT, path: a.txt, url: 'http://127.0.0.1:1/a', behavior: domain, format: text}
+rules: ['RULE-SET,a,REJECT', 'GEOSITE,TEST,DIRECT', 'MATCH,REJECT']
+"#).unwrap();
+        let prepare = || {
+            prepare_daemon_config_with_routes(
+                &path,
+                base,
+                &|_, _, _, _| Ok(b"blocked.example\n".to_vec()),
+                &|_, _| Ok(fs::read(fixtures.path().join("GeoSite.dat")).unwrap()),
+            )
+            .unwrap()
+        };
+        let prepared = prepare();
+        // The active bundle is unchanged, so only the final geo rename fails.
+        fs::remove_file(base.join(".xudao-geo/.staged")).unwrap();
+        let error = prepared.publish().unwrap_err();
+        assert!(error.to_string().contains("[geo-cache-io]"), "{error}");
+        assert!(!base.join("a.txt").exists());
+        prepare().publish().unwrap();
+        assert_eq!(fs::read(base.join("a.txt")).unwrap(), b"blocked.example\n");
     }
 
     #[test]
