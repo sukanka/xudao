@@ -147,10 +147,9 @@ object NativeBridge {
         if (load()) nativeCode { nativeSubscriptionStatus(root, profile, mtu) } else NativeErrorCode.IO
     internal fun importPlan(yaml: String): String =
         if (load()) nativeJson { nativeImportPlan(yaml) } else "{\"code\":11}"
-    internal fun start(id: Long, root: String, profile: String, fd: Int, mtu: Int, globalNodes: Boolean): Int = nativeCode {
-        if (globalNodes) nativeStartGlobalNodes(id, root, profile, fd, mtu)
-        else nativeStart(id, root, profile, fd, mtu)
-    }
+    internal fun start(
+        id: Long, root: String, profile: String, fd: Int, mtu: Int, globalNodes: Boolean, dnsEnabled: Boolean,
+    ): Int = nativeCode { nativeStartChecked(id, root, profile, fd, mtu, globalNodes, dnsEnabled) }
     internal fun reload(id: Long, profile: String, globalNodes: Boolean): Int = nativeCode {
         if (globalNodes) nativeUpdateGlobalNodes(id, profile) else nativeUpdateConfig(id, profile)
     }
@@ -165,6 +164,9 @@ object NativeBridge {
     @JvmStatic private external fun nativeProfileInfo(root: String, profile: String, mtu: Int): String?
     @JvmStatic private external fun nativeSubscriptionStatus(root: String, profile: String, mtu: Int): Int
     @JvmStatic private external fun nativeImportPlan(yaml: String): String?
+    @JvmStatic private external fun nativeStartChecked(
+        id: Long, root: String, profile: String, fd: Int, mtu: Int, globalNodes: Boolean, dnsEnabled: Boolean,
+    ): Int
     @JvmStatic private external fun nativeStart(id: Long, root: String, profile: String, fd: Int, mtu: Int): Int
     @JvmStatic private external fun nativeStartGlobalNodes(id: Long, root: String, profile: String, fd: Int, mtu: Int): Int
     @JvmStatic private external fun nativeUpdateConfig(id: Long, profile: String): Int

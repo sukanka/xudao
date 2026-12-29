@@ -107,7 +107,10 @@ internal class NativeVpnEngine(private val privateDirectory: () -> File) : VpnEn
 
     override fun start(tunFd: Int): EngineStartResult {
         val root = validated?.root ?: return EngineStartResult.Failed(NativeErrorCode.error(NativeErrorCode.CONFIG))
-        val code = NativeBridge.start(id, root.path, File(root, profileName).path, tunFd, XudaoVpnService.DEFAULT_MTU, globalNodes)
+        val code = NativeBridge.start(
+            id, root.path, File(root, profileName).path, tunFd, XudaoVpnService.DEFAULT_MTU,
+            globalNodes = globalNodes, dnsEnabled = dnsEnabled,
+        )
         return if (code == NativeErrorCode.OK) EngineStartResult.Started
         else EngineStartResult.Failed(NativeErrorCode.error(code))
     }

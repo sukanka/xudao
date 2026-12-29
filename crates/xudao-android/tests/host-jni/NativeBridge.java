@@ -7,6 +7,7 @@ import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.Semaphore;
@@ -19,6 +20,8 @@ public final class NativeBridge {
     private static native int nativeSubscriptionStatus(String root, String profile, int mtu);
     private static native int nativeStart(long generation, String root, String profile, int fd, int mtu);
     private static native int nativeStartGlobalNodes(long generation, String root, String profile, int fd, int mtu);
+    private static native int nativeStartChecked(long generation, String root, String profile, int fd, int mtu,
+                                                 boolean globalNodes, boolean dnsEnabled);
     private static native int nativeUpdateGlobalNodes(long generation, String profile);
     private static native int nativeStop(long generation);
     private static native int nativeUpdateConfig(long generation, String profile);
@@ -90,6 +93,26 @@ public final class NativeBridge {
                 catch (java.io.IOException closed) { return false; }
             }).count();
         }
+    }
+
+    private static void checkDnsReplacement(long id, String root, int fd, boolean dns, boolean global) throws Exception {
+        String nodes = Files.readString(Path.of(root, "proxy-only.yaml"));
+        Path profile = Files.createTempFile(Path.of(root), "active", ".yaml");
+        Files.writeString(profile, nodes + "dns: {enable: " + dns + "}\n");
+        expectProfile(root, profile.getFileName().toString(), 0, dns, true);
+        Path next = Files.createTempFile(Path.of(root), "next", ".yaml");
+        Files.writeString(next, nodes + "dns: {enable: " + !dns + "}\n");
+        Files.move(next, profile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+
+        // Even a bad descriptor must not be touched until the topology matches.
+        String path = profile.toString();
+        expect(nativeStartChecked(id, root, path, Integer.MAX_VALUE, 1500, global, dns) == 2);
+        expect(nativeStartChecked(id, root, path, fd, 1500, global, dns) == 2);
+        expect(aliases(fd) == 1 && STOPPED.equals(nativeControl(id, DASHBOARD)));
+        expectProfile(root, profile.getFileName().toString(), 0, !dns, true);
+        expect(nativeStartChecked(id, root, path, fd, 1500, global, !dns) == 0);
+        expect(aliases(fd) == 2 && nativeControl(id, DASHBOARD).contains(global ? "\"mode\":\"global\"" : "\"mode\":\"rule\""));
+        expect(nativeStop(id) == 0 && (id + "/0").equals(events.poll(5, TimeUnit.SECONDS)) && aliases(fd) == 1);
     }
 
     private static void checkRequest(BufferedReader reader, String firstLine) throws Exception {
@@ -286,8 +309,11 @@ public final class NativeBridge {
         expect(nativeStop(6) == 0 && "6/0".equals(events.poll(5, TimeUnit.SECONDS)));
         expect(nativeRevokeSocketProtector() == 0 && nativeRevokeSocketProtector() == 0);
         expect(nativeInstallSocketProtector() == 0);
-        expect(nativeStartGlobalNodes(7, root, root + "/nodes.toml", idle, 1500) == 0);
-        expect(nativeControl(7, DASHBOARD).contains("\"mode\":\"global\""));
+        expect(nativeStartChecked(7, root, profile, idle, 1500, true, false) == 2);
+        checkDnsReplacement(7, root, idle, true, true);
+        checkDnsReplacement(8, root, idle, false, false);
+        expect(nativeStartGlobalNodes(9, root, root + "/nodes.toml", idle, 1500) == 0);
+        expect(nativeControl(9, DASHBOARD).contains("\"mode\":\"global\""));
         expect(aliases(idle) == 2);
         // The parent checks peer EOF after an exit with both descriptors live.
         Runtime.getRuntime().halt(0);

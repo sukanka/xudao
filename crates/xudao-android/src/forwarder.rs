@@ -173,8 +173,15 @@ impl AndroidForwarder {
         mtu: i32,
         options: ForwarderOptions,
     ) -> Result<Self, ForwarderError> {
-        let (mut forwarder, started) =
-            Self::launch(private_dir, path, packet.as_raw_fd(), mtu, options, false)?;
+        let (mut forwarder, started) = Self::launch(
+            private_dir,
+            path,
+            packet.as_raw_fd(),
+            mtu,
+            options,
+            false,
+            None,
+        )?;
         forwarder.wait_ready(started)?;
         Ok(forwarder)
     }
@@ -188,9 +195,15 @@ impl AndroidForwarder {
         mtu: i32,
         options: ForwarderOptions,
         global_nodes: bool,
+        expected_dns: Option<bool>,
     ) -> Result<(Self, Startup), ForwarderError> {
         let (profiles, mut loaded) = config::ProfileLoader::open(private_dir, path, mtu)
             .map_err(|error| ForwarderError::from_code(error.code()))?;
+        // The private file can be replaced after Kotlin configures the interface.
+        // Check the snapshot we will run before duplicating its borrowed TUN fd.
+        if expected_dns.is_some_and(|expected| expected != loaded.config.dns.enable) {
+            return Err(ForwarderError::Config);
+        }
         apply_global_consent(&mut loaded.config, global_nodes)?;
         let tcp_defaults = options.tcp_limits;
         let tcp_limits = config::tcp_limits(&loaded.config, tcp_defaults)

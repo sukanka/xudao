@@ -54,6 +54,7 @@ pub(crate) struct Start {
     pub directory: PathBuf,
     pub profile: PathBuf,
     pub global_nodes: bool,
+    pub expected_dns: Option<bool>,
     pub fd: RawFd,
     pub mtu: i32,
 }
@@ -114,6 +115,7 @@ fn run_session(
             start.mtu,
             options,
             start.global_nodes,
+            start.expected_dns,
         ) {
             Ok(pair) => pair,
             Err(error) => return error.code(),

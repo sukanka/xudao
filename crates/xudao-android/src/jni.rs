@@ -341,7 +341,7 @@ pub extern "system" fn Java_io_xudao_android_NativeBridge_nativeStart<'l>(
     fd: jint,
     mtu: jint,
 ) -> jint {
-    start(env, class, id, (directory, profile), fd, mtu, false)
+    start(env, class, id, (directory, profile), (fd, mtu), false, None)
 }
 
 // SAFETY: matches NativeBridge.nativeStartGlobalNodes(long, String, String, int, int): int.
@@ -355,7 +355,31 @@ pub extern "system" fn Java_io_xudao_android_NativeBridge_nativeStartGlobalNodes
     fd: jint,
     mtu: jint,
 ) -> jint {
-    start(env, class, id, (directory, profile), fd, mtu, true)
+    start(env, class, id, (directory, profile), (fd, mtu), true, None)
+}
+
+// SAFETY: matches NativeBridge.nativeStartChecked(long, String, String, int, int, boolean, boolean): int.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_xudao_android_NativeBridge_nativeStartChecked<'l>(
+    env: EnvUnowned<'l>,
+    class: JClass<'l>,
+    id: jlong,
+    directory: JString<'l>,
+    profile: JString<'l>,
+    fd: jint,
+    mtu: jint,
+    global_nodes: bool,
+    dns_enabled: bool,
+) -> jint {
+    start(
+        env,
+        class,
+        id,
+        (directory, profile),
+        (fd, mtu),
+        global_nodes,
+        Some(dns_enabled),
+    )
 }
 
 fn start<'l>(
@@ -363,9 +387,9 @@ fn start<'l>(
     class: JClass<'l>,
     id: jlong,
     (directory, profile): (JString<'l>, JString<'l>),
-    fd: jint,
-    mtu: jint,
+    (fd, mtu): (jint, jint),
     global_nodes: bool,
+    expected_dns: Option<bool>,
 ) -> jint {
     native_call(env, E_INTERNAL, |env| {
         let (Some(directory), Some(profile)) =
@@ -386,6 +410,7 @@ fn start<'l>(
                 directory,
                 profile,
                 global_nodes,
+                expected_dns,
                 fd,
                 mtu,
             },
