@@ -19,8 +19,6 @@ pub const MAX_PADDING_LENGTH: u64 = 4096;
 
 /// Largest QUIC datagram frame Hysteria2 advertises (Go `MaxDatagramFrameSize`).
 pub const MAX_DATAGRAM_FRAME_SIZE: u64 = 1200;
-/// Initial send scratch size (Go `MaxUDPSize`).
-pub const MAX_UDP_SIZE: usize = 4096;
 
 const MAX_UDP_PAYLOAD: usize = u16::MAX as usize;
 const MAX_INCOMPLETE: usize = 4;
@@ -177,9 +175,15 @@ pub struct UdpMessage {
     pub data: Vec<u8>,
 }
 
-impl UdpMessage {
-    /// Size of everything before the payload.
-    pub fn header_size(&self) -> usize {
+/// Borrow the outbound packet until Quinn takes ownership of each encoded frame.
+pub(crate) struct UdpPacket<'a> {
+    pub session_id: u32,
+    pub addr: &'a str,
+    pub data: &'a [u8],
+}
+
+impl<'a> UdpPacket<'a> {
+    fn header_size(&self) -> usize {
         4 + 2 + 1 + 1 + varint_len(self.addr.len() as u64) + self.addr.len()
     }
 
@@ -187,26 +191,48 @@ impl UdpMessage {
         self.header_size() + self.data.len()
     }
 
-    /// Serialize into `buf`, returning the number of bytes written, or `None`
-    /// if `buf` is too small (Go returns -1).
-    pub fn serialize(&self, buf: &mut [u8]) -> Option<usize> {
-        let total = self.size();
-        if buf.len() < total {
-            return None;
-        }
-        buf[0..4].copy_from_slice(&self.session_id.to_be_bytes());
-        buf[4..6].copy_from_slice(&self.packet_id.to_be_bytes());
-        buf[6] = self.frag_id;
-        buf[7] = self.frag_count;
-        let mut i = 8;
-        i += put_varint_slice(&mut buf[i..], self.addr.len() as u64);
-        buf[i..i + self.addr.len()].copy_from_slice(self.addr.as_bytes());
-        i += self.addr.len();
-        buf[i..i + self.data.len()].copy_from_slice(&self.data);
-        i += self.data.len();
-        Some(i)
+    pub fn encode(&self, packet_id: u16, frag_id: u8, frag_count: u8) -> Bytes {
+        let mut buf = BytesMut::with_capacity(self.size());
+        buf.put_u32(self.session_id);
+        buf.put_u16(packet_id);
+        buf.put_u8(frag_id);
+        buf.put_u8(frag_count);
+        put_varint(&mut buf, self.addr.len() as u64);
+        buf.put_slice(self.addr.as_bytes());
+        buf.put_slice(self.data);
+        buf.freeze()
     }
 
+    /// Validate the whole split before encoding or queuing the first fragment.
+    pub fn fragments(
+        self,
+        packet_id: u16,
+        max_size: usize,
+    ) -> Option<impl ExactSizeIterator<Item = Bytes> + DoubleEndedIterator + 'a> {
+        if self.data.len() > MAX_UDP_PAYLOAD {
+            return None;
+        }
+        let payload = max_size.checked_sub(self.header_size())?;
+        let count = if self.data.len() <= payload {
+            1
+        } else if payload == 0 {
+            return None;
+        } else {
+            u8::try_from(self.data.len().div_ceil(payload)).ok()?
+        };
+        Some((0..count).map(move |id| {
+            let start = usize::from(id) * payload;
+            let end = self.data.len().min(start + payload);
+            let fragment = Self {
+                data: &self.data[start..end],
+                ..self
+            };
+            fragment.encode(packet_id, id, count)
+        }))
+    }
+}
+
+impl UdpMessage {
     /// Parse a UDPMessage from a complete datagram (Go `ParseUDPMessage`).
     pub fn parse(msg: &[u8]) -> Option<UdpMessage> {
         if msg.len() < 8 {
@@ -254,64 +280,6 @@ fn varint_len(v: u64) -> usize {
     } else {
         8
     }
-}
-
-/// Write a varint into the front of `buf`; returns bytes written.
-fn put_varint_slice(buf: &mut [u8], v: u64) -> usize {
-    if v <= 63 {
-        buf[0] = v as u8;
-        1
-    } else if v <= 16383 {
-        buf[0] = (v >> 8) as u8 | 0x40;
-        buf[1] = v as u8;
-        2
-    } else if v <= 1_073_741_823 {
-        buf[0] = (v >> 24) as u8 | 0x80;
-        buf[1] = (v >> 16) as u8;
-        buf[2] = (v >> 8) as u8;
-        buf[3] = v as u8;
-        4
-    } else {
-        buf[0] = (v >> 56) as u8 | 0xc0;
-        buf[1] = (v >> 48) as u8;
-        buf[2] = (v >> 40) as u8;
-        buf[3] = (v >> 32) as u8;
-        buf[4] = (v >> 24) as u8;
-        buf[5] = (v >> 16) as u8;
-        buf[6] = (v >> 8) as u8;
-        buf[7] = v as u8;
-        8
-    }
-}
-
-/// Split a UDP message into fragments no larger than `max_size` bytes on the
-/// wire (Go `FragUDPMessage`). Returns the fragments in order, or an empty
-/// vec if the payload, header or fragment count cannot fit.
-pub fn frag_udp_message(m: &UdpMessage, max_size: usize) -> Vec<UdpMessage> {
-    if m.data.len() > MAX_UDP_PAYLOAD {
-        return Vec::new();
-    }
-    if m.size() <= max_size {
-        return vec![m.clone()];
-    }
-    let max_payload = max_size.saturating_sub(m.header_size());
-    if max_payload == 0 {
-        return Vec::new();
-    }
-    let Ok(frag_count) = u8::try_from(m.data.len().div_ceil(max_payload)) else {
-        return Vec::new();
-    };
-    (0..frag_count)
-        .zip(m.data.chunks(max_payload))
-        .map(|(frag_id, data)| UdpMessage {
-            session_id: m.session_id,
-            packet_id: m.packet_id,
-            frag_id,
-            frag_count,
-            addr: m.addr.clone(),
-            data: data.to_vec(),
-        })
-        .collect()
 }
 
 // Most tunneled QUIC packets need just two fragments. Keep their slots inline.
@@ -537,23 +505,47 @@ mod tests {
         }
     }
 
+    fn packet(data: &[u8]) -> UdpPacket<'_> {
+        UdpPacket {
+            session_id: 0xDEADBEEF,
+            addr: "example.com:53",
+            data,
+        }
+    }
+
     #[test]
     fn udp_message_roundtrip() {
-        let m = msg(b"hello world", 0, 1, 0);
-        let mut buf = vec![0u8; m.size()];
-        let n = m.serialize(&mut buf).unwrap();
-        assert_eq!(n, m.size());
-        let parsed = UdpMessage::parse(&buf[..n]).unwrap();
+        let m = packet(b"hello world");
+        let buf = m.encode(0, 0, 1);
+        assert_eq!(buf.len(), m.size());
+        let parsed = UdpMessage::parse(&buf).unwrap();
         assert_eq!(parsed.session_id, m.session_id);
         assert_eq!(parsed.addr, m.addr);
         assert_eq!(parsed.data, m.data);
     }
 
     #[test]
+    fn udp_retry_keeps_packet_id_when_the_limit_grows_to_fit() {
+        let addr = "a".repeat(64);
+        for data in [b"".as_slice(), b"payload"] {
+            let m = UdpPacket {
+                addr: &addr,
+                ..packet(data)
+            };
+            let limit = 8 + 2 + addr.len() + data.len();
+            let mut frames = m.fragments(0x1234, limit).unwrap();
+            assert_eq!(frames.len(), 1);
+            let frame = frames.next().unwrap();
+            assert_eq!(frame.len(), limit);
+            assert_eq!(&frame[4..10], &[0x12, 0x34, 0, 1, 0x40, 64]);
+            assert_eq!(&frame[10..74], addr.as_bytes());
+            assert_eq!(&frame[74..], data);
+        }
+    }
+
+    #[test]
     fn udp_message_rejects_out_of_range_fragment_ids() {
-        let m = msg(b"tail", 254, 255, 7);
-        let mut buf = vec![0; m.size()];
-        m.serialize(&mut buf).unwrap();
+        let mut buf = packet(b"tail").encode(7, 254, 255).to_vec();
         assert!(UdpMessage::parse(&buf).is_some());
         for (id, count) in [(0, 0), (1, 1), (2, 2), (3, 2), (255, 255)] {
             buf[6..8].copy_from_slice(&[id, count]);
@@ -564,10 +556,8 @@ mod tests {
     #[test]
     fn udp_message_rejects_truncated_and_empty_data() {
         // No payload after the address is invalid (Go uses `<=`).
-        let m = msg(b"", 0, 1, 0);
-        let mut buf = vec![0u8; m.size() + 1];
-        let n = m.serialize(&mut buf).unwrap();
-        assert!(UdpMessage::parse(&buf[..n]).is_none());
+        let buf = packet(b"").encode(0, 0, 1);
+        assert!(UdpMessage::parse(&buf).is_none());
         // Truncated header.
         assert!(UdpMessage::parse(&[0u8; 4]).is_none());
     }
@@ -575,15 +565,17 @@ mod tests {
     #[test]
     fn frag_then_defrag_reassembles() {
         let payload: Vec<u8> = (0..1000u32).map(|i| i as u8).collect();
-        let m = msg(&payload, 0, 1, 7);
+        let m = packet(&payload);
         // Force fragmentation with a small max size.
-        let frags = frag_udp_message(&m, m.header_size() + 100);
-        assert!(frags.len() > 1);
-        assert!(frags.iter().all(|f| f.frag_count as usize == frags.len()));
+        let limit = m.header_size() + 100;
+        let frags = m.fragments(7, limit).unwrap();
+        assert_eq!(frags.len(), 10);
 
         let mut d = Defragger::default();
         let mut out = None;
-        for f in frags {
+        for frame in frags {
+            let f = UdpMessage::parse(&frame).unwrap();
+            assert_eq!(f.frag_count, 10);
             if let Some(full) = d.feed(f) {
                 out = Some(full);
             }
@@ -893,14 +885,20 @@ mod tests {
     #[test]
     fn fragment_count_fits_one_byte_without_truncating_large_datagrams() {
         let payload: Vec<_> = (0..MAX_UDP_PAYLOAD).map(|i| i as u8).collect();
-        let packet = msg(&payload, 0, 1, 42);
-        let header = packet.header_size();
-        assert!(frag_udp_message(&packet, header).is_empty());
-        assert!(frag_udp_message(&packet, header + 256).is_empty());
-        let fragments = frag_udp_message(&packet, header + 257);
+        let m = packet(&payload);
+        let header = m.header_size();
+        assert!(packet(&payload).fragments(42, header).is_none());
+        assert!(packet(&payload).fragments(42, header + 256).is_none());
+        assert!(packet(&[0; MAX_UDP_PAYLOAD + 1])
+            .fragments(42, 1200)
+            .is_none());
+        let fragments = m.fragments(42, header + 257).unwrap();
         assert_eq!(fragments.len(), 255);
         let mut d = Defragger::default();
-        let out = fragments.into_iter().rev().find_map(|f| d.feed(f)).unwrap();
+        let out = fragments
+            .rev()
+            .find_map(|f| d.feed(UdpMessage::parse(&f).unwrap()))
+            .unwrap();
         assert_eq!(out.data, payload);
         assert_eq!(d.bytes, 0);
     }
