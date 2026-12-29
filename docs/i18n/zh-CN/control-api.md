@@ -147,14 +147,17 @@ external-controller-cors:
 
 未设置控制器密钥时，xudao 在 `/connections`、`/memory`、`/traffic` 和 `/logs` 升级到 WebSocket
 前检查浏览器来源。切换模式或组成员、清理缓存、刷新提供者、断开连接、探测代理或组延迟、
-检查提供者健康状态以及访问 `/dns/query` 也会检查来源。跨源请求须匹配 `allow-origins`。
-应用的自定义来源须显式列出。若通过反向代理提供同源 HTTPS 仪表盘，请保留 `Host` 和
+检查提供者健康状态以及访问 `/dns/query` 也会检查来源。跨源请求须匹配 `allow-origins` 中的具体
+条目或显式通配符 `"*"`。这也适用于 `app://dashboard` 等有效的应用自定义来源，以及部分本地
+文件页面或 WebView 发出的 `Origin: null`。其中 `null` 必须小写，在 YAML 中单独列出时须写成
+带引号的字符串 `"null"`。即使使用通配符，格式错误的来源仍会被拒绝。
+
+若通过反向代理提供同源 HTTPS 仪表盘，请保留 `Host` 和
 `Sec-Fetch-Site: same-origin`，或显式允许该来源。跨源请求的来源不在允许列表中，或
 `cross-site`、`same-site` 请求缺少 `Origin` 时，控制器在执行操作前返回 `403 Forbidden`。
 已通过认证的请求、既不携带 `Origin` 也不携带 `Sec-Fetch-Site` 的客户端以及普通 HTTP 快照不受影响。
 
-**CORS 不能替代认证。** 请设置强密钥，仅允许可信的仪表盘来源。
-未设置密钥时，通配符 `*` 允许任意网页来源，即使控制器仅监听回环地址也一样。
+**CORS 不能替代认证。** 未设置密钥时，`"*"` 允许任意有效来源，即使控制器仅监听回环地址也一样。
 
 `GET /dns/query?name=example.org&type=A` 通过当前解析器的上游策略和缓存查询真实 DNS
 记录。类型助记符区分大小写，默认 `A`。省略名称或传空名称会查询根域 `.`。域名使用 ASCII，

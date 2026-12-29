@@ -1036,6 +1036,60 @@ async fn wildcard_cors_rejects_malformed_origins_before_browser_work() {
 }
 
 #[tokio::test]
+async fn wildcard_and_exact_lists_keep_custom_and_opaque_origins() {
+    let mut paths = vec!["/traffic", "/logs", "/connections"];
+    if cfg!(any(target_os = "linux", target_os = "android")) {
+        paths.push("/memory");
+    }
+    async fn delete(address: SocketAddr, origin: &str) -> String {
+        request(
+            address,
+            &format!(
+                "DELETE /connections HTTP/1.1\r\nHost: localhost\r\nOrigin: {origin}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await
+    }
+
+    let (_engine, wildcard) = controller_with_origins(&["*"]).await;
+    for origin in ["app://xudao", "tauri://localhost", "null"] {
+        for path in &paths {
+            let _ =
+                open_websocket(wildcard.address(), path, &format!("Origin: {origin}\r\n")).await;
+        }
+        let response = delete(wildcard.address(), origin).await;
+        assert!(response.starts_with("HTTP/1.1 204"), "{origin}: {response}");
+    }
+
+    let (_engine, exact) = controller_with_origins(&["app://xudao", "null"]).await;
+    for origin in ["app://xudao", "null"] {
+        let response = delete(exact.address(), origin).await;
+        assert!(response.starts_with("HTTP/1.1 204"), "{origin}: {response}");
+    }
+    let response = delete(exact.address(), "tauri://localhost").await;
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+
+    for origins in [&["https://other.example"][..], &[][..]] {
+        let (_engine, restricted) = controller_with_origins(origins).await;
+        for origin in ["app://xudao", "tauri://localhost", "null"] {
+            let response = delete(restricted.address(), origin).await;
+            assert!(
+                response.starts_with("HTTP/1.1 403"),
+                "{origins:?} {origin}: {response}"
+            );
+        }
+    }
+
+    let (_engine, secret) = controller(Some("test-secret")).await;
+    let response = request(
+        secret.address(),
+        "DELETE /connections HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nAuthorization: Bearer wrong\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+}
+
+#[tokio::test]
 async fn explicitly_listed_custom_scheme_origins_stay_functional() {
     let (_engine, server) =
         controller_with_origins(&["tauri://localhost", "app://shell.test"]).await;

@@ -174,16 +174,20 @@ Without a controller secret, xudao checks browser origins before upgrading
 `/connections`, `/memory`, `/traffic` or `/logs`, changing modes or selections,
 flushing caches, refreshing providers, closing connections, running proxy or
 group delay probes, checking provider health or serving `/dns/query`.
-Cross-origin requests must match `allow-origins`. List custom app origins
-explicitly. For a same-origin HTTPS dashboard behind a reverse proxy, preserve
+Cross-origin requests must match an entry in `allow-origins` or its explicit
+wildcard `"*"`. This includes valid custom app origins such as `app://dashboard`
+and the literal lowercase `Origin: null` sent by some local files and WebViews.
+To list that origin in YAML, use the quoted string `"null"`. Malformed origins
+are rejected even with the wildcard.
+
+For a same-origin HTTPS dashboard behind a reverse proxy, preserve
 `Host` and `Sec-Fetch-Site: same-origin` or list its origin. Disallowed origins
 and `cross-site` or `same-site` requests missing `Origin` receive `403 Forbidden`
 before the operation runs. Authenticated requests, clients sending neither
 `Origin` nor `Sec-Fetch-Site`, and ordinary HTTP snapshots are unaffected.
 
-**CORS cannot replace authentication.** Set a strong secret and allow only
-trusted dashboard origins. On a controller without a secret, `*` allows
-arbitrary web origins even on loopback.
+**CORS cannot replace authentication.** On a controller without a secret,
+`"*"` permits any valid origin, even on loopback.
 
 `GET /dns/query?name=example.org&type=A` returns real DNS records from the
 current resolver, including its nameserver policy and cache. `type` defaults
