@@ -285,7 +285,13 @@ mod tests {
         // foreign file credentials to a short-lived thread in this netns.
         let socket = std::thread::spawn(move || {
             // SAFETY: setfsuid takes a numeric UID and affects only this thread.
-            unsafe { libc::setfsuid(65534) };
+            // Passing the invalid UID reads back the current value without changing it.
+            let fsuid = unsafe {
+                libc::setfsuid(65534);
+                libc::setfsuid(libc::uid_t::MAX)
+            };
+            assert_eq!(fsuid, 65534, "the fixture needs a mapped foreign UID");
+            assert_ne!(rustix::process::geteuid().as_raw(), 65534);
             Socket::new(Domain::for_address(target), Type::DGRAM, None)
         })
         .join()
@@ -434,7 +440,45 @@ mod tests {
         ).unwrap();
         let rules = || run_ip_program(None, &["rule", "show"]).unwrap();
         let foreign = rules();
+        let peers = [
+            (&v4, "192.0.2.1", "192.0.2.2", "198.51.100.77"),
+            (&v6, "2001:db8::1", "2001:db8::2", "2001:db8:1::77"),
+        ];
+        // The resolver-port exemption is local only. Prove that remote 1053
+        // takes the ordinary loopback fallback before simulating LAN traffic.
+        {
+            let _control = start().unwrap();
+            for (listener, source, dest, _) in peers {
+                let client = UdpSocket::bind((source, 0)).unwrap();
+                client.send_to(b"remote", (dest, 1053)).unwrap();
+                let mut bytes = [0; 16];
+                let (len, peer) = listener.recv_from(&mut bytes).unwrap();
+                assert_eq!(&bytes[..len], b"remote");
+                assert_eq!(peer, client.local_addr().unwrap());
+            }
+            assert_eq!(packets("xudao udp socket fallback"), 2);
+            assert_eq!(packets("xudao udp socket forwarded"), 0);
+            assert_eq!(packets("lan"), 0);
+        }
         let guard = start().unwrap();
+        // Both veth ends live in this namespace. Let only the synthetic LAN
+        // tuples leave vtx unmarked and count vrx ingress before TPROXY.
+        run_nft(
+            "add chain inet probe early { type filter hook prerouting priority mangle - 1; }\n",
+        )
+        .unwrap();
+        for (listener, _, dest, remote) in peers {
+            let proto = if listener.local_addr().unwrap().is_ipv4() {
+                "ip"
+            } else {
+                "ip6"
+            };
+            let tuple = format!("{proto} saddr {remote} {proto} daddr {dest} udp dport 1053");
+            run_nft(&format!(
+                "insert rule inet xudao output_udp oifname \"vtx\" meta mark 0 {tuple} return\n\
+                 add rule inet probe early iifname \"vrx\" meta mark 0 {tuple} counter comment \"lan {proto}\"\n"
+            )).unwrap();
+        }
         guard.check_capture().unwrap();
         assert_eq!(guard.routes.len(), 2);
         assert!(
@@ -443,10 +487,7 @@ mod tests {
                 .iter()
                 .all(|route| !route.udp && route.device == "lo")
         );
-        for (listener, source, dest, remote) in [
-            (&v4, "192.0.2.1", "192.0.2.2", "198.51.100.77"),
-            (&v6, "2001:db8::1", "2001:db8::2", "2001:db8:1::77"),
-        ] {
+        for (listener, source, dest, remote) in peers {
             let client = UdpSocket::bind((source, 0)).unwrap();
             let resolver = UdpSocket::bind((listener.local_addr().unwrap().ip(), 1053)).unwrap();
             resolver
@@ -480,8 +521,6 @@ mod tests {
             assert_eq!(&bytes[..len], b"fallback");
             assert_eq!(peer, client.local_addr().unwrap());
 
-            // Output exempts the DNS listener port, so this unmarked datagram
-            // crosses the veth pair and enters as ordinary forwarded traffic.
             let lan = transparent_listener(remote.parse().unwrap());
             lan.send_to(b"forwarded", (dest, 1053)).unwrap();
             let (len, peer) = listener.recv_from(&mut bytes).unwrap();
@@ -500,6 +539,10 @@ mod tests {
         assert_eq!(packets("xudao udp socket fallback"), 2);
         assert_eq!(packets("xudao udp socket forwarded"), 2);
         assert_eq!(packets("leaked"), 0);
+        // Each family sends a good datagram and a competing-socket probe.
+        // IPv4 also exercises a missing listener after the sockets close.
+        assert_eq!(packets("lan ip"), 3);
+        assert_eq!(packets("lan ip6"), 2);
         assert_eq!(packets("lan"), 2);
         assert_eq!(packets("bypass"), 2);
         ip("-6 rule del pref 100 fwmark 1/1 table 2023 protocol 242");
