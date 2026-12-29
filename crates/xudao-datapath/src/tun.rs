@@ -12,17 +12,20 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
+use std::future::poll_fn;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::task::{Poll, ready};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use ipnet::IpNet;
 use socket2::{Domain, Protocol, Socket, Type};
+use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc::error::TrySendError;
@@ -478,19 +481,10 @@ fn start_inner(
             (kernel, UdpBackend::Socket(sockets), reader, writer)
         }
         _ => {
-            let mut tun = TunDevice::create(
+            let tun = TunDevice::create(
                 options.tun_device.as_deref(),
                 options.tun_mtu.unwrap_or(DEFAULT_MTU),
             )?;
-            let file = tun
-                .take_file()
-                .ok_or_else(|| DataPathError::Tun("TUN descriptor is missing".into()))?;
-            // SAFETY: AsyncFd takes sole ownership of the newly opened,
-            // nonblocking TUN descriptor until deregistration and close.
-            let fd =
-                Arc::new(unsafe { AsyncFd::register(file) }.map_err(|error| {
-                    DataPathError::Tun(format!("cannot register TUN fd: {error}"))
-                })?);
             let kernel = capture.with_tun(UdpCapture {
                 device: &tun.name,
                 ipv6: ipv6_udp,
@@ -498,8 +492,8 @@ fn start_inner(
                 route_exclude: &options.route_exclude,
             })?;
             let (reader, writer) = spawn_udp(
-                reader_loop(Arc::clone(&fd), relay),
-                writer_loop(fd, replies),
+                reader_loop(Arc::downgrade(&tun.fd), relay),
+                writer_loop(Arc::downgrade(&tun.fd), replies),
             );
             (kernel, UdpBackend::Tun(tun), reader, writer)
         }
@@ -656,7 +650,39 @@ impl WriterReplies {
     }
 }
 
-async fn writer_loop(tun: Arc<AsyncFd<File>>, mut replies: WriterReplies) {
+// Aborting a Tokio task does not synchronously drop its future. Borrow the
+// descriptor only for a nonblocking poll so sleeping tasks cannot keep the
+// nonpersistent link alive after the server drops. There is one waiter per side.
+async fn tun_io(
+    tun: &Weak<AsyncFd<File>>,
+    interest: Interest,
+    mut operation: impl FnMut(&File) -> io::Result<usize>,
+) -> Option<io::Result<usize>> {
+    poll_fn(|cx| {
+        let Some(fd) = tun.upgrade() else {
+            return Poll::Ready(None);
+        };
+        let readiness = if interest.is_readable() {
+            fd.poll_read_ready(cx)
+        } else {
+            fd.poll_write_ready(cx)
+        };
+        let mut guard = match ready!(readiness) {
+            Ok(guard) => guard,
+            Err(error) => {
+                tracing::debug!(%error, ?interest, "TUN readiness failed");
+                return Poll::Ready(None);
+            }
+        };
+        let result = guard.try_io(|inner| operation(inner.get_ref()));
+        Poll::Ready(Some(
+            result.unwrap_or_else(|_| Err(io::ErrorKind::WouldBlock.into())),
+        ))
+    })
+    .await
+}
+
+async fn writer_loop(tun: Weak<AsyncFd<File>>, mut replies: WriterReplies) {
     let mut buffer = vec![0; MAX_IP_PACKET];
     while let Some(reply) = replies.recv().await {
         let Some(packet) = reply.encode(&mut buffer) else {
@@ -664,72 +690,54 @@ async fn writer_loop(tun: Arc<AsyncFd<File>>, mut replies: WriterReplies) {
         };
         let mut attempts = 0;
         loop {
-            let mut readiness = match tun.writable().await {
-                Ok(readiness) => readiness,
-                Err(error) => {
-                    tracing::debug!(%error, "TUN writer stopped");
-                    return;
-                }
+            let Some(result) =
+                tun_io(&tun, Interest::WRITABLE, |mut file| file.write(packet)).await
+            else {
+                return;
             };
-            match readiness.try_io(|inner| {
-                let mut file = inner.get_ref();
-                file.write(packet)
-            }) {
-                Ok(Ok(written)) if written == packet.len() => break,
-                Ok(Ok(written)) => {
+            match result {
+                Ok(written) if written == packet.len() => break,
+                Ok(written) => {
                     tracing::debug!(written, expected = packet.len(), "TUN short write");
                     break;
                 }
-                Ok(Err(error)) => {
-                    tracing::debug!(%error, "TUN write failed");
-                    break;
-                }
-                Err(_) if attempts < READY_RETRIES => {
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && attempts < READY_RETRIES =>
+                {
                     attempts += 1;
                     continue;
                 }
-                Err(_) => break,
+                Err(error) => {
+                    tracing::debug!(%error, "TUN write failed");
+                    break;
+                }
             }
         }
     }
 }
 
-async fn reader_loop(tun: Arc<AsyncFd<File>>, relay: UdpRelay) {
+async fn reader_loop(tun: Weak<AsyncFd<File>>, relay: UdpRelay) {
     let mut buffer = vec![0u8; READ_BUFFER];
-    let mut attempts = 0;
     loop {
-        let mut readiness = match tun.readable().await {
-            Ok(readiness) => readiness,
-            Err(error) => {
-                tracing::debug!(%error, "TUN reader stopped");
-                return;
-            }
+        let Some(result) =
+            tun_io(&tun, Interest::READABLE, |mut file| file.read(&mut buffer)).await
+        else {
+            return;
         };
-        match readiness.try_io(|inner| {
-            let mut file = inner.get_ref();
-            file.read(&mut buffer)
-        }) {
-            Ok(Ok(0)) => {
+        match result {
+            Ok(0) => {
                 tracing::debug!("TUN reader reached EOF");
                 return;
             }
-            Ok(Ok(length)) => {
-                attempts = 0;
+            Ok(length) => {
                 if let Some(packet) = parse_udp(&buffer[..length]) {
                     relay.dispatch(packet);
                 }
             }
-            Ok(Err(error)) => {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(error) => {
                 tracing::debug!(%error, "TUN read failed");
                 return;
-            }
-            Err(_) if attempts < READY_RETRIES => {
-                attempts += 1;
-                continue;
-            }
-            Err(_) => {
-                attempts = 0;
-                continue;
             }
         }
     }
@@ -1378,7 +1386,9 @@ fn checksum(data: &[u8]) -> u16 {
 
 struct TunDevice {
     name: String,
-    file: Option<File>,
+    // Closing this nonpersistent TUN removes only the owned link, even when
+    // an unrelated device has since taken its original name.
+    fd: Arc<AsyncFd<File>>,
 }
 
 fn open_tun_file() -> io::Result<File> {
@@ -1429,24 +1439,18 @@ impl TunDevice {
         let mtu = mtu.to_string();
         nft::run_ip(&["link", "set", "dev", name, "up", "mtu", &mtu])?;
         tune_rp_filter(name)?;
+        Self::register(name, file)
+    }
 
+    fn register(name: &str, file: File) -> Result<Self, DataPathError> {
+        // SAFETY: AsyncFd owns the newly opened nonblocking TUN descriptor
+        // until deregistration and close.
+        let fd = unsafe { AsyncFd::register(file) }
+            .map_err(|error| DataPathError::Tun(format!("cannot register TUN fd: {error}")))?;
         Ok(Self {
             name: name.to_string(),
-            file: Some(file),
+            fd: Arc::new(fd),
         })
-    }
-
-    fn take_file(&mut self) -> Option<File> {
-        self.file.take()
-    }
-}
-
-impl Drop for TunDevice {
-    fn drop(&mut self) {
-        // Close the descriptor first; the link is non-persistent. The explicit
-        // delete also covers setups where the descriptor was moved elsewhere.
-        self.file.take();
-        let _ = nft::run_ip(&["link", "del", "dev", &self.name]);
     }
 }
 
@@ -1658,6 +1662,33 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn pending_udp_tasks_release_tun_without_an_executor_turn() {
+        use std::os::fd::OwnedFd;
+
+        let (device, _peer) = tokio::net::UnixDatagram::pair().unwrap();
+        let file = File::from(OwnedFd::from(device.into_std().unwrap()));
+        let tun = TunDevice::register("fixture", file).unwrap();
+        let fd = Arc::downgrade(&tun.fd);
+        let (record, _flows) = mpsc::channel(1);
+        let (relay, replies) = UdpRelay::new(
+            "transparent".into(),
+            7893,
+            None,
+            Arc::new(RecordFlow(record)),
+        );
+        let (reader, writer) = spawn_udp(
+            reader_loop(fd.clone(), relay),
+            writer_loop(fd.clone(), replies),
+        );
+        tokio::task::yield_now().await;
+        assert!(!reader.is_finished() && !writer.is_finished());
+        reader.abort();
+        writer.abort();
+        drop(tun);
+        assert!(fd.upgrade().is_none());
     }
 
     fn fill_flow_table(relay: &UdpRelay) -> mpsc::Receiver<Vec<u8>> {
