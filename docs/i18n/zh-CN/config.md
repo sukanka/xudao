@@ -1210,6 +1210,8 @@ HTTP 和混合入站转发明文 HTTP 时，若存在访问策略（包括免认
 `GET /group` 列出配置中的代理组和运行时生成的代理组。`GET /group/<name>` 和
 `GET /group/<name>/` 按组名精确匹配，只有 `GLOBAL` 别名不区分大小写。
 `GET /group/GLOBAL` 返回该组的详情。如果 `GLOBAL` 是独立出站，该接口返回 `404`。
+对于嵌套组，`now` 表示选中的成员，`delay` 和 `history` 取自该成员 TCP 路径的最终出站。
+没有当前测量值时，`delay` 为 `0`。定时检查失败会记录延迟 `0`，仪表盘发起的探测只记录成功结果。
 
 - `PUT /proxies/{name}` 只更换组成员，不切换路由模式。对 `select`、`url-test` 和 `fallback` 组，
   发送 `all` 中的成员名，例如 `{"name":"auto"}`，成功返回 `200 OK` 和 `{}`。

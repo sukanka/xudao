@@ -55,9 +55,10 @@ curl http://127.0.0.1:9090/providers/proxies/subscription/healthcheck
 `/proxies` 与 `/providers/proxies` 为同一 provider 节点返回相同的 `alive`、
 `delay` 和最近的 `history`。`/proxies` 也会返回代理组配置的 `icon`。代理组还包含
 `type`、`now`、`all`、`alive`、`delay` 和 `history`；`url-test` 和 `fallback` 组还包含
-`fixed`，表示手动固定的成员，自动选择时为空字符串。`now` 返回实际路由，
-健康回退生效时可能与 `fixed` 不同。由于健康状态按出站记录，代理组的
-延迟和历史反映其当前选中的成员。`GET /proxies/<name>` 返回单个代理或组的同一对象，名称未知时返回
+`fixed`，表示手动固定的成员，自动选择时为空字符串。`now` 返回选中的成员名称，
+健康回退生效时可能与 `fixed` 不同。对于嵌套组，`delay` 和 `history` 取自当前 TCP 路径的
+最终出站。若该出站没有当前测量值，`delay` 为 `0`。读取预览不会消耗 `load-balance` 组的轮换次数。
+`GET /proxies/<name>` 返回单个代理或组的同一对象，名称未知时返回
 404。`/providers/proxies`、`/providers/proxies/<name>`、`/providers/rules`
 和 `/providers/rules/<name>` 提供 Clash 兼容的 provider 元数据，包括每个节点
 的类型、存活状态、延迟、历史和规则数量。`/rules` 返回配置的规则而非展开后的

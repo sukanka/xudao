@@ -1342,7 +1342,8 @@ selection cannot guarantee site verification, risk checks or captcha outcomes.
 `/proxies` and `/providers/proxies` show the same per-node `alive`, `delay`
 (milliseconds), and `history` (up to 10 entries with `time` and `delay`). An
 unchecked node is initially alive with delay `0` and an empty history. A failed
-check records delay `0` and marks the node dead. The group failure threshold
+scheduled check records delay `0` and marks the node dead. Only successful
+dashboard probes update history. The group failure threshold
 applies to group routing. Active connections are exposed through `/connections`.
 Rule counts are exposed through `/providers/rules`.
 
@@ -3228,8 +3229,9 @@ active group. `GET /group/<name>` and `GET /group/<name>/` match group names
 exactly, except for the case-insensitive `GLOBAL` alias. A missing group or
 a standalone outbound returns 404. `GET /proxies/<name>` returns one proxy or
 group. Group objects include `type`, `now`, `all`, `alive`, `delay`, `history`,
-`hidden`, `udp`, and an optional `icon`. Group delay and history reflect the selected
-member because the engine stores health per outbound.
+`hidden`, `udp`, and an optional `icon`. For a nested group, `now` names its
+selected member. `delay` and `history` come from the final outbound on that
+member's TCP path. A missing measurement gives `0` for `delay`.
 `GET /proxies/<name>/delay` probes the selected route and returns
 `{"delay":<ms>}` or 504 on failure. `GET /group/<name>/delay` returns a
 name-to-delay map and reports failed or untested members as `0`. Dashboard

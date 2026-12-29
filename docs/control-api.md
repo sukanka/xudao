@@ -58,10 +58,12 @@ its exact name. Both routes accept a trailing slash.
 recent `history` for each provider node. `/proxies` includes `icon` for groups
 that set one. Groups also carry `type`, `now`, `all`, `alive`, `delay`, and
 `history`; `url-test` and `fallback` groups also carry `fixed`, the manually
-fixed member or an empty string when automatic. `now` reports the actual route
-and can differ from `fixed` while health fallback applies. A group's delay and
-history reflect its currently selected member because health is recorded per
-outbound. `GET /proxies/<name>` returns the same object for one
+fixed member or an empty string when automatic. `now` names the selected member
+and can differ from `fixed` while health fallback applies. For nested groups,
+`delay` and `history` follow the selected TCP path to its final outbound.
+If that outbound has no current measurement, `delay` is `0`. Reading the
+preview does not advance a `load-balance` group.
+`GET /proxies/<name>` returns the same object for one
 proxy or group and 404s when the name is unknown. `/providers/proxies`,
 `/providers/proxies/<name>`, `/providers/rules`, and `/providers/rules/<name>`
 expose Clash-compatible provider metadata, including per-node type, liveness,
