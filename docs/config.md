@@ -3089,11 +3089,14 @@ their traffic to loopback.
   not identify a reply.
 - Android VPN applies its own port 53 capture when DNS is enabled.
   [Mihomo TUN reference](https://wiki.metacubex.one/config/inbound/tun/) · [Android VPN DNS](android-udp.md)
-- If no transparent inbound exists, an implicit transparent TCP listener starts
-  at `0.0.0.0:7893` (up to ten consecutive ports are tried). It also binds a
-  v6-only `[::]:7893` socket with `IPV6_V6ONLY=1` on the same port. An explicit
-  `0.0.0.0` listener gets the same v6-only sibling; a specific explicit IPv4
-  address captures IPv4 only, and an explicit IPv6 listener captures IPv6.
+- Without a transparent inbound, the hybrid TCP listener tries up to ten
+  consecutive ports starting at `0.0.0.0:7893`. A `0.0.0.0` listener also
+  binds an IPv6-only socket on the chosen port when IPv6 is available.
+- Transparent TCP capture follows the bound sockets. A specific IPv4 address
+  or IPv4-mapped IPv6 address captures IPv4 only. A specific native IPv6
+  address captures IPv6 only. The `[::]` wildcard covers both families when
+  `IPV6_V6ONLY=0` and only IPv6 when it is `1`. Local DNS redirects and UDP
+  capture have separate coverage.
 - When an IPv6 listener is bound, the IPv6 `fwmark 0x1/0x1` policy rule and the
   `local ::/0` route must install successfully or startup fails. If the host has
   IPv6 disabled, the implicit hybrid listener uses IPv4 only.
@@ -3116,6 +3119,8 @@ their traffic to loopback.
 - For TUN replies to LAN clients, use loose (`2`) or disabled (`0`)
   `net.ipv4.conf.all.rp_filter`. The datapath disables `rp_filter` on its TUN
   interface and warns when the global value is strict.
+- On shutdown, xudao closes its descriptor for the nonpersistent TUN. A
+  replacement interface that reuses the same name stays in place.
 
 The [root-only e2e harness](features.md#udp-support) `tests/netns/udp_hybrid.sh`
 covers local and forwarded IPv4/IPv6 TCP, IPv6 UDP, local and forwarded TCP DNS
