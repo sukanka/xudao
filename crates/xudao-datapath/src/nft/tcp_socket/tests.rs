@@ -55,7 +55,7 @@ fn socket_selection_preserves_exemptions_and_both_udp_backends() {
         let legacy = script(7891, dns, true, true, capture);
         assert!(!legacy.contains("tcp socket"));
         assert!(!legacy.contains("0x41"));
-        let rules = capture_script(7891, dns, true, true, capture, TCP.rules());
+        let rules = capture_script(7891, dns, true, Families::DUAL, capture, TCP.rules());
         let nat = chain_body(&rules, "output_nat");
         let (before, after) = nat.split_once(SELECT_V4).unwrap();
         for exemption in [
@@ -117,7 +117,14 @@ fn socket_selection_preserves_exemptions_and_both_udp_backends() {
 
 #[test]
 fn only_verified_original_tcp_can_reach_the_owner_exception() {
-    let rules = capture_script(7891, None, false, true, Capture::Tun(tun()), TCP.rules());
+    let rules = capture_script(
+        7891,
+        None,
+        false,
+        Families::DUAL,
+        Capture::Tun(tun()),
+        TCP.rules(),
+    );
     let route = chain_body(&rules, "output_tcp");
     assert!(route.contains("type route hook output priority -99;"));
     assert!(route.contains("meta mark 0x4 return"));
@@ -182,7 +189,7 @@ fn absent_families_preserve_redirect_and_invalid_ports_fail_without_setup() {
             7891,
             None,
             false,
-            true,
+            Families::DUAL,
             Capture::Socket(sockets()),
             tcp.rules(),
         );
@@ -205,7 +212,7 @@ fn absent_families_preserve_redirect_and_invalid_ports_fail_without_setup() {
                 7891,
                 Some(dns(1053, true)),
                 false,
-                ipv6,
+                Families { v4: true, v6: ipv6 },
                 TcpSocketUdp::Tun(tun()),
                 tcp
             )
@@ -217,7 +224,14 @@ fn absent_families_preserve_redirect_and_invalid_ports_fail_without_setup() {
         ..sockets()
     };
     assert!(matches!(
-        prepare_tcp_socket(7891, None, false, true, TcpSocketUdp::Socket(invalid), TCP),
+        prepare_tcp_socket(
+            7891,
+            None,
+            false,
+            Families::DUAL,
+            TcpSocketUdp::Socket(invalid),
+            TCP
+        ),
         Err(DataPathError::ZeroPort)
     ));
 }
@@ -341,12 +355,19 @@ fn netns_existing_foreign_connections_keep_their_mark_and_path() {
     run_nft("delete table inet old_fw\n").unwrap();
     for socket in [true, false] {
         let guard = if socket {
-            prepare_tcp_socket(7891, None, false, true, TcpSocketUdp::Tun(tun()), TCP)
-                .unwrap()
-                .activate()
-                .unwrap()
+            prepare_tcp_socket(
+                7891,
+                None,
+                false,
+                Families::DUAL,
+                TcpSocketUdp::Tun(tun()),
+                TCP,
+            )
+            .unwrap()
+            .activate()
+            .unwrap()
         } else {
-            apply(7891, None, false, true, None).unwrap()
+            apply(7891, None, false, Families::DUAL, None).unwrap()
         };
         guard.check_capture().unwrap();
         let before = packets("foreign");
@@ -371,10 +392,17 @@ fn netns_clearing_the_mark_on_syn_ack_preserves_delivery() {
         v4_port: Some(v4.local_addr().unwrap().port()),
         v6_port: Some(v6.local_addr().unwrap().port()),
     };
-    let guard = prepare_tcp_socket(7891, None, false, true, TcpSocketUdp::Tun(tun()), tcp)
-        .unwrap()
-        .activate()
-        .unwrap();
+    let guard = prepare_tcp_socket(
+        7891,
+        None,
+        false,
+        Families::DUAL,
+        TcpSocketUdp::Tun(tun()),
+        tcp,
+    )
+    .unwrap()
+    .activate()
+    .unwrap();
     run_nft(
         "add table inet late\n\
          add chain inet late out { type filter hook output priority 10; }\n\
@@ -417,8 +445,15 @@ fn netns_pending_syn_cannot_escape_on_legacy_restart() {
          add chain inet observe wire { type filter hook postrouting priority 10; }\n\
          add rule inet observe wire oifname != \"lo\" tcp dport 19090 counter comment \"escaped\"\n",
     ).unwrap();
-    let prepared =
-        prepare_tcp_socket(7891, None, false, true, TcpSocketUdp::Tun(tun()), tcp).unwrap();
+    let prepared = prepare_tcp_socket(
+        7891,
+        None,
+        false,
+        Families::DUAL,
+        TcpSocketUdp::Tun(tun()),
+        tcp,
+    )
+    .unwrap();
     let link = crate::ebpf::TcpSocketLink::attach(Some(private.as_fd()), None).unwrap();
     let guard = prepared.activate_tcp_socket(link, None).unwrap();
     let client = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
@@ -437,9 +472,9 @@ fn netns_pending_syn_cannot_escape_on_legacy_restart() {
     run_nft("flush chain inet observe later\n").unwrap();
     for udp_socket in [false, true] {
         let legacy = if udp_socket {
-            apply_udp_socket(7891, None, false, true, sockets()).unwrap()
+            apply_udp_socket(7891, None, false, Families::DUAL, sockets()).unwrap()
         } else {
-            apply(7891, None, false, true, Some(tun())).unwrap()
+            apply(7891, None, false, Families::DUAL, Some(tun())).unwrap()
         };
         legacy.check_capture().unwrap();
         let before = packets("retry");
@@ -468,7 +503,7 @@ fn netns_pending_syn_cannot_escape_on_legacy_restart() {
         7891,
         None,
         false,
-        true,
+        Families::DUAL,
         TcpSocketUdp::Tun(tun()),
         TcpSocketCapture {
             v4_port: Some(replacement.local_addr().unwrap().port()),
@@ -510,7 +545,16 @@ fn netns_pending_syn_cannot_escape_on_legacy_restart() {
 #[ignore = "requires sudo -n unshare -n with XUDAO_TCP_SOCKET_NETNS=1"]
 fn netns_tcp_socket_conflicts_and_rollback() {
     namespace();
-    let prepare = || prepare_tcp_socket(7891, None, false, true, TcpSocketUdp::Tun(tun()), TCP);
+    let prepare = || {
+        prepare_tcp_socket(
+            7891,
+            None,
+            false,
+            Families::DUAL,
+            TcpSocketUdp::Tun(tun()),
+            TCP,
+        )
+    };
     let clean = || {
         assert!(health::table_listing(health::deadline()).unwrap().is_none());
         for family in ["-4", "-6"] {
@@ -631,7 +675,7 @@ fn netns_health_tracks_foreign_reservations_during_lan_reload() {
             ..sockets()
         }),
     ] {
-        let guard = prepare_tcp_socket(7891, None, false, true, udp, TCP)
+        let guard = prepare_tcp_socket(7891, None, false, Families::DUAL, udp, TCP)
             .unwrap()
             .activate()
             .unwrap();
@@ -729,7 +773,7 @@ fn netns_foreign_socket_and_policy_loss_fail_closed() {
         7891,
         None,
         false,
-        false,
+        Families::V4,
         TcpSocketUdp::Socket(sockets()),
         tcp,
     )
@@ -772,7 +816,8 @@ fn netns_tcp_socket_fallback_and_cleanup() {
             v6_port: Some(v6.local_addr().unwrap().port()),
         };
         let prepared =
-            prepare_tcp_socket(7891, Some(dns(1053, true)), true, true, udp, tcp).unwrap();
+            prepare_tcp_socket(7891, Some(dns(1053, true)), true, Families::DUAL, udp, tcp)
+                .unwrap();
         assert_eq!(
             prepared.routes.len(),
             if matches!(udp, TcpSocketUdp::Tun(_)) {

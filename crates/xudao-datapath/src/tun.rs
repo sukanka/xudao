@@ -89,6 +89,8 @@ pub struct HybridOptions {
 
 pub struct HybridServer {
     local_addr: SocketAddr,
+    #[cfg(feature = "ebpf")]
+    ipv4_tcp: bool,
     // The kernel guard stops capture and detaches TCX before the listeners
     // and their sockets (or the TUN device) are released.
     kernel: nft::Guard,
@@ -117,8 +119,8 @@ impl ListenerTasks {
     }
 
     #[cfg(any(feature = "ebpf", test))]
-    fn ipv4_tcp_running(&self, local_addr: SocketAddr) -> bool {
-        local_addr.is_ipv4() && !self.tcp.is_finished()
+    fn ipv4_tcp_running(&self, ipv4_tcp: bool) -> bool {
+        ipv4_tcp && !self.tcp.is_finished()
     }
 
     fn check(&self) -> io::Result<()> {
@@ -177,7 +179,7 @@ impl HybridServer {
 
     #[cfg(feature = "ebpf")]
     pub(crate) fn ipv4_tcp_capture_is_running(&self) -> bool {
-        self.tasks.ipv4_tcp_running(self.local_addr)
+        self.tasks.ipv4_tcp_running(self.ipv4_tcp)
     }
 
     /// Name of the owned TUN, or the empty string for socket capture.
@@ -315,7 +317,7 @@ struct Capture {
     port: u16,
     dns: Option<nft::DnsRedirect>,
     block_quic: bool,
-    ipv6_tcp: bool,
+    families: nft::Families,
     #[cfg(feature = "ebpf")]
     tcp: Option<tproxy::socket::Listeners>,
 }
@@ -331,7 +333,7 @@ impl Capture {
             self.port,
             self.dns,
             self.block_quic,
-            self.ipv6_tcp,
+            self.families,
             Some(udp),
         )
     }
@@ -347,7 +349,7 @@ impl Capture {
             (guard, Some(link))
         } else {
             let guard =
-                nft::prepare_udp_socket(self.port, self.dns, self.block_quic, self.ipv6_tcp, udp)?;
+                nft::prepare_udp_socket(self.port, self.dns, self.block_quic, self.families, udp)?;
             (guard, None)
         };
         let (v4, v6) = sockets.listeners();
@@ -370,7 +372,7 @@ impl Capture {
             self.port,
             self.dns,
             self.block_quic,
-            self.ipv6_tcp,
+            self.families,
             udp,
             nft::TcpSocketCapture { v4_port, v6_port },
         )?;
@@ -398,9 +400,7 @@ fn start_inner(
         Some(listener) => Some(listener.local_addr()?),
         None => None,
     };
-    // A second v6-only listener captures IPv6 alongside the IPv4 listener. An
-    // explicit IPv6 listener is also treated as IPv6-capable.
-    let ipv6_tcp = listener_v6.is_some() || local_addr.is_ipv6();
+    let families = tproxy::listener_families(&listener, local_addr, listener_v6.is_some())?;
 
     let dns_listener = options
         .dns
@@ -417,7 +417,7 @@ fn start_inner(
     };
     if dns_targets.tcp.is_some()
         && let Some(redirect) = dns_redirect
-        && ((local_addr.is_ipv4() && !redirect.tcp_v4) || (ipv6_tcp && !redirect.tcp_v6))
+        && ((families.v4 && !redirect.tcp_v4) || (families.v6 && !redirect.tcp_v6))
     {
         tracing::warn!(
             redirect_ipv4 = redirect.tcp_v4,
@@ -440,10 +440,10 @@ fn start_inner(
         port: tcp_port,
         dns: dns_redirect,
         block_quic: options.block_quic,
-        ipv6_tcp,
+        families,
         #[cfg(feature = "ebpf")]
         tcp: matches!(mode, CaptureMode::TcpSocket | CaptureMode::BothSockets)
-            .then(|| tproxy::socket::Listeners::bind(local_addr, listener_v6.is_some()))
+            .then(|| tproxy::socket::Listeners::bind(families))
             .transpose()
             .map_err(DataPathError::TcpSocketCapture)?,
     };
@@ -529,8 +529,8 @@ fn start_inner(
     if !tcp_sockets.is_empty() {
         tracing::info!(
             tcp_port,
-            ipv4_tcp = local_addr.is_ipv4(),
-            ipv6_tcp,
+            ipv4_tcp = families.v4,
+            ipv6_tcp = families.v6,
             udp_socket = matches!(udp, UdpBackend::Socket(_)),
             "eBPF TCP socket datapath started"
         );
@@ -539,7 +539,7 @@ fn start_inner(
         UdpBackend::Tun(tun) => tracing::info!(
             device = %tun.name,
             tcp_port,
-            ipv6_tcp,
+            ipv6_tcp = families.v6,
             ipv6_udp,
             local_addr_v6 = ?local_addr_v6,
             dns_hijack_tcp = dns_targets.tcp.is_some(),
@@ -549,7 +549,7 @@ fn start_inner(
         #[cfg(feature = "ebpf")]
         UdpBackend::Socket(_) => tracing::info!(
             tcp_port,
-            ipv6_tcp,
+            ipv6_tcp = families.v6,
             ipv6_udp,
             dns_hijack_tcp = dns_targets.tcp.is_some(),
             dns_hijack_udp = dns_targets.udp.is_some(),
@@ -559,6 +559,8 @@ fn start_inner(
 
     Ok(HybridServer {
         local_addr,
+        #[cfg(feature = "ebpf")]
+        ipv4_tcp: families.v4,
         kernel,
         #[cfg(feature = "ebpf")]
         tcp_sockets,
@@ -1748,8 +1750,8 @@ mod tests {
                 writer: idle(),
             };
             tasks.check().expect("healthy listeners");
-            assert!(tasks.ipv4_tcp_running(v4_client()));
-            assert!(!tasks.ipv4_tcp_running(v6_client()));
+            assert!(tasks.ipv4_tcp_running(true));
+            assert!(!tasks.ipv4_tcp_running(false));
             let stopped = match index {
                 0 => &mut tasks.tcp,
                 1 => tasks.tcp_v6.as_mut().expect("sibling"),
@@ -1759,7 +1761,7 @@ mod tests {
             stopped.abort();
             assert!(stopped.await.expect_err("stopped").is_cancelled());
             assert!(tasks.check().is_err());
-            assert_eq!(tasks.ipv4_tcp_running(v4_client()), index != 0);
+            assert_eq!(tasks.ipv4_tcp_running(true), index != 0);
             assert_eq!(tasks.udp_running(), index < 2);
 
             let remaining = [
@@ -2021,7 +2023,7 @@ mod tests {
         let start = || start_inner(&options, (true, true), CaptureMode::UdpSocket);
         // Without CAP_BPF or CAP_SYS_ADMIN even attempting attachment would
         // return UdpSocketLink, masking either of these conflicts.
-        let owner = nft::apply(7891, None, false, true, None).unwrap();
+        let owner = nft::apply(7891, None, false, nft::Families::DUAL, None).unwrap();
         assert!(matches!(start(), Err(DataPathError::NftOwnership(_))));
         owner.check_capture().unwrap();
         drop(owner);

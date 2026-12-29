@@ -4,7 +4,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::sync::Arc;
 
 use rustix::process::{Resource, getrlimit};
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
@@ -110,8 +110,8 @@ async fn start_inner(
     let (listener, listener_v6) = bind_transparent_pair(listen, false, true)?;
     let local_addr = listener.local_addr()?;
     let proxy_port = local_addr.port();
-    let ipv6_tcp = listener_v6.is_some() || local_addr.is_ipv6();
-    let guard = nft::apply(proxy_port, dns, block_quic, ipv6_tcp, None)?;
+    let families = listener_families(&listener, local_addr, listener_v6.is_some())?;
+    let guard = nft::apply(proxy_port, dns, block_quic, families, None)?;
     let inbound: Arc<str> = Arc::from(inbound);
     let mut handles = Vec::with_capacity(2);
     handles.push(tokio::spawn(accept_loop(
@@ -203,6 +203,23 @@ pub(crate) fn bind_transparent_pair(
         }
     }
     Err(DataPathError::NoPort(base))
+}
+
+pub(crate) fn listener_families(
+    listener: &TcpListener,
+    primary: SocketAddr,
+    has_v6_sibling: bool,
+) -> std::io::Result<nft::Families> {
+    // A native IPv6 address only accepts IPv6. The wildcard can also
+    // receive mapped IPv4 when the bound socket permits it.
+    Ok(match primary.ip().to_canonical() {
+        IpAddr::V4(_) if has_v6_sibling => nft::Families::DUAL,
+        IpAddr::V4(_) => nft::Families::V4,
+        IpAddr::V6(ip) if ip.is_unspecified() && !SockRef::from(listener).only_v6()? => {
+            nft::Families::DUAL
+        }
+        IpAddr::V6(_) => nft::Families::V6,
+    })
 }
 
 fn needs_ipv6_sibling(listen: SocketAddr) -> bool {
@@ -363,7 +380,7 @@ async fn accept(
                     let meta = ConnectionMeta {
                         inbound,
                         inbound_port: proxy_port,
-                        source: peer,
+                        source: canonical_addr(peer),
                         client_remote: None,
                         process: None,
                     };
@@ -435,11 +452,21 @@ async fn handle_connection(
         .map_err(DataPathError::TcpHandler)
 }
 
+fn canonical_addr(addr: SocketAddr) -> SocketAddr {
+    if let SocketAddr::V6(v6) = addr
+        && let Some(ip) = v6.ip().to_ipv4_mapped()
+    {
+        return SocketAddr::from((ip, v6.port()));
+    }
+    addr
+}
+
 fn original_dst(
     stream: &TcpStream,
     proxy_port: u16,
 ) -> Result<(SocketAddr, InboundType), DataPathError> {
-    let local = stream.local_addr()?;
+    // Mapped connections on a dual-stack listener have IPv4 conntrack entries.
+    let local = canonical_addr(stream.local_addr()?);
     if local.port() != proxy_port {
         // TPROXY keeps the original destination as the socket's local address.
         // The accepted port therefore differs from the configured proxy port.
