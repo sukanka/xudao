@@ -5434,7 +5434,7 @@ impl EngineState {
                 fallback: self.quic_session(&route, &admitted),
                 admission_deadline,
                 host: admitted.host.as_deref(),
-                wire: admitted.wire,
+                wire_target: admitted.wire_target,
                 inbound_type,
                 tracked: tracked.as_ref(),
             };

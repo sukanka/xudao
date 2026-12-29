@@ -1188,22 +1188,61 @@ async fn fake_ip_reverse_mapping_is_the_only_numeric_wire_provenance() {
     let mapped = state
         .lookup_target(Target::new(TargetHost::Ip(fake), 443).unwrap())
         .unwrap();
-    assert!(mapped.flow.wire.fake_ip_host);
-    assert!(mapped.flow.wire.ip_asn_memo.is_none());
+    assert!(mapped.flow.wire_target);
 
     let explicit = state
         .lookup_target(Target::parse_authority("seen.test:443").unwrap())
         .unwrap();
-    assert!(!explicit.flow.wire.fake_ip_host);
+    assert!(!explicit.flow.wire_target);
 
     let literal = state
         .lookup_target(Target::parse_authority("203.0.113.5:443").unwrap())
         .unwrap();
-    assert!(!literal.flow.wire.fake_ip_host);
+    assert!(!literal.flow.wire_target);
 
     // SOCKS can carry a literal Fake-IP in its domain field.
     let socks = state
         .lookup_target(Target::new(TargetHost::Domain(fake.to_string()), 443).unwrap())
         .unwrap();
-    assert!(socks.flow.wire.fake_ip_host);
+    assert!(socks.flow.wire_target);
+}
+
+#[tokio::test]
+async fn ip_asn_resolution_clears_numeric_wire_eligibility_without_another_lookup() {
+    let mut config = Config::default();
+    config.dns.enable = true;
+    config.dns.mode = ConfigDnsMode::FakeIp;
+    config.dns.fake_ip_range = Some("198.18.0.0/24".parse().unwrap());
+    config
+        .dns
+        .hosts
+        .insert("asn.test".into(), vec!["203.0.113.7".parse().unwrap()]);
+    config.rules = vec![
+        asn_rule("DIRECT"),
+        Rule::Match {
+            target: "DIRECT".into(),
+        },
+    ];
+    let engine = Engine::new(config).unwrap();
+    let state = engine.current();
+    let fake = state.resolver.fake_ip_for("asn.test").unwrap();
+    let lookup = state
+        .lookup_target(Target::new(TargetHost::Ip(fake), 443).unwrap())
+        .unwrap();
+    assert!(lookup.flow.wire_target);
+
+    let mut meta = ConnectionMeta {
+        inbound: "test".into(),
+        inbound_port: 7890,
+        source: "192.0.2.2:1234".parse().unwrap(),
+        client_remote: None,
+        process: None,
+    };
+    let (flow, _route) = state
+        .select_flow(lookup, None, &mut meta, Network::Udp)
+        .await
+        .unwrap();
+    // The flow already entered IP-ASN DNS, so the later wire target must keep
+    // the admitted domain instead of resolving a second, divergent address.
+    assert!(!flow.wire_target);
 }
