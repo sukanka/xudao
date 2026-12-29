@@ -104,9 +104,26 @@ fn cli_check_restart_and_sighup_use_explicit_data_directory() {
     let daemon = start(&config, data.path(), address);
     controller(address, "PUT", r#"{"name":"reject"}"#);
     stop(daemon);
-    assert!(data.path().join("profile/selected.json").is_file());
+    let selected = data.path().join("profile/selected.json");
+    let saved = fs::read(&selected).expect("saved choice");
     assert!(!data.path().join("profile/fake-ip.json").exists());
     assert!(!source.path().join("profile").exists());
+
+    // A failed candidate without the saved member must leave it available for rollback.
+    let occupied = TcpListener::bind(address).expect("occupy controller");
+    fs::write(&config, yaml.replace("[DIRECT, REJECT]", "[DIRECT]")).expect("write candidate");
+    let failed = Command::new(CLI)
+        .args(["run", "-f"])
+        .arg(&config)
+        .arg("-d")
+        .arg(data.path())
+        .output()
+        .expect("run candidate");
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("failed to start API server"));
+    assert_eq!(fs::read(&selected).expect("retained choice"), saved);
+    drop(occupied);
+    fs::write(&config, &yaml).expect("restore original config");
     let daemon = start(&config, data.path(), address);
     assert_eq!(controller(address, "GET", "")["now"], "REJECT");
 

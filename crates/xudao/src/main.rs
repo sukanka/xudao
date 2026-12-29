@@ -400,9 +400,6 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
         .await
         .context("failed to start listeners")?;
 
-    let mut writer = engine
-        .start_profile_writer()
-        .context("failed to start profile worker")?;
     for (name, address) in server.addresses() {
         tracing::info!(inbound = %name, %address, "listening");
     }
@@ -415,6 +412,10 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
     } else {
         None
     };
+    // Dropping the writer checkpoints this profile, so bind every listener first.
+    let mut writer = engine
+        .start_profile_writer()
+        .context("failed to start profile worker")?;
     tracing::info!("xudao is running; press Ctrl-C to stop");
 
     let period = std::time::Duration::from_secs(10);
