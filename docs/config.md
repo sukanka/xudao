@@ -279,6 +279,33 @@ Set `fingerprint` in the native TOML outbound, mihomo YAML proxy, or proxy-provi
 
 Native TOML spells the flag `skip_cert_verify`. Every mode verifies the TLS handshake signature. A mismatch or invalid pinned chain stops the handshake before the Hysteria2 authentication request, including for TCP, UDP and health checks. Issuer pins check the configured TLS identity, including an IP SAN for an IP identity. Combining a pin with a separate `name-cert-verify` override fails configuration validation with `[hy2-fingerprint-name]`. Rotate the pin when the pinned certificate changes. [Mihomo TLS selection](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/component/ca/config.go) · [中文](i18n/zh-CN/config.md#hysteria2-证书固定)
 
+### Hysteria2 Fake-IP UDP/443 addresses
+
+For an application UDP/443 flow on a Hysteria2 outbound whose original
+destination was in the fake-IP range and mapped back to a domain, xudao can
+resolve one IP address through the configured DNS route and send it to the
+Hysteria2 server. The original fake-IP and the domain used for rule matching
+stay unchanged. The client still sees replies from the original fake IP.
+Explicit domains, literal addresses, other ports, TCP, isolated `xudao exec`
+flows and non-Hysteria2 outbounds are unchanged, as are retries that do not
+select a Hysteria2 outbound.
+
+The lookup is bounded to 10 seconds in strict DNS and 1.5 seconds for the
+optional non-strict lookup, and adds no new direct DNS queries for the
+destination name, while existing infrastructure bootstrap policy still applies.
+Strict DNS uses the normal strict target policy and fails the flow with a DNS
+error when no address is available. Outside strict mode only an explicitly
+proxied `nameserver-policy` or explicit `nameservers` primary is used, and an
+ineligible or failed lookup keeps the domain and the same Hysteria2 server,
+except that socket protection or mark errors abort the flow in both modes. The
+DNS outbound is selected by the configured DNS route and can differ from the
+application's Hysteria2 server. A DNS selector that is a shared
+`load-balance` group can consume one normal turn. Fake-pool, loopback,
+unspecified, link-local, broadcast, multicast, private and IPv6 unique-local
+answers are ignored. An existing IP-ASN resolution is not reused or queried
+again.
+[中文](i18n/zh-CN/config.md#hysteria2-fake-ip-udp443-地址)
+
 ### SSH outbound
 
 Build the CLI with Rust 1.89 or newer and `cargo build --locked --release -p xudao --features ssh`.
