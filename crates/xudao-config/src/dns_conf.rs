@@ -7,7 +7,9 @@ use serde::Deserialize;
 use crate::error::ConfigError;
 use crate::model::{DnsConfig, DnsServerSpec, FakeIpFilterMode};
 
-const KNOWN_SCHEMES: &[&str] = &["udp", "tcp", "https", "tls", "quic", "rcode", "dhcp"];
+const KNOWN_SCHEMES: &[&str] = &[
+    "udp", "tcp", "https", "h3", "http3", "tls", "quic", "rcode", "dhcp",
+];
 
 /// Response codes `rcode://` can answer locally.
 const RCODE_NAMES: &[&str] = &[
@@ -391,7 +393,7 @@ fn validate_value(value: &str, field: &str) -> Result<(), ConfigError> {
         let scheme = scheme.to_ascii_lowercase();
         if !KNOWN_SCHEMES.contains(&scheme.as_str()) {
             return Err(ConfigError::Invalid(format!(
-                "{field}: DNS server uses an unsupported scheme; expected udp, tcp, https, tls, quic, rcode, or dhcp://system"
+                "{field}: DNS server uses an unsupported scheme; expected udp, tcp, https, h3, http3, tls, quic, rcode, or dhcp://system"
             )));
         }
         if scheme == "dhcp" {

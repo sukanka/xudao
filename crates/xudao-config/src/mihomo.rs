@@ -726,6 +726,7 @@ impl MihomoConfig {
         yaml.use_system_hosts = dns.use_system_hosts.or(yaml.use_system_hosts);
         yaml.cache_algorithm = dns.cache_algorithm.or(yaml.cache_algorithm.take());
         yaml.cache_max_size = native_cache_max_size.or(yaml.cache_max_size.take());
+        yaml.prefer_h3 = dns.prefer_h3.or(yaml.prefer_h3);
         if let Some(servers) = dns.nameservers {
             yaml.nameserver = servers;
         }

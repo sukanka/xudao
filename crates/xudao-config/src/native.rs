@@ -712,6 +712,8 @@ pub(crate) struct NativeDns {
         alias = "cache-size"
     )]
     pub(crate) cache_max_size: Option<i64>,
+    #[serde(alias = "prefer-h3")]
+    pub(crate) prefer_h3: Option<bool>,
     #[serde(default)]
     pub(crate) hosts: BTreeMap<String, HostsValue>,
     #[serde(flatten)]
@@ -737,6 +739,7 @@ impl NativeDns {
             || self.use_system_hosts.is_some()
             || self.cache_algorithm.is_some()
             || self.cache_max_size.is_some()
+            || self.prefer_h3.is_some()
             || !self.hosts.is_empty()
     }
 }
@@ -2091,6 +2094,7 @@ fn convert_dns(dns: NativeDns) -> Result<DnsConfig, ConfigError> {
         use_system_hosts: dns.use_system_hosts.unwrap_or(true),
         cache_algorithm,
         cache_max_size,
+        prefer_h3: dns.prefer_h3,
         ..DnsConfig::default()
     })
 }

@@ -6415,6 +6415,7 @@ fn build_resolver(
         proxy_server_nameservers,
         direct_nameservers: dns_server_values(&dns.direct_nameservers),
         direct_nameserver_follow_policy: dns.direct_nameserver_follow_policy,
+        prefer_h3: dns.prefer_h3.unwrap_or(false),
         ipv6: dns.ipv6,
         nameserver_policy: build_dns_policy(dns),
         geosites,

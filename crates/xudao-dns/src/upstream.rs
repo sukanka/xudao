@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use hickory_proto::op::ResponseCode;
 use rustls::pki_types::ServerName;
-use url::Url;
+use url::{Host, Url};
 
 use crate::error::DnsError;
 
@@ -38,6 +38,8 @@ pub enum NameserverKind {
         host: String,
         port: u16,
         path: String,
+        /// Explicit `#h3=true` hint: carry this DoH query over HTTP/3.
+        h3: bool,
     },
     /// DNS over QUIC (RFC 9250), default port 853.
     Quic { host: String, port: u16 },
@@ -47,11 +49,15 @@ pub enum NameserverKind {
 
 impl NameserverKind {
     /// Endpoint for outbound selection, before any hostname bootstrap.
-    pub(crate) fn endpoint(&self) -> Option<(Cow<'_, str>, u16, bool)> {
-        let udp = matches!(
-            self,
-            Self::Udp(_) | Self::UdpHost { .. } | Self::Quic { .. }
-        );
+    ///
+    /// `prefer_h3` marks an ordinary DoH upstream as HTTP/3-first, so route
+    /// selection must consider it a UDP flow just like an explicit hint.
+    pub(crate) fn endpoint(&self, prefer_h3: bool) -> Option<(Cow<'_, str>, u16, bool)> {
+        let udp = match self {
+            Self::Udp(_) | Self::UdpHost { .. } | Self::Quic { .. } => true,
+            Self::Https { h3, .. } => *h3 || prefer_h3,
+            _ => false,
+        };
         match self {
             // Local answers and system expansion need no outbound endpoint.
             Self::System | Self::Rcode(_) => None,
@@ -137,14 +143,18 @@ impl Nameserver {
             let (host, port) = parse_host_port(rest, 853, value)?;
             NameserverKind::Tls { host, port }
         } else if value.starts_with("https://") {
-            parse_https(value)?
+            parse_https(value, scan.h3)?
         } else if let Some((scheme, rest)) = value.split_once("://") {
-            if !scheme.eq_ignore_ascii_case("quic") {
+            if scheme.eq_ignore_ascii_case("h3") || scheme.eq_ignore_ascii_case("http3") {
+                // An explicit HTTP/3 URL spelling forces HTTP/3 on its own.
+                parse_doh3(value)?
+            } else if scheme.eq_ignore_ascii_case("quic") {
+                parse_quic(rest, value)?
+            } else {
                 return Err(DnsError::Unsupported(format!(
-                    "unsupported DNS upstream scheme `{scheme}` in `{value}`"
+                    "unsupported DNS upstream scheme `{scheme}`"
                 )));
             }
-            parse_quic(rest, value)?
         } else if let Ok(address) = value.parse::<SocketAddr>() {
             validate_port(address.port(), value)?;
             NameserverKind::Udp(address)
@@ -194,9 +204,25 @@ impl fmt::Display for Nameserver {
             NameserverKind::UdpHost { host, port } => write!(formatter, "udp://{host}:{port}"),
             NameserverKind::Tcp(address) => write!(formatter, "tcp://{address}"),
             NameserverKind::Tls { host, port } => write!(formatter, "tls://{host}:{port}"),
-            NameserverKind::Https { host, port, path } => {
+            NameserverKind::Https {
+                host,
+                port,
+                path,
+                h3,
+            } => {
                 let path = path.split('?').next().unwrap_or("/");
-                write!(formatter, "https://{host}:{port}{path}")
+                // A bare IPv6 literal needs brackets in a URL authority.
+                let authority = if host.contains(':') && !host.starts_with('[') {
+                    format!("[{host}]")
+                } else {
+                    host.clone()
+                };
+                if *h3 {
+                    // The transport hint is part of the configured upstream.
+                    write!(formatter, "https://{authority}:{port}{path}#h3=true")
+                } else {
+                    write!(formatter, "https://{authority}:{port}{path}")
+                }
             }
             NameserverKind::Quic { host, port } => match host.parse::<IpAddr>() {
                 Ok(ip) => write!(formatter, "quic://{}", SocketAddr::new(ip, *port)),
@@ -204,10 +230,18 @@ impl fmt::Display for Nameserver {
             },
             NameserverKind::Rcode(code) => write!(formatter, "rcode://{}", rcode_name(*code)),
         }?;
-        if self.rules {
-            write!(formatter, "#{RULES_SELECTOR}")?;
-        } else if let Some(proxy) = &self.proxy {
-            write!(formatter, "#{proxy}")?;
+        let selector = if self.rules {
+            Some(RULES_SELECTOR.to_string())
+        } else {
+            self.proxy.clone()
+        };
+        // An H3 hint already opened the fragment, so a selector joins it as a
+        // parameter instead of starting a second one.
+        let h3 = matches!(&self.kind, NameserverKind::Https { h3: true, .. });
+        match (selector, h3) {
+            (Some(selector), true) => write!(formatter, "&{selector}")?,
+            (Some(selector), false) => write!(formatter, "#{selector}")?,
+            (None, _) => {}
         }
         Ok(())
     }
@@ -259,9 +293,9 @@ pub(crate) struct FragmentScan {
     pub rules: bool,
     /// Number of unsupported `name=value` parameters, capped and name-free.
     pub hints: usize,
-    /// An `h3` parameter is present. Reported explicitly as HTTP/3.
+    /// An `h3=true` or `http3=true` parameter asks for HTTP/3 DoH.
     pub h3: bool,
-    /// A parameter other than `h3` is present, tracked independently so
+    /// A parameter other than an H3 hint is present, tracked independently so
     /// repeated H3 hints never produce the generic category.
     pub other: bool,
 }
@@ -294,9 +328,9 @@ pub(crate) fn scan_fragment(fragment: Option<&str>) -> Result<FragmentScan, DnsE
         if token.is_empty() {
             continue;
         }
-        let (name, is_parameter) = match token.split_once('=') {
-            Some((name, _value)) => (name.trim(), true),
-            None => (token, false),
+        let (name, value, is_parameter) = match token.split_once('=') {
+            Some((name, value)) => (name.trim(), Some(value), true),
+            None => (token, None, false),
         };
         if SECURE_FRAGMENT_KEYS
             .iter()
@@ -310,8 +344,14 @@ pub(crate) fn scan_fragment(fragment: Option<&str>) -> Result<FragmentScan, DnsE
             // Bounded, name-free: a hostile or private key is never retained or
             // printed, and counting stays linear.
             scan.hints = scan.hints.saturating_add(1).min(MAX_FRAGMENT_HINTS);
-            if name.eq_ignore_ascii_case("h3") {
-                scan.h3 = true;
+            if name.eq_ignore_ascii_case("h3") || name.eq_ignore_ascii_case("http3") {
+                match parse_flag(value.unwrap_or_default()) {
+                    Some(true) => scan.h3 = true,
+                    Some(false) => {}
+                    // A malformed value never enables HTTP/3. Report it with the
+                    // other unsupported parameters, without echoing the value.
+                    None => scan.other = true,
+                }
             } else {
                 scan.other = true;
             }
@@ -329,6 +369,26 @@ pub(crate) fn scan_fragment(fragment: Option<&str>) -> Result<FragmentScan, DnsE
         }
     }
     Ok(scan)
+}
+
+/// Parse the boolean spelling of an `h3`/`http3` fragment parameter.
+fn parse_flag(value: &str) -> Option<bool> {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("true")
+        || value == "1"
+        || value.eq_ignore_ascii_case("yes")
+        || value.eq_ignore_ascii_case("on")
+    {
+        Some(true)
+    } else if value.eq_ignore_ascii_case("false")
+        || value == "0"
+        || value.eq_ignore_ascii_case("no")
+        || value.eq_ignore_ascii_case("off")
+    {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 fn effective_proxy(proxy: Option<&str>) -> Option<&str> {
@@ -496,32 +556,54 @@ fn parse_quic(rest: &str, original: &str) -> Result<NameserverKind, DnsError> {
     Ok(NameserverKind::Quic { host, port })
 }
 
-fn parse_https(value: &str) -> Result<NameserverKind, DnsError> {
-    let url = Url::parse(value)
-        .map_err(|error| DnsError::Config(format!("invalid DoH URL `{value}`: {error}")))?;
+fn parse_https(value: &str, h3: bool) -> Result<NameserverKind, DnsError> {
+    let url =
+        Url::parse(value).map_err(|error| DnsError::Config(format!("invalid DoH URL: {error}")))?;
     if url.scheme() != "https" {
-        return Err(DnsError::Config(format!(
-            "DNS server `{value}` must use the https scheme"
-        )));
+        return Err(DnsError::Config(
+            "DNS server must use the https scheme".to_string(),
+        ));
     }
+    doh_kind(&url, h3, "/")
+}
+
+/// Parse an explicit `h3://` or `http3://` DoH3 URL. The scheme always forces
+/// HTTP/3, unlike the `#h3=true` hint on an `https://` URL.
+fn parse_doh3(value: &str) -> Result<NameserverKind, DnsError> {
+    let url = Url::parse(value)
+        .map_err(|error| DnsError::Config(format!("invalid DoH3 URL: {error}")))?;
+    if !url.scheme().eq_ignore_ascii_case("h3") && !url.scheme().eq_ignore_ascii_case("http3") {
+        return Err(DnsError::Config(
+            "DNS server must use the h3 or http3 scheme".to_string(),
+        ));
+    }
+    doh_kind(&url, true, "/dns-query")
+}
+
+/// Shared DoH authority, path, and credential validation.
+fn doh_kind(url: &Url, h3: bool, default_path: &str) -> Result<NameserverKind, DnsError> {
     if !url.username().is_empty() || url.password().is_some() {
-        return Err(DnsError::Config(format!(
-            "DNS server `{value}` must not contain credentials"
-        )));
+        return Err(DnsError::Config(
+            "DNS server must not contain credentials".to_string(),
+        ));
     }
-    let host = url
-        .host_str()
-        .ok_or_else(|| DnsError::Config(format!("DNS server `{value}` is missing a host")))?
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+    // `host_str` keeps IPv6 brackets, but selection, bootstrap checks and TLS
+    // verification all need the bare literal; `host_header` re-brackets only
+    // the HTTP authority.
+    let host = match url.host() {
+        Some(Host::Domain(domain)) => domain.trim_end_matches('.').to_ascii_lowercase(),
+        Some(Host::Ipv4(address)) => address.to_string(),
+        Some(Host::Ipv6(address)) => address.to_string(),
+        None => {
+            return Err(DnsError::Config("DNS server is missing a host".to_string()));
+        }
+    };
     if host.is_empty() {
-        return Err(DnsError::Config(format!(
-            "DNS server `{value}` is missing a host"
-        )));
+        return Err(DnsError::Config("DNS server is missing a host".to_string()));
     }
     let port = url.port_or_known_default().unwrap_or(443);
     let path = if url.path().is_empty() {
-        "/".to_string()
+        default_path.to_string()
     } else {
         url.path().to_string()
     };
@@ -529,7 +611,12 @@ fn parse_https(value: &str) -> Result<NameserverKind, DnsError> {
         Some(query) => format!("{path}?{query}"),
         None => path,
     };
-    Ok(NameserverKind::Https { host, port, path })
+    Ok(NameserverKind::Https {
+        host,
+        port,
+        path,
+        h3,
+    })
 }
 
 pub fn parse_nameserver(raw: &str) -> Result<Nameserver, DnsError> {
@@ -620,7 +707,8 @@ mod tests {
             NameserverKind::Https {
                 ref host,
                 port: 443,
-                ref path
+                ref path,
+                ..
             } if host == "1.1.1.1" && path == "/dns-query"
         ));
         let doh = Nameserver::parse("https://dns.google:8443/resolve?x=1").expect("doh url");
@@ -722,7 +810,7 @@ mod tests {
         assert_eq!(parsed.proxy.as_deref(), Some("auto"));
         assert_eq!(
             parsed.kind,
-            parse_https("https://1.1.1.1/dns-query").expect("kind")
+            parse_https("https://1.1.1.1/dns-query", false).expect("kind")
         );
     }
 
