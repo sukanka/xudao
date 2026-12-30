@@ -196,6 +196,7 @@ pub(crate) struct EngineState {
     /// True when any load-balance group hashes flows; ordinary flows then skip
     /// building balance keys entirely.
     has_hashed_balance: bool,
+    sticky_admissions: Option<Box<balance::Admissions>>,
     /// Sticky pins belong to the newest build; a retired snapshot may not write.
     balance_generation: u64,
     member_aliases: HashMap<String, String>,
@@ -2596,6 +2597,13 @@ impl EngineState {
         let has_hashed_balance = groups
             .values()
             .any(|group| group.kind == GroupKind::LoadBalance && group.strategy.hashes());
+        let sticky_admissions = groups
+            .values()
+            .any(|group| {
+                group.kind == GroupKind::LoadBalance
+                    && group.strategy == LoadBalanceStrategy::StickySessions
+            })
+            .then(Box::default);
         let balance_generation = shared.balance_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let member_aliases = member_aliases(&config);
         let outbound_mark = outbound_mark_for(&config);
@@ -2658,6 +2666,7 @@ impl EngineState {
             groups,
             has_udp_disabled,
             has_hashed_balance,
+            sticky_admissions,
             balance_generation,
             member_aliases,
             direct_selectors: BTreeSet::new(),
@@ -3069,7 +3078,8 @@ struct TcpWalk {
     purpose: RoutePurpose,
     /// Whether an automatic group on this path may align UDP and TCP exits.
     align_udp: bool,
-    /// Balance keys of the admitted flow; absent for previews and infrastructure.
+    /// Admitted application flows retain their keys even on DNS ports.
+    /// Previews and internal resolver requests have no application identity.
     keys: Option<balance::Keys>,
 }
 
@@ -3296,7 +3306,7 @@ impl EngineState {
         }
         let resolve = |name: &str| match network {
             Network::Tcp if target.port == 53 => {
-                self.resolve_tcp_route(name, None, RoutePurpose::Infrastructure, None)
+                self.resolve_tcp_route(name, None, RoutePurpose::Infrastructure, keys)
             }
             Network::Tcp => self.resolve_tcp_route(name, None, RoutePurpose::Application, keys),
             Network::Udp => self.resolve_udp_route_keyed(name, None, target.port, keys),
@@ -3533,21 +3543,15 @@ impl EngineState {
         keys: Option<balance::Keys>,
     ) -> Option<Route<'_>> {
         let mut groups = Vec::new();
-        let mut commits = Vec::new();
         let selected = self.group_selection.load();
         let walk = TcpWalk {
             purpose,
             align_udp: true,
             keys,
         };
-        let (outbound_name, outbound) =
-            self.walk_tcp(name, 0, &selected, walk, &mut commits, &mut |group| {
-                groups.push(group.to_owned())
-            })?;
-        // The route is final; only now may it own sticky pins.
-        for commit in commits {
-            self.commit_sticky(commit);
-        }
+        let (outbound_name, outbound) = self.walk_tcp(name, 0, &selected, walk, |group| {
+            groups.push(group.to_owned())
+        })?;
         Some(Route {
             outbound_name,
             outbound,
@@ -3582,7 +3586,7 @@ impl EngineState {
             align_udp: false,
             keys: None,
         };
-        self.walk_tcp(name, depth, selected, walk, &mut Vec::new(), on_group)
+        self.walk_tcp(name, depth, selected, walk, on_group)
     }
 
     fn walk_tcp<'a>(
@@ -3591,8 +3595,28 @@ impl EngineState {
         depth: usize,
         selected: &Selections,
         walk: TcpWalk,
+        on_group: impl FnMut(&'a str),
+    ) -> Option<(&'a str, &'a ProxyOutbound)> {
+        self.admit_route(walk.keys, on_group, |observe| {
+            let mut commits = Vec::new();
+            let route = self.walk_tcp_inner(name, depth, selected, walk, &mut commits, observe)?;
+            if !walk.purpose.is_preview() {
+                for commit in commits {
+                    self.commit_sticky(commit);
+                }
+            }
+            Some(route)
+        })
+    }
+
+    fn walk_tcp_inner<'a>(
+        &'a self,
+        name: &str,
+        depth: usize,
+        selected: &Selections,
+        walk: TcpWalk,
         commits: &mut Vec<balance::StickyCommit>,
-        on_group: &mut impl FnMut(&str),
+        on_group: &mut dyn FnMut(&'a str),
     ) -> Option<(&'a str, &'a ProxyOutbound)> {
         let purpose = walk.purpose;
         if depth > 16 {
@@ -3643,7 +3667,7 @@ impl EngineState {
         } else {
             &member
         };
-        self.walk_tcp(
+        self.walk_tcp_inner(
             member,
             depth + 1,
             selected,
@@ -4685,8 +4709,7 @@ impl EngineState {
                         align_udp: !group.disable_udp,
                         keys: None,
                     },
-                    &mut Vec::new(),
-                    &mut |_| {},
+                    |_| {},
                 )
                 .and_then(|(leaf, _)| self.shared.health.get(leaf)),
         };
