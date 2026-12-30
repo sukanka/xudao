@@ -231,10 +231,7 @@ fn native_rejects_unsupported_security_and_transport_options() {
     for options in [
         "tls = true\nclient_fingerprint = 'firefox'".to_owned(),
         "client_fingerprint = 'chrome'".into(),
-        "tls = true\nflow = 'xtls-rprx-vision'".into(),
-        format!("tls = true\nclient_fingerprint = 'ios'\n{reality}"),
         vision.replace("tls = true", "tls = false"),
-        vision.replace("'ios'", "'chrome'"),
         format!("{vision}\nws = {{path = '/tls'}}"),
         format!("{vision}\nsmux = {{enabled = true}}"),
         format!("{vision}\npacket_encoding = 'packetaddr'"),
@@ -248,6 +245,38 @@ fn native_rejects_unsupported_security_and_transport_options() {
         assert!(error.to_string().contains("[vless-unsupported-option]"));
         assert!(!error.to_string().contains("synthetic-unsupported-pin"));
     }
+
+    let mut public_key = [0; 32];
+    hex::decode_to_slice(PUBLIC_KEY_HEX, &mut public_key).expect("synthetic public key");
+    for (options, expected) in [
+        (
+            "tls = true\nflow = 'xtls-rprx-vision'".to_owned(),
+            VlessTlsProfile::Vision(None),
+        ),
+        (
+            "tls = true\nclient_fingerprint = 'ios'\nflow = 'xtls-rprx-vision'".to_owned(),
+            VlessTlsProfile::Vision(Some(ClientFingerprint::Ios)),
+        ),
+        (
+            format!("tls = true\nclient_fingerprint = 'ios'\n{reality}"),
+            VlessTlsProfile::Reality {
+                fingerprint: ClientFingerprint::Ios,
+                public_key,
+                short_id: [0; 8],
+            },
+        ),
+        (
+            vision.replace("'ios'", "'chrome'"),
+            VlessTlsProfile::RealityVision {
+                fingerprint: ClientFingerprint::Chrome,
+                public_key,
+                short_id: [0; 8],
+            },
+        ),
+    ] {
+        let loaded = parse_native(&native(&options)).expect("supported secure profile");
+        assert_eq!(vless(&loaded.config, "node").tls_profile, expected);
+    }
 }
 
 #[test]
@@ -257,7 +286,6 @@ fn mihomo_skips_unsupported_profiles_without_falling_back() {
     for options in [
         "tls: true, client-fingerprint: firefox".to_owned(),
         "tls: false, client-fingerprint: chrome".into(),
-        format!("tls: true, client-fingerprint: safari, {reality}"),
         format!("tls: true, client-fingerprint: none, flow: xtls-rprx-vision, {reality}"),
         format!("tls: true, flow: xtls-rprx-vision, {reality}"),
         format!("{vision}, network: ws"),
@@ -282,6 +310,34 @@ fn mihomo_skips_unsupported_profiles_without_falling_back() {
         ] {
             assert!(!warnings.contains(excluded));
         }
+    }
+
+    let mut public_key = [0; 32];
+    hex::decode_to_slice(PUBLIC_KEY_HEX, &mut public_key).expect("synthetic public key");
+    for (options, expected) in [
+        (
+            format!("tls: true, client-fingerprint: safari, {reality}"),
+            VlessTlsProfile::Reality {
+                fingerprint: ClientFingerprint::Safari,
+                public_key,
+                short_id: [0; 8],
+            },
+        ),
+        (
+            format!("tls: true, client-fingerprint: chrome, flow: xtls-rprx-vision, {reality}"),
+            VlessTlsProfile::RealityVision {
+                fingerprint: ClientFingerprint::Chrome,
+                public_key,
+                short_id: [0; 8],
+            },
+        ),
+    ] {
+        let loaded = parse_mihomo(&mihomo(&options)).expect("supported secure profile");
+        assert_eq!(
+            vless(&loaded.config, "node").tls_profile,
+            expected,
+            "{options}"
+        );
     }
 }
 

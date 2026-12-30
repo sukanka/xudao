@@ -9,7 +9,7 @@ use shadowsocks_crypto::CipherKind;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
-use xudao_common::vless::{ClientFingerprint, VlessTlsProfile, VlessUdpMode};
+use xudao_common::vless::{VlessTlsProfile, VlessUdpMode};
 
 use crate::address::{decode_socks_addr, encode_socks_addr};
 use crate::dialer::Dialer;
@@ -271,9 +271,7 @@ impl Outbound {
             } => {
                 let enabled = match udp {
                     VlessUdpMode::Disabled => false,
-                    VlessUdpMode::Plain => {
-                        !matches!(tls_profile, VlessTlsProfile::RealityVision { .. })
-                    }
+                    VlessUdpMode::Plain => !tls_profile.vision(),
                     VlessUdpMode::Xudp => true,
                 };
                 enabled && self.validate_vless_transport().is_ok()
@@ -431,9 +429,18 @@ impl Outbound {
                 "VLESS browser TLS profiles require TLS over TCP or WebSocket [vless-tls-profile]"
                     .into(),
             )),
-            VlessTlsProfile::RealityVision { fingerprint, public_key, .. }
+            VlessTlsProfile::Vision(_)
+                if *tls && matches!(transport, StreamTransport::Tcp) && smux.is_none() =>
+            {
+                Ok(())
+            }
+            VlessTlsProfile::Vision(_) => Err(ProxyError::Unsupported(
+                "VLESS Vision requires TLS on raw TCP without smux [vless-vision-transport]"
+                    .into(),
+            )),
+            VlessTlsProfile::Reality { public_key, .. }
+            | VlessTlsProfile::RealityVision { public_key, .. }
                 if *tls
-                    && *fingerprint != ClientFingerprint::Chrome
                     && *public_key != [0; 32]
                     && !server_name.contains('_')
                     && matches!(ServerName::try_from(server_name), Ok(ServerName::DnsName(_)))
@@ -443,9 +450,11 @@ impl Outbound {
             {
                 Ok(())
             }
-            VlessTlsProfile::RealityVision { .. } => Err(ProxyError::Unsupported(
-                "VLESS REALITY Vision requires a Safari or iOS profile, a valid DNS cover name, a public key, and verified TLS over TCP without smux [vless-vision-transport]".into(),
-            )),
+            VlessTlsProfile::Reality { .. } | VlessTlsProfile::RealityVision { .. } => {
+                Err(ProxyError::Unsupported(
+                    "VLESS REALITY requires a valid DNS cover name, a public key, and verified TLS over TCP without smux [vless-vision-transport]".into(),
+                ))
+            }
         }
     }
 }
@@ -875,6 +884,7 @@ async fn http_connect<S: AsyncStream>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xudao_common::vless::ClientFingerprint;
 
     #[test]
     fn supports_udp_by_protocol() {

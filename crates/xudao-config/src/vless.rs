@@ -31,47 +31,57 @@ pub(crate) fn validate_profile<'de, D: Deserializer<'de>>(
     let flow = flow
         .map(str::trim)
         .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("none"));
-    if reality.is_some() {
-        if flow != Some("xtls-rprx-vision") {
-            return Err(unsupported("REALITY requires flow xtls-rprx-vision"));
-        }
+    let vision = match flow {
+        Some("xtls-rprx-vision") => true,
+        Some(_) => return Err(unsupported("flow must be xtls-rprx-vision")),
+        None => false,
+    };
+    if vision {
         if !outbound.tls || !matches!(outbound.transport, StreamTransport::Tcp) {
-            return Err(unsupported("REALITY Vision requires TLS on raw TCP"));
+            return Err(unsupported("Vision requires TLS on raw TCP"));
         }
         if outbound.smux.is_some() {
-            return Err(unsupported("REALITY Vision cannot use smux"));
+            return Err(unsupported("Vision cannot use smux"));
         }
-    } else if flow.is_some() {
-        return Err(unsupported("XTLS flow requires REALITY Vision"));
+    }
+    let has_reality = reality.is_some();
+    if has_reality {
+        if !outbound.tls || !matches!(outbound.transport, StreamTransport::Tcp) {
+            return Err(unsupported("REALITY requires TLS on raw TCP"));
+        }
+        if outbound.smux.is_some() {
+            return Err(unsupported("REALITY cannot use smux"));
+        }
     }
 
     let client_fingerprint = client_fingerprint
         .map(str::trim)
         .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("none"));
     let fingerprint = match client_fingerprint {
-        Some(value) if value.eq_ignore_ascii_case("chrome") => ClientFingerprint::Chrome,
-        Some(value) if value.eq_ignore_ascii_case("safari") => ClientFingerprint::Safari,
-        Some(value) if value.eq_ignore_ascii_case("ios") => ClientFingerprint::Ios,
-        None if reality.is_none() => return Ok(VlessTlsProfile::Default),
-        None => {
-            return Err(unsupported(
-                "REALITY Vision requires a safari or ios fingerprint",
-            ));
-        }
+        Some(value) if value.eq_ignore_ascii_case("chrome") => Some(ClientFingerprint::Chrome),
+        Some(value) if value.eq_ignore_ascii_case("safari") => Some(ClientFingerprint::Safari),
+        Some(value) if value.eq_ignore_ascii_case("ios") => Some(ClientFingerprint::Ios),
+        None => None,
         _ => {
             return Err(unsupported(
                 "client fingerprint must be chrome, safari, or ios",
             ));
         }
     };
-    if !outbound.tls
-        || !matches!(
-            outbound.transport,
-            StreamTransport::Tcp | StreamTransport::WebSocket(_)
-        )
+    if fingerprint.is_some()
+        && (!outbound.tls
+            || !matches!(
+                outbound.transport,
+                StreamTransport::Tcp | StreamTransport::WebSocket(_)
+            ))
     {
         return Err(unsupported(
             "browser fingerprints require TLS on TCP or WebSocket",
+        ));
+    }
+    if has_reality && fingerprint.is_none() {
+        return Err(unsupported(
+            "REALITY requires a chrome, safari, or ios fingerprint",
         ));
     }
 
@@ -86,13 +96,17 @@ pub(crate) fn validate_profile<'de, D: Deserializer<'de>>(
                 "TLS requires a valid server name or IP address",
             ));
         }
-        return Ok(VlessTlsProfile::Browser(fingerprint));
+        return Ok(match (vision, fingerprint) {
+            (true, fingerprint) => VlessTlsProfile::Vision(fingerprint),
+            (false, Some(fingerprint)) => VlessTlsProfile::Browser(fingerprint),
+            (false, None) => VlessTlsProfile::Default,
+        });
     };
-    if fingerprint == ClientFingerprint::Chrome {
+    let Some(fingerprint) = fingerprint else {
         return Err(unsupported(
-            "REALITY Vision requires a safari or ios fingerprint",
+            "REALITY requires a chrome, safari, or ios fingerprint",
         ));
-    }
+    };
     if server_name.contains('_')
         || !matches!(
             ServerName::try_from(server_name),
@@ -101,7 +115,7 @@ pub(crate) fn validate_profile<'de, D: Deserializer<'de>>(
     {
         return Err(invalid(
             name,
-            "REALITY Vision requires a valid DNS name in SNI or, when omitted, in server",
+            "REALITY requires a valid DNS name in SNI or, when omitted, in server",
         ));
     }
 
@@ -140,10 +154,18 @@ pub(crate) fn validate_profile<'de, D: Deserializer<'de>>(
             "REALITY short ID must be even-length hexadecimal up to 8 bytes",
         ));
     }
-    Ok(VlessTlsProfile::RealityVision {
-        fingerprint,
-        public_key,
-        short_id,
+    Ok(if vision {
+        VlessTlsProfile::RealityVision {
+            fingerprint,
+            public_key,
+            short_id,
+        }
+    } else {
+        VlessTlsProfile::Reality {
+            fingerprint,
+            public_key,
+            short_id,
+        }
     })
 }
 
