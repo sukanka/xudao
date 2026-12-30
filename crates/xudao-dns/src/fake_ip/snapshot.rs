@@ -7,35 +7,39 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::de::{Error, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::{FakeIpAllocator, FlushedAddresses, MAX_ENTRIES_LIMIT};
+#[cfg(test)]
+use super::FakeIpAllocator;
+use super::{FlushedAddresses, MAX_ENTRIES_LIMIT, Pool, PoolAddress};
 use crate::DnsError;
 
+pub type FakeIpSnapshot = PoolSnapshot<Ipv4Addr>;
+
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FakeIpSnapshot {
+#[serde(deny_unknown_fields, bound(deserialize = "A: Deserialize<'de>"))]
+pub struct PoolSnapshot<A> {
     range: String,
     saved_ms: u64,
-    next_offset: u64,
+    next_offset: u128,
     #[serde(deserialize_with = "bounded_list")]
-    mappings: Vec<Mapping>,
-    flushed: Option<Reservation>,
+    mappings: Vec<Mapping<A>>,
+    flushed: Option<Reservation<A>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct Mapping {
+struct Mapping<A> {
     domain: String,
-    address: Ipv4Addr,
+    address: A,
     expires_ms: u64,
     answer_until_ms: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Reservation {
+#[serde(deny_unknown_fields, bound(deserialize = "A: Deserialize<'de>"))]
+struct Reservation<A> {
     until_ms: u64,
     whole_pool: bool,
     #[serde(deserialize_with = "bounded_list")]
-    addresses: Vec<Ipv4Addr>,
+    addresses: Vec<A>,
 }
 
 fn bounded_list<'de, D, T>(de: D) -> Result<Vec<T>, D::Error>
@@ -92,16 +96,14 @@ fn valid_domain(name: &str) -> bool {
         && hickory_proto::rr::Name::from_utf8(name).is_ok()
 }
 
-impl FakeIpAllocator {
-    fn usable(&self, ip: Ipv4Addr) -> bool {
-        u32::from(ip)
+impl<A: PoolAddress> Pool<A> {
+    fn usable(&self, ip: A) -> bool {
+        ip.bits()
             .checked_sub(self.network)
-            .is_some_and(|offset| {
-                (self.first_offset..=self.last_offset).contains(&u64::from(offset))
-            })
+            .is_some_and(|offset| (self.first_offset..=self.last_offset).contains(&offset))
     }
 
-    pub(crate) fn snapshot(&self, now: Instant, wall: u64) -> FakeIpSnapshot {
+    pub(crate) fn snapshot(&self, now: Instant, wall: u64) -> PoolSnapshot<A> {
         let deadline = |expires: Instant| {
             wall.saturating_add(expires.saturating_duration_since(now).as_millis() as u64)
         };
@@ -129,7 +131,7 @@ impl FakeIpAllocator {
                 answer_until_ms: deadline(entry.answer_until),
             });
         }
-        FakeIpSnapshot {
+        PoolSnapshot {
             range: self.range.trunc().to_string(),
             saved_ms: wall,
             next_offset: self.next_offset,
@@ -151,7 +153,7 @@ impl FakeIpAllocator {
     /// Install a complete validated pair of indexes into an unused allocator.
     pub(crate) fn restore(
         &mut self,
-        snapshot: FakeIpSnapshot,
+        snapshot: PoolSnapshot<A>,
         now: Instant,
         wall: u64,
         eligible: impl Fn(&str) -> bool,
