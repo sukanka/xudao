@@ -65,7 +65,22 @@ impl ProfileStore {
 
     /// Build the final engine before publishing seeds or starting listeners and health tasks.
     pub fn build_engine(&self, prepared: &PreparedConfig) -> Result<Engine, CoreError> {
-        let mut engine = Engine::new(prepared.loaded.config.clone())?;
+        // Restore outstanding address reservations before compiling the first
+        // kernel plan, so a restart cannot bypass a recently removed pool.
+        let config = &prepared.loaded.config;
+        let snapshot = if saves_fake_ip(config) {
+            self.read::<FakeIpSnapshot>(FAKE_IP).unwrap_or_else(|error| {
+                tracing::warn!(%error, "cannot restore fake-IP snapshot [profile-fake-ip-invalid]");
+                None
+            })
+        } else {
+            None
+        };
+        let mut engine = Engine::with_fake_ip_snapshot(
+            config.clone(),
+            Arc::new(super::SharedState::new()),
+            snapshot,
+        )?;
         let state = engine.current();
         if state.config.profile.store_selected {
             let mut selected = state.group_selection.load_full();
@@ -101,20 +116,6 @@ impl ProfileStore {
                     stale,
                     "ignored obsolete group choices [profile-selected-stale]"
                 );
-            }
-        }
-        if saves_fake_ip(&state) {
-            let restored = self.read::<FakeIpSnapshot>(FAKE_IP).and_then(|snapshot| {
-                if let Some(snapshot) = snapshot {
-                    state
-                        .resolver
-                        .restore_fake_ip(snapshot)
-                        .map_err(io::Error::other)?;
-                }
-                Ok(())
-            });
-            if let Err(error) = restored {
-                tracing::warn!(%error, "cannot restore fake-IP snapshot [profile-fake-ip-invalid]");
             }
         }
         engine.profile = Some(Arc::new(ProfileRuntime {
@@ -290,8 +291,7 @@ impl Drop for ProfileWriter {
     }
 }
 
-fn saves_fake_ip(state: &EngineState) -> bool {
-    let config = &state.config;
+fn saves_fake_ip(config: &xudao_config::Config) -> bool {
     config.profile.store_fake_ip && config.dns.enable && config.dns.mode == DnsMode::FakeIp
 }
 
@@ -369,7 +369,7 @@ impl Checkpoint {
         } else {
             Ok(None)
         };
-        let store_fake_ip = saves_fake_ip(&state);
+        let store_fake_ip = saves_fake_ip(&state.config);
         let fake_ip = if store_fake_ip {
             state
                 .resolver

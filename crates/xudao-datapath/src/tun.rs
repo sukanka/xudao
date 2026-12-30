@@ -153,6 +153,15 @@ impl HybridServer {
         self.local_addr
     }
 
+    /// Synchronize synthetic destination capture with the resolver generation.
+    pub fn set_fake_ip_ranges(
+        &mut self,
+        active: &[IpNet],
+        retired: &[(IpNet, Instant)],
+    ) -> Result<(), DataPathError> {
+        self.kernel.set_fake_ip_ranges(active, retired)
+    }
+
     /// Blocking check of installed rules, policy routing and socket delivery.
     pub fn check_capture(&self) -> Result<(), DataPathError> {
         self.kernel.check_capture()?;

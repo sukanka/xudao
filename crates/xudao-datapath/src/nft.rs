@@ -30,6 +30,7 @@ const TCP_LABELS: [u8; 12] = [47, 55, 63, 72, 79, 86, 93, 100, 104, 108, 115, 11
 const ROUTE_PROTOCOL: &str = "242";
 const IPV6_ROUTE_METRIC: &str = "1024";
 
+mod fake_ip;
 #[cfg(feature = "ebpf")]
 mod fast_path;
 mod health;
@@ -43,6 +44,8 @@ mod status;
 mod tcp_socket;
 #[cfg(feature = "ebpf")]
 mod udp_socket;
+pub use fake_ip::validate_fake_ip_capture;
+use fake_ip::{REAL4, REAL6};
 #[cfg(feature = "ebpf")]
 pub(crate) use fast_path::{
     FastPathHook, interface_indices, validate_redirect, validate_transport_admission,
@@ -319,6 +322,7 @@ impl<'a> Capture<'a> {
 pub(crate) struct Guard {
     owner: String,
     handle: Option<u64>,
+    fake_ranges: fake_ip::Ranges,
     rules: Vec<health::Rule>,
     routes: Vec<PolicyRoute>,
     // Retain a dormant socket claim until both links and all routes are gone.
@@ -790,6 +794,7 @@ fn prepare_capture(
     let mut guard = Guard {
         owner,
         handle: None,
+        fake_ranges: fake_ip::Ranges::default(),
         rules: Vec::new(),
         routes: Vec::new(),
         hold_reservation,
@@ -987,6 +992,7 @@ fn capture_script(
     let owner = capture.owner();
     let v4 = bypass_v4(capture.route_exclude());
     let v6 = bypass_v6(capture.route_exclude());
+    let unsupported = fake_ip::unsupported(families, capture);
     let family_return = if !families.v4 {
         "        meta nfproto ipv4 return\n"
     } else if !families.v6 {
@@ -999,7 +1005,7 @@ fn capture_script(
         (
             "        meta l4proto udp udp dport 443 drop\n",
             format!(
-                "\n    chain output_filter {{\n        type filter hook output priority mangle; policy accept;\n        meta mark {MARK:#x} return\n        meta mark {OUTBOUND_MARK:#x} return\n        ip daddr {{ {v4} }} return\n        ip6 daddr {{ {v6} }} return\n        meta l4proto udp udp dport 443 drop\n    }}\n",
+                "\n    chain output_filter {{\n        type filter hook output priority mangle; policy accept;\n        meta mark {MARK:#x} return\n        meta mark {OUTBOUND_MARK:#x} return\n        {REAL4} ip daddr {{ {v4} }} return\n        {REAL6} ip6 daddr {{ {v6} }} return\n        meta l4proto udp udp dport 443 drop\n    }}\n",
             ),
         )
     } else {
@@ -1039,6 +1045,10 @@ fn capture_script(
         type ipv4_addr; flags interval; auto-merge;
         elements = {{ {v4} }}
     }}
+    set fake4 {{ type ipv4_addr; flags interval; auto-merge; }}
+    set fake6 {{ type ipv6_addr; flags interval; auto-merge; }}
+    set retired4 {{ type ipv4_addr; flags interval,timeout; auto-merge; }}
+    set retired6 {{ type ipv6_addr; flags interval,timeout; auto-merge; }}
 
     chain {ADMISSION_CHAIN} {{
     }}
@@ -1050,16 +1060,16 @@ fn capture_script(
         type filter hook prerouting priority mangle; policy accept;
 {tcp_loopback}{loopback}        meta mark {MARK:#x} return
         meta mark {OUTBOUND_MARK:#x} return
-{ingress_bypass}        ip daddr @{BYPASS4_SET} return
-        ip6 daddr {{ {v6} }} return
+{ingress_bypass}{unsupported}        {REAL4} ip daddr @{BYPASS4_SET} return
+        {REAL6} ip6 daddr {{ {v6} }} return
 {quic_prerouting}{udp_prerouting}{tproxy}    }}
 
     chain output_nat {{
         type nat hook output priority -100; policy accept;
         meta mark {MARK:#x} return
         meta mark {OUTBOUND_MARK:#x} return
-{dns_nat}{family_return}        ip daddr {{ {v4} }} return
-        ip6 daddr {{ {v6} }} return
+{dns_nat}{unsupported}{family_return}        {REAL4} ip daddr {{ {v4} }} return
+        {REAL6} ip6 daddr {{ {v6} }} return
 {tcp_selection}        meta l4proto tcp redirect to :{port} comment "{TCP_REDIRECT_COMMENT}"
     }}
 {udp_output}{quic_output}{extra_chains}{tcp_chains}}}
@@ -1095,8 +1105,8 @@ fn udp_output_chain(
         type route hook output priority {priority}; policy accept;
         meta mark {MARK:#x} return
         meta mark {OUTBOUND_MARK:#x} return
-{reserved}        ip daddr {{ {v4} }} return
-        ip6 daddr {{ {v6} }} return
+{reserved}        {REAL4} ip daddr {{ {v4} }} return
+        {REAL6} ip6 daddr {{ {v6} }} return
 {bypass}        {mark}
     }}
 "#,

@@ -43,6 +43,15 @@ impl TproxyServer {
         self.local_addr
     }
 
+    /// Synchronize synthetic destination capture with the resolver generation.
+    pub fn set_fake_ip_ranges(
+        &mut self,
+        active: &[ipnet::IpNet],
+        retired: &[(ipnet::IpNet, std::time::Instant)],
+    ) -> Result<(), DataPathError> {
+        self.guard.set_fake_ip_ranges(active, retired)
+    }
+
     /// Blocking check of installed nftables rules and TCP capture policy routing.
     pub fn check_capture(&self) -> Result<(), DataPathError> {
         self.guard.check_capture()
