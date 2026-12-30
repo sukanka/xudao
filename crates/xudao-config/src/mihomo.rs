@@ -4490,6 +4490,7 @@ fn convert_dns(
             &dns.proxy_server_nameserver,
             "dns.proxy-server-nameserver",
         )?,
+        nameserver_policy_terminal: yaml_dns && !nameserver_policy.is_empty(),
         nameserver_policy,
         direct_nameservers: parse_servers(&dns.direct_nameserver, "dns.direct-nameserver")?,
         direct_nameserver_follow_policy: dns.direct_nameserver_follow_policy.unwrap_or(false),
