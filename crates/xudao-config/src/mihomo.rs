@@ -28,7 +28,7 @@ use crate::native;
 use crate::provider_files::ProviderFiles;
 use crate::provider_update::AutoMemberUsage;
 use crate::providers::{
-    ProviderSet, RuleProviderInput, normalize_headers, resolve_dns_rule_sets,
+    ProviderSet, RuleProviderInput, RuleSetOptions, normalize_headers, resolve_dns_rule_sets,
     warn_provider_interval,
 };
 use crate::smux::SmuxInput;
@@ -1267,6 +1267,41 @@ fn rule_set_hint(error: &RuleParseError) -> Option<String> {
         })
 }
 
+// An identity can appear in any nested condition, including a SUB-RULE guard.
+fn rule_excerpt(rule: &str) -> &str {
+    if rule
+        .as_bytes()
+        .windows(b"IN-USER".len())
+        .any(|part| part.eq_ignore_ascii_case(b"IN-USER"))
+    {
+        "<redacted>"
+    } else {
+        rule
+    }
+}
+
+fn rule_set_options(fields: &[&str]) -> Result<RuleSetOptions, &'static str> {
+    if !(3..=5).contains(&fields.len()) {
+        return Err("RULE-SET expects 3 or 4 fields, or 5 with both src and no-resolve");
+    }
+    if fields[1].is_empty() || fields[2].is_empty() {
+        return Err("RULE-SET provider and target must not be empty");
+    }
+    let mut options = RuleSetOptions::default();
+    for field in &fields[3..] {
+        if !options.no_resolve && field.eq_ignore_ascii_case("no-resolve") {
+            options.no_resolve = true;
+        } else if !options.src && field.eq_ignore_ascii_case("src") {
+            options.src = true;
+        } else {
+            return Err(
+                "RULE-SET fourth field must be no-resolve or src, optionally followed by the other option",
+            );
+        }
+    }
+    Ok(options)
+}
+
 fn convert_rules(
     entries: &[String],
     providers: &mut ProviderSet,
@@ -1298,30 +1333,11 @@ fn convert_rules(
             .first()
             .is_some_and(|kind| kind.eq_ignore_ascii_case("RULE-SET"))
         {
-            if fields.len() != 3 && fields.len() != 4 {
-                return Err(ConfigError::Invalid(format!(
-                    "rule {} (`{rule}`): RULE-SET expects 3 or 4 fields",
-                    index + 1
-                )));
-            }
-            if fields[1].is_empty() || fields[2].is_empty() {
-                return Err(ConfigError::Invalid(format!(
-                    "rule {} (`{rule}`): RULE-SET provider and target must not be empty",
-                    index + 1
-                )));
-            }
-            let no_resolve = match fields.get(3) {
-                None => false,
-                Some(value) if value.eq_ignore_ascii_case("no-resolve") => true,
-                Some(_) => {
-                    return Err(ConfigError::Invalid(format!(
-                        "rule {} (`{rule}`): RULE-SET fourth field must be no-resolve",
-                        index + 1
-                    )));
-                }
-            };
+            let options = rule_set_options(&fields).map_err(|error| {
+                ConfigError::Invalid(format!("rule {} (`{rule}`): {error}", index + 1))
+            })?;
             let expanded = providers
-                .expand_with_files_no_resolve(files, fields[1], fields[2], no_resolve)
+                .expand_with_options(files, fields[1], fields[2], options)
                 .map_err(|error| {
                     ConfigError::Invalid(format!("rule {} (`{rule}`): {error}", index + 1))
                 })?;
@@ -1330,17 +1346,16 @@ fn convert_rules(
                 fields[2],
                 rules.len(),
                 expanded.len(),
-                no_resolve,
+                options,
                 None,
             );
             rules.extend(expanded);
             continue;
         }
         let parsed = Rule::parse_mihomo(rule).map_err(|error| {
-            ConfigError::Invalid(
-                rule_set_hint(&error)
-                    .unwrap_or_else(|| format!("rule {} (`{rule}`): {error}", index + 1)),
-            )
+            ConfigError::Invalid(rule_set_hint(&error).unwrap_or_else(|| {
+                format!("rule {} (`{}`): {error}", index + 1, rule_excerpt(rule))
+            }))
         })?;
         rules.push(parsed);
     }
@@ -1366,8 +1381,13 @@ fn convert_sub_rule(
     expanded_bytes: &mut usize,
     guarded_rules: &mut usize,
 ) -> Result<(), ConfigError> {
-    let invalid =
-        |detail: String| ConfigError::Invalid(format!("rule {} (`{rule}`): {detail}", index + 1));
+    let invalid = |detail: String| {
+        ConfigError::Invalid(format!(
+            "rule {} (`{}`): {detail}",
+            index + 1,
+            rule_excerpt(rule)
+        ))
+    };
     // The name is the last field, so the condition keeps its parentheses and
     // the logical-rule parser validates the whole guard.
     let (head, name) = rule
@@ -1387,10 +1407,12 @@ fn convert_sub_rule(
     // `no-resolve`, rejects `MATCH` inside conditions, and rejects unsupported
     // types such as `RULE-SET` and nested `SUB-RULE`.
     let guard = match Rule::parse_mihomo(&format!("AND,({condition}),{name}")).map_err(|error| {
-        invalid(
-            rule_set_hint(&error)
-                .unwrap_or_else(|| format!("invalid SUB-RULE condition `{condition}`: {error}")),
-        )
+        invalid(rule_set_hint(&error).unwrap_or_else(|| {
+            format!(
+                "invalid SUB-RULE condition `{}`: {error}",
+                rule_excerpt(condition)
+            )
+        }))
     })? {
         Rule::And { mut rules, .. } if rules.len() == 1 => rules.remove(0),
         _ => {
@@ -1413,30 +1435,12 @@ fn convert_sub_rule(
             .first()
             .is_some_and(|kind| kind.eq_ignore_ascii_case("RULE-SET"))
         {
-            if fields.len() != 3 && fields.len() != 4 {
-                return Err(invalid(format!(
-                    "sub-rule `{name}` entry {} (`{entry}`): RULE-SET expects 3 or 4 fields",
+            let options = rule_set_options(&fields).map_err(|error| {
+                invalid(format!(
+                    "sub-rule `{name}` entry {} (`{entry}`): {error}",
                     position + 1
-                )));
-            }
-            if fields[1].is_empty() || fields[2].is_empty() {
-                return Err(invalid(format!(
-                    "sub-rule `{name}` entry {} (`{entry}`): RULE-SET provider \
-                     and target must not be empty",
-                    position + 1
-                )));
-            }
-            let no_resolve = match fields.get(3) {
-                None => false,
-                Some(value) if value.eq_ignore_ascii_case("no-resolve") => true,
-                Some(_) => {
-                    return Err(invalid(format!(
-                        "sub-rule `{name}` entry {} (`{entry}`): RULE-SET fourth \
-                         field must be no-resolve",
-                        position + 1
-                    )));
-                }
-            };
+                ))
+            })?;
             let emitted = providers.emitted_len(files, fields[1]).map_err(|error| {
                 invalid(format!(
                     "sub-rule `{name}` entry {} (`{entry}`): {error}",
@@ -1458,7 +1462,7 @@ fn convert_sub_rule(
                 )));
             }
             let expanded = providers
-                .expand_with_files_no_resolve(files, fields[1], fields[2], no_resolve)
+                .expand_with_options(files, fields[1], fields[2], options)
                 .map_err(|error| {
                     invalid(format!(
                         "sub-rule `{name}` entry {} (`{entry}`): {error}",
@@ -1477,7 +1481,7 @@ fn convert_sub_rule(
                 fields[2],
                 start,
                 out.len() - start,
-                no_resolve,
+                options,
                 Some(guard.clone()),
             );
             let mut inputs = files.inputs.borrow_mut();
@@ -1492,8 +1496,9 @@ fn convert_sub_rule(
         let parsed = Rule::parse_mihomo(entry).map_err(|error| {
             invalid(rule_set_hint(&error).unwrap_or_else(|| {
                 format!(
-                    "sub-rule `{name}` entry {} (`{entry}`): {error}",
-                    position + 1
+                    "sub-rule `{name}` entry {} (`{}`): {error}",
+                    position + 1,
+                    rule_excerpt(entry)
                 )
             }))
         })?;

@@ -23,7 +23,7 @@ use crate::model::{
     VlessOutbound, VmessOutbound, WsOptions,
 };
 use crate::provider_files::ProviderFiles;
-use crate::providers::{ProviderSet, RuleProviderInput, resolve_dns_rule_sets};
+use crate::providers::{ProviderSet, RuleProviderInput, RuleSetOptions, resolve_dns_rule_sets};
 use crate::smux::SmuxInput;
 use crate::sniffer::{Frontend, SnifferInput, convert_sniffer};
 #[cfg(feature = "ssh")]
@@ -509,7 +509,7 @@ fn uid_ranges(value: &NativeRange) -> Result<IntRanges<u32>, ConfigError> {
         .map_err(|error| ConfigError::Invalid(format!("invalid UID: {error}")))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub(crate) enum NativeRule {
     Domain {
@@ -528,12 +528,16 @@ pub(crate) enum NativeRule {
         value: String,
         target: String,
     },
+    #[serde(alias = "ip-cidr6")]
     IpCidr {
         value: String,
         target: String,
+        #[serde(default)]
+        src: bool,
         #[serde(default, alias = "no-resolve")]
         no_resolve: bool,
     },
+    #[serde(alias = "src-ip-cidr6")]
     SrcIpCidr {
         value: String,
         target: String,
@@ -541,11 +545,42 @@ pub(crate) enum NativeRule {
     IpAsn {
         value: u32,
         target: String,
+        #[serde(default)]
+        src: bool,
         #[serde(default, alias = "no-resolve")]
         no_resolve: bool,
     },
     SrcIpAsn {
         value: u32,
+        target: String,
+    },
+    IpSuffix {
+        value: String,
+        target: String,
+        #[serde(default)]
+        src: bool,
+        #[serde(default, alias = "no-resolve")]
+        no_resolve: bool,
+    },
+    SrcIpSuffix {
+        value: String,
+        target: String,
+    },
+    InType {
+        value: String,
+        target: String,
+    },
+    InUser {
+        value: String,
+        target: String,
+    },
+    Dscp {
+        value: NativeRange,
+        target: String,
+    },
+    #[serde(alias = "mac", alias = "mac-address", alias = "src-mac-address")]
+    SrcMac {
+        value: String,
         target: String,
     },
     DstPort {
@@ -599,6 +634,8 @@ pub(crate) enum NativeRule {
     RuleSet {
         provider: String,
         target: String,
+        #[serde(default)]
+        src: bool,
         #[serde(default, alias = "no-resolve")]
         no_resolve: bool,
     },
@@ -618,6 +655,15 @@ pub(crate) enum NativeRule {
     GeoIp {
         value: String,
         target: String,
+        #[serde(default)]
+        src: bool,
+        #[serde(default, alias = "no-resolve")]
+        no_resolve: bool,
+    },
+    #[serde(rename = "src-geoip")]
+    SrcGeoIp {
+        value: String,
+        target: String,
     },
     #[serde(rename = "geosite")]
     GeoSite {
@@ -629,7 +675,7 @@ pub(crate) enum NativeRule {
     },
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub(crate) enum NativeCondition {
     Domain {
@@ -644,21 +690,50 @@ pub(crate) enum NativeCondition {
     DomainRegex {
         value: String,
     },
+    #[serde(alias = "ip-cidr6")]
     IpCidr {
         value: String,
+        #[serde(default)]
+        src: bool,
         #[serde(default, alias = "no-resolve")]
         no_resolve: bool,
     },
+    #[serde(alias = "src-ip-cidr6")]
     SrcIpCidr {
         value: String,
     },
     IpAsn {
         value: u32,
+        #[serde(default)]
+        src: bool,
         #[serde(default, alias = "no-resolve")]
         no_resolve: bool,
     },
     SrcIpAsn {
         value: u32,
+    },
+    IpSuffix {
+        value: String,
+        #[serde(default)]
+        src: bool,
+        #[serde(default, alias = "no-resolve")]
+        no_resolve: bool,
+    },
+    SrcIpSuffix {
+        value: String,
+    },
+    InType {
+        value: String,
+    },
+    InUser {
+        value: String,
+    },
+    Dscp {
+        value: NativeRange,
+    },
+    #[serde(alias = "mac", alias = "mac-address", alias = "src-mac-address")]
+    SrcMac {
+        value: String,
     },
     DstPort {
         value: NativeRange,
@@ -698,6 +773,14 @@ pub(crate) enum NativeCondition {
     },
     #[serde(rename = "geoip")]
     GeoIp {
+        value: String,
+        #[serde(default)]
+        src: bool,
+        #[serde(default, alias = "no-resolve")]
+        no_resolve: bool,
+    },
+    #[serde(rename = "src-geoip")]
+    SrcGeoIp {
         value: String,
     },
     #[serde(rename = "geosite")]
@@ -1053,17 +1136,18 @@ pub(crate) fn convert_rules(
                 provider,
                 target,
                 no_resolve,
+                src,
             } => {
                 validate_nonempty(&provider, "rule-set provider")?;
                 validate_nonempty(&target, "rule target")?;
-                let expanded = providers
-                    .expand_with_files_no_resolve(files, &provider, &target, no_resolve)?;
+                let options = RuleSetOptions { src, no_resolve };
+                let expanded = providers.expand_with_options(files, &provider, &target, options)?;
                 files.inputs.borrow_mut().record_guarded_use(
                     &provider,
                     &target,
                     rules.len(),
                     expanded.len(),
-                    no_resolve,
+                    options,
                     None,
                 );
                 rules.extend(expanded);
@@ -1770,37 +1854,112 @@ fn convert_rule(rule: NativeRule) -> Result<Rule, ConfigError> {
         }
         NativeRule::IpCidr {
             value,
-            target,
             no_resolve,
+            src: false,
+            target,
         } => {
-            let value = parse_cidr(&value)?;
             validate_nonempty(&target, "rule target")?;
             Ok(Rule::IpCidr {
-                value,
+                value: parse_cidr(&value)?,
                 target,
                 no_resolve,
             })
         }
-        NativeRule::SrcIpCidr { value, target } => {
-            let value = parse_cidr(&value)?;
+        NativeRule::SrcIpCidr { value, target }
+        | NativeRule::IpCidr {
+            value,
+            src: true,
+            target,
+            ..
+        } => {
             validate_nonempty(&target, "rule target")?;
-            Ok(Rule::SrcIpCidr { value, target })
+            Ok(Rule::SrcIpCidr {
+                value: parse_cidr(&value)?,
+                target,
+            })
         }
         NativeRule::IpAsn {
             value,
-            target,
             no_resolve,
+            src: false,
+            target,
         } => {
             validate_nonempty(&target, "rule target")?;
             Ok(Rule::IpAsn {
                 asn: value,
+                target,
                 no_resolve,
+            })
+        }
+        NativeRule::SrcIpAsn { value, target }
+        | NativeRule::IpAsn {
+            value,
+            src: true,
+            target,
+            ..
+        } => {
+            validate_nonempty(&target, "rule target")?;
+            Ok(Rule::SrcIpAsn { asn: value, target })
+        }
+        NativeRule::GeoIp {
+            value,
+            src: false,
+            no_resolve,
+            target,
+        } => {
+            validate_nonempty(&target, "rule target")?;
+            validate_nonempty(&value, "geoip code")?;
+            Ok(Rule::GeoIp {
+                code: value.to_ascii_uppercase(),
+                target,
+                no_resolve,
+            })
+        }
+        NativeRule::SrcGeoIp { value, target }
+        | NativeRule::GeoIp {
+            value,
+            src: true,
+            target,
+            ..
+        } => {
+            validate_nonempty(&target, "rule target")?;
+            validate_nonempty(&value, "geoip code")?;
+            Ok(Rule::SrcGeoIp {
+                code: value.to_ascii_uppercase(),
                 target,
             })
         }
-        NativeRule::SrcIpAsn { value, target } => {
+        NativeRule::IpSuffix {
+            value,
+            src,
+            no_resolve,
+            target,
+        } => {
             validate_nonempty(&target, "rule target")?;
-            Ok(Rule::SrcIpAsn { asn: value, target })
+            Rule::ip_suffix(&value, target, src, no_resolve)
+                .map_err(|error| ConfigError::Invalid(error.to_string()))
+        }
+        NativeRule::SrcIpSuffix { value, target } => {
+            validate_nonempty(&target, "rule target")?;
+            Rule::ip_suffix(&value, target, true, false)
+                .map_err(|error| ConfigError::Invalid(error.to_string()))
+        }
+        NativeRule::InType { value, target } => {
+            validate_nonempty(&target, "rule target")?;
+            Rule::in_type(&value, target).map_err(|error| ConfigError::Invalid(error.to_string()))
+        }
+        NativeRule::InUser { value, target } => {
+            validate_nonempty(&target, "rule target")?;
+            Rule::in_user(&value, target).map_err(|error| ConfigError::Invalid(error.to_string()))
+        }
+        NativeRule::Dscp { value, target } => {
+            validate_nonempty(&target, "rule target")?;
+            Rule::dscp(&value.as_text(), target)
+                .map_err(|error| ConfigError::Invalid(error.to_string()))
+        }
+        NativeRule::SrcMac { value, target } => {
+            validate_nonempty(&target, "rule target")?;
+            Rule::src_mac(&value, target).map_err(|error| ConfigError::Invalid(error.to_string()))
         }
         NativeRule::DstPort { value, target } => {
             let value = port_ranges(&value, "destination port")?;
@@ -1878,15 +2037,6 @@ fn convert_rule(rule: NativeRule) -> Result<Rule, ConfigError> {
             validate_nonempty(&target, "rule target")?;
             Ok(Rule::Match { target })
         }
-        NativeRule::GeoIp { value, target } => {
-            validate_nonempty(&value, "geoip code")?;
-            validate_nonempty(&target, "rule target")?;
-            Ok(Rule::GeoIp {
-                code: value.to_ascii_uppercase(),
-                no_resolve: false,
-                target,
-            })
-        }
         NativeRule::GeoSite { value, target } => {
             validate_nonempty(&value, "geosite code")?;
             validate_nonempty(&target, "rule target")?;
@@ -1953,23 +2103,75 @@ fn convert_condition(condition: NativeCondition) -> Result<Rule, ConfigError> {
             Rule::domain_regex(value, target)
                 .map_err(|error| ConfigError::Invalid(error.to_string()))
         }
-        NativeCondition::IpCidr { value, no_resolve } => {
-            let value = parse_cidr(&value)?;
-            Ok(Rule::IpCidr {
-                value,
+        NativeCondition::IpCidr {
+            value,
+            no_resolve,
+            src: false,
+        } => Ok(Rule::IpCidr {
+            value: parse_cidr(&value)?,
+            target,
+            no_resolve,
+        }),
+        NativeCondition::SrcIpCidr { value }
+        | NativeCondition::IpCidr {
+            value, src: true, ..
+        } => Ok(Rule::SrcIpCidr {
+            value: parse_cidr(&value)?,
+            target,
+        }),
+        NativeCondition::IpAsn {
+            value,
+            no_resolve,
+            src: false,
+        } => Ok(Rule::IpAsn {
+            asn: value,
+            target,
+            no_resolve,
+        }),
+        NativeCondition::SrcIpAsn { value }
+        | NativeCondition::IpAsn {
+            value, src: true, ..
+        } => Ok(Rule::SrcIpAsn { asn: value, target }),
+        NativeCondition::GeoIp {
+            value,
+            src: false,
+            no_resolve,
+        } => {
+            validate_nonempty(&value, "geoip code")?;
+            Ok(Rule::GeoIp {
+                code: value.to_ascii_uppercase(),
                 target,
                 no_resolve,
             })
         }
-        NativeCondition::IpAsn { value, no_resolve } => Ok(Rule::IpAsn {
-            asn: value,
+        NativeCondition::SrcGeoIp { value }
+        | NativeCondition::GeoIp {
+            value, src: true, ..
+        } => {
+            validate_nonempty(&value, "geoip code")?;
+            Ok(Rule::SrcGeoIp {
+                code: value.to_ascii_uppercase(),
+                target,
+            })
+        }
+        NativeCondition::IpSuffix {
+            value,
+            src,
             no_resolve,
-            target,
-        }),
-        NativeCondition::SrcIpAsn { value } => Ok(Rule::SrcIpAsn { asn: value, target }),
-        NativeCondition::SrcIpCidr { value } => {
-            let value = parse_cidr(&value)?;
-            Ok(Rule::SrcIpCidr { value, target })
+        } => Rule::ip_suffix(&value, target, src, no_resolve)
+            .map_err(|error| ConfigError::Invalid(error.to_string())),
+        NativeCondition::SrcIpSuffix { value } => Rule::ip_suffix(&value, target, true, false)
+            .map_err(|error| ConfigError::Invalid(error.to_string())),
+        NativeCondition::InType { value } => {
+            Rule::in_type(&value, target).map_err(|error| ConfigError::Invalid(error.to_string()))
+        }
+        NativeCondition::InUser { value } => {
+            Rule::in_user(&value, target).map_err(|error| ConfigError::Invalid(error.to_string()))
+        }
+        NativeCondition::Dscp { value } => Rule::dscp(&value.as_text(), target)
+            .map_err(|error| ConfigError::Invalid(error.to_string())),
+        NativeCondition::SrcMac { value } => {
+            Rule::src_mac(&value, target).map_err(|error| ConfigError::Invalid(error.to_string()))
         }
         NativeCondition::DstPort { value } => Ok(Rule::DstPort {
             value: port_ranges(&value, "destination port")?,
@@ -2025,11 +2227,9 @@ fn convert_condition(condition: NativeCondition) -> Result<Rule, ConfigError> {
             value: uid_ranges(&value)?,
             target,
         }),
-        NativeCondition::GeoIp { value } | NativeCondition::GeoSite { value } => {
-            Err(ConfigError::Unsupported(format!(
-                "GEOIP/GEOSITE condition `{value}` inside logical rules is not supported"
-            )))
-        }
+        NativeCondition::GeoSite { value } => Err(ConfigError::Unsupported(format!(
+            "GEOSITE condition `{value}` inside logical rules is not supported"
+        ))),
         NativeCondition::And { rules } => {
             let kind = LogicalKind::And;
             convert_logical_condition(kind, rules, target)

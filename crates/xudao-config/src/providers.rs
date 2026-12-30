@@ -184,6 +184,12 @@ impl ProviderRules {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RuleSetOptions {
+    pub src: bool,
+    pub no_resolve: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct ProviderSet {
     specs: BTreeMap<String, ProviderSpec>,
@@ -433,15 +439,15 @@ impl ProviderSet {
         name: &str,
         target: &str,
     ) -> Result<Vec<Rule>, ConfigError> {
-        self.expand_with_files_no_resolve(files, name, target, false)
+        self.expand_with_options(files, name, target, RuleSetOptions::default())
     }
 
-    pub(crate) fn expand_with_files_no_resolve(
+    pub(crate) fn expand_with_options(
         &mut self,
         files: &ProviderFiles<'_>,
         name: &str,
         target: &str,
-        no_resolve: bool,
+        options: RuleSetOptions,
     ) -> Result<Vec<Rule>, ConfigError> {
         if target.trim().is_empty() {
             return Err(ConfigError::Invalid(
@@ -459,7 +465,7 @@ impl ProviderSet {
             ConfigError::Invalid(format!("rule provider `{name}` is not defined"))
         })?;
 
-        rules.expand_with(name, target, no_resolve)
+        rules.expand_with(name, target, options)
     }
 
     pub(crate) fn emitted_len(
@@ -722,7 +728,7 @@ impl ProviderRules {
         &self,
         name: &str,
         target: &str,
-        no_resolve: bool,
+        options: RuleSetOptions,
     ) -> Result<Vec<Rule>, ConfigError> {
         match self {
             ProviderRules::Empty => Ok(Vec::new()),
@@ -734,20 +740,24 @@ impl ProviderRules {
             }]),
             ProviderRules::IpCidr { matcher, .. } => Ok(vec![Rule::RuleSet {
                 name: name.to_string(),
-                behavior: if no_resolve {
+                behavior: if options.src || options.no_resolve {
                     RuleSetBehavior::IpCidrNoResolve
                 } else {
                     RuleSetBehavior::IpCidr
                 },
-                matcher: RuleSetMatcher::Ip(Arc::clone(matcher)),
+                matcher: if options.src {
+                    RuleSetMatcher::SrcIp(Arc::clone(matcher))
+                } else {
+                    RuleSetMatcher::Ip(Arc::clone(matcher))
+                },
                 target: target.to_string(),
             }]),
             ProviderRules::Classical(entries) => {
                 let mut rules = Vec::with_capacity(entries.len());
                 for (index, entry) in entries.iter().enumerate() {
                     let rule = parse_classical_entry(name, index, entry, target)?;
-                    rules.push(if no_resolve {
-                        apply_no_resolve(name, index, rule)?
+                    rules.push(if options.src || options.no_resolve {
+                        options.apply(rule)
                     } else {
                         rule
                     });
@@ -758,69 +768,81 @@ impl ProviderRules {
     }
 }
 
-/// Force no-resolve on every direct IP predicate in a classical entry. Logical
-/// entries are rejected because they cannot be rewritten without changing
-/// evaluation semantics; domain and port predicates need no resolution.
-fn apply_no_resolve(name: &str, index: usize, rule: Rule) -> Result<Rule, ConfigError> {
-    Ok(match rule {
-        Rule::IpCidr {
-            value,
-            target,
-            no_resolve: _,
-        } => Rule::IpCidr {
-            value,
-            target,
-            no_resolve: true,
-        },
-        Rule::GeoIp {
-            code,
-            target,
-            no_resolve: _,
-        } => Rule::GeoIp {
-            code,
-            target,
-            no_resolve: true,
-        },
-        Rule::GeoIpSet {
-            code,
-            matcher,
-            target,
-            no_resolve: _,
-        } => Rule::GeoIpSet {
-            code,
-            matcher,
-            target,
-            no_resolve: true,
-        },
-        Rule::IpAsn {
-            asn,
-            target,
-            no_resolve: _,
-        } => Rule::IpAsn {
-            asn,
-            target,
-            no_resolve: true,
-        },
-        Rule::IpAsnSet {
-            asn,
-            matcher,
-            target,
-            no_resolve: _,
-        } => Rule::IpAsnSet {
-            asn,
-            matcher,
-            target,
-            no_resolve: true,
-        },
-        Rule::And { .. } | Rule::Or { .. } | Rule::Not { .. } => {
-            return Err(ConfigError::Unsupported(format!(
-                "rule provider `{name}` entry {} contains a logical condition that \
-                 cannot be forced to no-resolve [rule-set-no-resolve]",
-                index + 1
-            )));
+impl RuleSetOptions {
+    // Classical rules are parsed before geo expansion. A source reference swaps
+    // the tuple for the provider only and disables new destination lookups.
+    fn apply(self, rule: Rule) -> Rule {
+        let children =
+            |rules: Vec<Rule>| rules.into_iter().map(|child| self.apply(child)).collect();
+        match rule {
+            Rule::And { rules, target } => Rule::And {
+                rules: children(rules),
+                target,
+            },
+            Rule::Or { rules, target } => Rule::Or {
+                rules: children(rules),
+                target,
+            },
+            Rule::Not { rules, target } => Rule::Not {
+                rules: children(rules),
+                target,
+            },
+            Rule::DstPort { value, target } if self.src => Rule::SrcPort { value, target },
+            Rule::SrcPort { value, target } if self.src => Rule::DstPort { value, target },
+            Rule::IpCidr { value, target, .. } if self.src => Rule::SrcIpCidr { value, target },
+            Rule::SrcIpCidr { value, target } if self.src => Rule::IpCidr {
+                value,
+                target,
+                no_resolve: true,
+            },
+            Rule::IpSuffix {
+                address,
+                bits,
+                value,
+                target,
+                ..
+            } if self.src => Rule::SrcIpSuffix {
+                address,
+                bits,
+                value,
+                target,
+            },
+            Rule::SrcIpSuffix {
+                address,
+                bits,
+                value,
+                target,
+            } if self.src => Rule::IpSuffix {
+                address,
+                bits,
+                value,
+                target,
+                no_resolve: true,
+            },
+            Rule::IpAsn { asn, target, .. } if self.src => Rule::SrcIpAsn { asn, target },
+            Rule::SrcIpAsn { asn, target } if self.src => Rule::IpAsn {
+                asn,
+                target,
+                no_resolve: true,
+            },
+            Rule::GeoIp { code, target, .. } if self.src => Rule::SrcGeoIp { code, target },
+            Rule::SrcGeoIp { code, target } if self.src => Rule::GeoIp {
+                code,
+                target,
+                no_resolve: true,
+            },
+            mut other => {
+                match &mut other {
+                    Rule::IpCidr { no_resolve, .. }
+                    | Rule::IpSuffix { no_resolve, .. }
+                    | Rule::IpAsn { no_resolve, .. }
+                    | Rule::GeoIp { no_resolve, .. } => *no_resolve = true,
+                    _ => {}
+                }
+                other
+            }
         }
-        other => other,
-    })
+    }
 }
 
 fn parse_classical_entry(
@@ -829,10 +851,19 @@ fn parse_classical_entry(
     entry: &str,
     target: &str,
 ) -> Result<Rule, ConfigError> {
-    let input = if let Some(prefix) = entry.strip_suffix(",no-resolve") {
-        format!("{prefix},{target},no-resolve")
-    } else {
-        format!("{entry},{target}")
+    // Only IP predicates take trailing options. Leave commas inside logical
+    // expressions and regex quantifiers untouched.
+    let input = match entry.split_once(',') {
+        Some((kind, rest))
+            if matches!(
+                kind.trim().to_ascii_uppercase().as_str(),
+                "IP-CIDR" | "IP-CIDR6" | "IP-SUFFIX" | "IP-ASN" | "GEOIP"
+            ) =>
+        {
+            let (value, options) = rest.split_at(rest.find(',').unwrap_or(rest.len()));
+            format!("{kind},{value},{target}{options}")
+        }
+        _ => format!("{entry},{target}"),
     };
     let rule = Rule::parse_mihomo(&input).map_err(|_| {
         ConfigError::Invalid(format!(

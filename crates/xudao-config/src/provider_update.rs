@@ -8,7 +8,7 @@ use xudao_common::subscription::{ProviderDownload, SubscriptionInfo};
 use xudao_rules::Rule;
 
 use crate::provider_files::{CACHE_PUBLICATION, ObservedProviders, cache_conflicts_with_input};
-use crate::providers::{ProviderBehavior, ProviderFormat, parse_provider};
+use crate::providers::{ProviderBehavior, ProviderFormat, RuleSetOptions, parse_provider};
 use crate::refresh::store_provider_cache;
 use crate::subscription_cache::SubscriptionCache;
 use crate::{Config, ConfigError, ProviderCacheStatus, ProviderRefreshError, ProxyProviderKind};
@@ -112,7 +112,7 @@ struct RuleSetUse {
     name: String,
     target: String,
     range: Range<usize>,
-    no_resolve: bool,
+    options: RuleSetOptions,
     guard: Option<Rule>,
     guard_bytes: usize,
     entry_bytes: usize,
@@ -195,7 +195,7 @@ impl ProviderInputs {
         target: &str,
         start: usize,
         len: usize,
-        no_resolve: bool,
+        options: RuleSetOptions,
         guard: Option<Rule>,
     ) -> usize {
         let index = self.uses.len();
@@ -203,7 +203,7 @@ impl ProviderInputs {
             name: name.to_owned(),
             target: target.to_owned(),
             range: start..start + len,
-            no_resolve,
+            options,
             guard,
             guard_bytes: 0,
             entry_bytes: 0,
@@ -661,8 +661,7 @@ impl crate::ProviderConfigSource {
             let start = rules.len();
             if binding.name == name {
                 used = true;
-                let mut expanded =
-                    provider.expand_with(name, &binding.target, binding.no_resolve)?;
+                let mut expanded = provider.expand_with(name, &binding.target, binding.options)?;
                 if binding.guard.is_some() {
                     let active_guard = (!binding.range.is_empty())
                         .then(|| active.get(binding.range.start))
