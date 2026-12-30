@@ -1247,10 +1247,7 @@ fn capture_script(
         type ipv4_addr; flags interval; auto-merge;
         elements = {{ {v4} }}
     }}
-    set fake4 {{ type ipv4_addr; flags interval; auto-merge; }}
-    set fake6 {{ type ipv6_addr; flags interval; auto-merge; }}
-    set retired4 {{ type ipv4_addr; flags interval,timeout; auto-merge; }}
-    set retired6 {{ type ipv6_addr; flags interval,timeout; auto-merge; }}
+{fake_sets}
 
     chain {ADMISSION_CHAIN} {{
     }}
@@ -1275,6 +1272,7 @@ fn capture_script(
 {local_scope}{tcp_selection}{tcp_redirect}    }}
 {udp_output}{output_filter}{strict_output}{extra_chains}{tcp_chains}}}
 "#,
+        fake_sets = fake_ip::SETS,
         tcp_guard = tcp.direct_guard,
         tcp_loopback = tcp.loopback,
         tcp_selection = tcp.selection,

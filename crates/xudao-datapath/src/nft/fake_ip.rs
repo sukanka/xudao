@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::time::Instant;
 
 use ipnet::IpNet;
@@ -10,6 +11,13 @@ use super::{
 // exclusions are checked for conflicts before staging any effective prefix.
 pub(super) const REAL4: &str = "ip daddr != @fake4 ip daddr != @retired4";
 pub(super) const REAL6: &str = "ip6 daddr != @fake6 ip6 daddr != @retired6";
+
+// nft auto-merge would apply one neighbour's timeout to both intervals.
+pub(super) const SETS: &str = r#"    set fake4 { type ipv4_addr; flags interval; auto-merge; }
+    set fake6 { type ipv6_addr; flags interval; auto-merge; }
+    set retired4 { type ipv4_addr; flags interval,timeout; }
+    set retired6 { type ipv6_addr; flags interval,timeout; }
+"#;
 
 /// Only the implicit private LAN bypass may yield to a synthetic range.
 /// Explicit capture exclusions and special-use addresses remain authoritative.
@@ -42,6 +50,59 @@ pub fn validate_fake_ip_capture(ranges: &[IpNet], excluded: &[IpNet]) -> Result<
 pub(super) struct Ranges {
     active: Vec<IpNet>,
     retired: Vec<(IpNet, Instant)>,
+}
+
+fn bits(address: IpAddr) -> u128 {
+    match address {
+        IpAddr::V4(ip) => u128::from(ip.to_bits()),
+        IpAddr::V6(ip) => ip.to_bits(),
+    }
+}
+
+fn address(value: u128, v6: bool) -> IpAddr {
+    if v6 {
+        IpAddr::V6(value.into())
+    } else {
+        IpAddr::V4((value as u32).into())
+    }
+}
+
+// At most two boundaries per retained prefix. Overlap takes the latest
+// deadline only on the intersection, without enumerating any host addresses.
+fn intervals(retired: &[(IpNet, Instant)], v6: bool) -> Vec<(u128, u128, Instant)> {
+    let mut boundaries = Vec::new();
+    for (net, _) in retired.iter().filter(|(net, _)| net.addr().is_ipv6() == v6) {
+        boundaries.push(bits(net.network()));
+        if let Some(end) = bits(net.broadcast()).checked_add(1) {
+            boundaries.push(end);
+        }
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    let mut result: Vec<(u128, u128, Instant)> = Vec::new();
+    for (i, &start) in boundaries.iter().enumerate() {
+        if !v6 && start > u128::from(u32::MAX) {
+            break;
+        }
+        let ip = address(start, v6);
+        let Some(until) = retired
+            .iter()
+            .filter_map(|(net, until)| net.contains(&ip).then_some(*until))
+            .max()
+        else {
+            continue;
+        };
+        let end = boundaries.get(i + 1).map_or(u128::MAX, |next| next - 1);
+        if let Some((_, last, deadline)) = result.last_mut()
+            && *deadline == until
+            && last.checked_add(1) == Some(start)
+        {
+            *last = end;
+        } else {
+            result.push((start, end, until));
+        }
+    }
+    result
 }
 
 impl Guard {
@@ -79,26 +140,25 @@ impl Guard {
                 "add element inet {TABLE_NAME} {set} {{ {net} }}\n"
             ));
         }
-        let retired: Vec<_> = next.retired.iter().map(|(net, _)| *net).collect();
-        for net in IpNet::aggregate(&retired) {
-            let set = if matches!(net, IpNet::V4(_)) {
-                "retired4"
-            } else {
-                "retired6"
-            };
-            let Some(until) = next
-                .retired
-                .iter()
-                .filter(|(old, _)| net.contains(old))
-                .map(|(_, until)| *until)
-                .max()
-            else {
-                continue;
-            };
-            let millis = (until - now).as_nanos().div_ceil(1_000_000);
-            batch.push_str(&format!(
-                "add element inet {TABLE_NAME} {set} {{ {net} timeout {millis}ms }}\n"
-            ));
+        let now = Instant::now();
+        for (v6, set) in [(false, "retired4"), (true, "retired6")] {
+            for (start, end, until) in intervals(&next.retired, v6) {
+                let millis = until
+                    .saturating_duration_since(now)
+                    .as_nanos()
+                    .div_ceil(1_000_000);
+                if millis == 0 {
+                    continue;
+                }
+                let mut interval = address(start, v6).to_string();
+                if start != end {
+                    interval.push('-');
+                    interval.push_str(&address(end, v6).to_string());
+                }
+                batch.push_str(&format!(
+                    "add element inet {TABLE_NAME} {set} {{ {interval} timeout {millis}ms }}\n"
+                ));
+            }
         }
         run_nft(&batch)?;
         self.fake_ranges = next;
