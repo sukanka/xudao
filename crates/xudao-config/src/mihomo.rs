@@ -41,6 +41,8 @@ use crate::stream_transport::{
 use crate::vless;
 use crate::{BuildResult, MAX_CONFIG_BYTES, warn_extra};
 
+mod subscription;
+
 const MAX_PROVIDER_PROXIES: usize = 100_000;
 const MAX_PROVIDER_OVERRIDE_BYTES: usize = 1024;
 
@@ -3411,6 +3413,12 @@ fn convert_proxy_providers(
             ProxyProviderKind::Inline => String::new(),
         };
 
+        // A URI or Base64 subscription states nodes the operator expects to use,
+        // so a carrier that yields no usable node is rejected rather than
+        // published as an empty provider. Literal YAML documents and inline
+        // payloads keep their own semantics, including a deliberate empty list.
+        let mut wrapped_body = false;
+        let mut rejected_lines = false;
         let document: MihomoProviderDocument = if kind == ProxyProviderKind::Inline {
             MihomoProviderDocument {
                 proxies: provider.payload.ok_or_else(|| {
@@ -3418,11 +3426,37 @@ fn convert_proxy_providers(
                 })?,
             }
         } else {
-            crate::yaml::load(&text).map_err(|error| {
-                ConfigError::Invalid(format!(
-                    "proxy provider `{name}` failed to parse provider document: {error}"
-                ))
-            })?
+            match subscription::convert_provider_body(&name, &text)? {
+                Some(subscription::ProviderBody::Subscription {
+                    proxies,
+                    skipped,
+                    ignored,
+                }) => {
+                    wrapped_body = true;
+                    rejected_lines = !skipped.is_empty();
+                    for (reason, count) in skipped {
+                        warnings.push(format!(
+                            "proxy provider `{name}` skipped {count} subscription line(s): {reason}"
+                        ));
+                    }
+                    for (option, count) in ignored {
+                        warnings.push(format!(
+                            "proxy provider `{name}` ignored {count} unsupported subscription \
+                             option(s): {option}"
+                        ));
+                    }
+                    MihomoProviderDocument { proxies }
+                }
+                Some(subscription::ProviderBody::WrappedDocument(proxies)) => {
+                    wrapped_body = true;
+                    MihomoProviderDocument { proxies }
+                }
+                None => crate::yaml::load(&text).map_err(|error| {
+                    ConfigError::Invalid(format!(
+                        "proxy provider `{name}` failed to parse provider document: {error}"
+                    ))
+                })?,
+            }
         };
         if document.proxies.len() > MAX_PROVIDER_PROXIES {
             return Err(ConfigError::Invalid(format!(
@@ -3451,6 +3485,9 @@ fn convert_proxy_providers(
             .unwrap_or_default();
         let mut nodes = Vec::new();
         let mut name_bytes = 0usize;
+        // An empty subscription is intentional only when the operator's filters
+        // excluded every entry. URI parse failures never reached those filters.
+        let mut all_filtered = !rejected_lines && !document.proxies.is_empty();
         for mut proxy in document.proxies {
             // Provider `exclude-type` matches the declared type token, and it
             // applies before name validation so excluded nodes stay inert.
@@ -3478,6 +3515,7 @@ fn convert_proxy_providers(
                 }
                 continue;
             }
+            all_filtered = false;
             let final_name = if prefix.is_empty() && suffix.is_empty() {
                 source_name
             } else {
@@ -3514,9 +3552,34 @@ fn convert_proxy_providers(
                 proxy.udp = Some(udp);
             }
             let udp = proxy.udp;
-            if let Some(outbound) =
+            let outbound = if wrapped_body && subscription::unsupported_constraint(&proxy) {
+                stats.skip("unsupported subscription transport, trust or routing option [proxy-unsupported-option]");
+                None
+            } else {
+                if wrapped_body {
+                    // Compatibility hints have no effect on this adapter. Report
+                    // only fixed field names, never the subscription values.
+                    for (key, active) in [
+                        ("up", proxy.up.as_ref().is_some_and(option_is_active)),
+                        ("down", proxy.down.as_ref().is_some_and(option_is_active)),
+                        ("tfo", proxy.tfo == Some(true)),
+                        ("mptcp", proxy.mptcp == Some(true)),
+                        (
+                            "ip-version",
+                            proxy.ip_version.as_deref().is_some_and(|v| {
+                                v.eq_ignore_ascii_case("ipv4-prefer")
+                                    || v.eq_ignore_ascii_case("ipv6-prefer")
+                            }),
+                        ),
+                    ] {
+                        if active {
+                            stats.ignore(key);
+                        }
+                    }
+                }
                 convert_proxy(proxy, None, global_client_fingerprint, stats, warnings)?
-            {
+            };
+            if let Some(outbound) = outbound {
                 files.record_outbound_udp(&final_name, udp);
                 stats.skip_cert_verify += usize::from(outbound.skips_certificate_verification());
                 outbounds.insert(final_name.clone(), outbound);
@@ -3524,6 +3587,12 @@ fn convert_proxy_providers(
             } else if final_name.eq_ignore_ascii_case("GLOBAL") {
                 return Err(skipped_global());
             }
+        }
+        if wrapped_body && nodes.is_empty() && !all_filtered {
+            return Err(ConfigError::Invalid(format!(
+                "proxy provider `{name}` subscription body contains no usable proxy node \
+                 [provider-subscription-unusable]"
+            )));
         }
 
         let (url, interval_secs, headers, proxy) = match kind {

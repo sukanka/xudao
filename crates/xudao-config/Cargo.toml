@@ -27,6 +27,7 @@ sha2.workspace = true
 subtle = "2"
 russh = { workspace = true, optional = true }
 serde.workspace = true
+serde_json.workspace = true
 serde_yaml_ng.workspace = true
 thiserror.workspace = true
 toml.workspace = true
