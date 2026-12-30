@@ -505,6 +505,24 @@ struct MihomoTun {
     #[serde(default)]
     route_exclude_address: Vec<String>,
     #[serde(default)]
+    route_address: Vec<String>,
+    #[serde(default)]
+    include_interface: Vec<String>,
+    #[serde(default)]
+    exclude_interface: Vec<String>,
+    #[serde(default)]
+    include_uid: Vec<u32>,
+    #[serde(default)]
+    include_uid_range: Vec<String>,
+    #[serde(default)]
+    exclude_uid: Vec<u32>,
+    #[serde(default)]
+    exclude_uid_range: Vec<String>,
+    #[serde(default)]
+    include_mac_address: Vec<String>,
+    #[serde(default)]
+    exclude_mac_address: Vec<String>,
+    #[serde(default)]
     mtu: Option<u16>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_yaml_ng::Value>,
@@ -665,6 +683,33 @@ impl MihomoConfig {
             }
             if let Some(entries) = tun.route_exclude_address {
                 yaml.route_exclude_address = entries;
+            }
+            if let Some(entries) = tun.route_address {
+                yaml.route_address = entries;
+            }
+            if let Some(entries) = tun.include_interface {
+                yaml.include_interface = entries;
+            }
+            if let Some(entries) = tun.exclude_interface {
+                yaml.exclude_interface = entries;
+            }
+            if let Some(entries) = tun.include_uid {
+                yaml.include_uid = entries;
+            }
+            if let Some(entries) = tun.include_uid_range {
+                yaml.include_uid_range = entries;
+            }
+            if let Some(entries) = tun.exclude_uid {
+                yaml.exclude_uid = entries;
+            }
+            if let Some(entries) = tun.exclude_uid_range {
+                yaml.exclude_uid_range = entries;
+            }
+            if let Some(entries) = tun.include_mac_address {
+                yaml.include_mac_address = entries;
+            }
+            if let Some(entries) = tun.exclude_mac_address {
+                yaml.exclude_mac_address = entries;
             }
         }
         if let Some(ebpf) = native.ebpf.take() {
@@ -901,6 +946,15 @@ pub(crate) fn parse_with_files(
     if files.embedded()
         && raw.tun.as_ref().is_some_and(|tun| {
             !tun.route_exclude_address.is_empty()
+                || !tun.route_address.is_empty()
+                || !tun.include_interface.is_empty()
+                || !tun.exclude_interface.is_empty()
+                || !tun.include_uid.is_empty()
+                || !tun.include_uid_range.is_empty()
+                || !tun.exclude_uid.is_empty()
+                || !tun.exclude_uid_range.is_empty()
+                || !tun.include_mac_address.is_empty()
+                || !tun.exclude_mac_address.is_empty()
                 || tun.extra.iter().any(|(key, value)| {
                     crate::load::vpn_route_key(key)
                         && !value.as_sequence().is_some_and(Vec::is_empty)
@@ -4351,6 +4405,27 @@ fn convert_tun(
         })?;
         route_exclude_address.push(network);
     }
+    let route_address = crate::model::parse_route_addresses(&tun.route_address)
+        .map_err(|error| ConfigError::Invalid(format!("tun.route-address: {error}")))?;
+    let mut include_uid = crate::model::parse_uid_values(&tun.include_uid);
+    include_uid.extend(
+        crate::model::parse_uid_ranges(&tun.include_uid_range)
+            .map_err(|error| ConfigError::Invalid(format!("tun.include-uid-range: {error}")))?,
+    );
+    let mut exclude_uid = crate::model::parse_uid_values(&tun.exclude_uid);
+    exclude_uid.extend(
+        crate::model::parse_uid_ranges(&tun.exclude_uid_range)
+            .map_err(|error| ConfigError::Invalid(format!("tun.exclude-uid-range: {error}")))?,
+    );
+    let parse_macs = |values: &[String], key: &str| -> Result<Vec<[u8; 6]>, ConfigError> {
+        values
+            .iter()
+            .map(|value| {
+                crate::model::parse_mac_address(value)
+                    .map_err(|error| ConfigError::Invalid(format!("{key}: {error}")))
+            })
+            .collect()
+    };
     Ok(Some(TunConfig {
         enable: tun.enable,
         device: tun.device.filter(|value| !value.trim().is_empty()),
@@ -4361,6 +4436,13 @@ fn convert_tun(
         strict_route: tun.strict_route,
         dns_hijack: tun.dns_hijack,
         route_exclude_address,
+        route_address,
+        include_interface: tun.include_interface,
+        exclude_interface: tun.exclude_interface,
+        include_uid,
+        exclude_uid,
+        include_mac_address: parse_macs(&tun.include_mac_address, "tun.include-mac-address")?,
+        exclude_mac_address: parse_macs(&tun.exclude_mac_address, "tun.exclude-mac-address")?,
         mtu: tun.mtu,
     }))
 }

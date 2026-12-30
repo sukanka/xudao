@@ -6,8 +6,9 @@ use std::fmt::Write;
 pub(super) use xudao_ebpf::abi::tcp_socket::{ASSIGNED_MARK, CONNTRACK_MARK, REQUEST_MARK};
 
 use super::{
-    Capture, CaptureSwitches, DataPathError, DnsRedirect, Families, Guard, MARK, OUTBOUND_MARK,
-    SocketCapture, TcpRules, UdpCapture, prepare_capture, tcp_labels, tcp_owner_match,
+    Capture, CaptureScope, CaptureSwitches, DataPathError, DnsRedirect, Families, Guard, MARK,
+    OUTBOUND_MARK, SocketCapture, TcpRules, UdpCapture, prepare_capture, tcp_labels,
+    tcp_owner_match,
 };
 
 #[cfg(test)]
@@ -31,6 +32,7 @@ pub(crate) enum TcpSocketUdp<'a> {
     Socket(SocketCapture<'a>),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_tcp_socket(
     port: u16,
     dns: Option<DnsRedirect>,
@@ -39,6 +41,7 @@ pub(crate) fn prepare_tcp_socket(
     udp: TcpSocketUdp<'_>,
     tcp: TcpSocketCapture,
     switches: CaptureSwitches,
+    scope: &CaptureScope,
 ) -> Result<Guard, DataPathError> {
     if tcp.v4_port == Some(0) || tcp.v6_port == Some(0) {
         return Err(DataPathError::ZeroPort);
@@ -73,6 +76,7 @@ pub(crate) fn prepare_tcp_socket(
         capture,
         Some(tcp.rules()),
         switches,
+        scope,
     )
 }
 

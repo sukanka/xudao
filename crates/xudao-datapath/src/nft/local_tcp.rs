@@ -1530,8 +1530,8 @@ mod tests {
         assert_eq!(foreign_rule_count(), 1);
 
         use crate::nft::{
-            CaptureSwitches, Families, FastPathHook, SocketCapture, TcpSocketCapture, TcpSocketUdp,
-            prepare_tcp_socket,
+            CaptureScope, CaptureSwitches, Families, FastPathHook, SocketCapture, TcpSocketCapture,
+            TcpSocketUdp, prepare_tcp_socket,
         };
         run_nft("delete table inet xudao\n").unwrap();
         super::super::run_ip(&["link", "set", "lo", "up"]).unwrap();
@@ -1559,6 +1559,7 @@ mod tests {
                 udp,
                 tcp,
                 CaptureSwitches::default(),
+                &CaptureScope::default(),
             )
             .unwrap()
             .activate()

@@ -496,8 +496,8 @@ tun:
   device: {TUN}
   mtu: 1500
   stack: mips
-  auto-route: false
-  auto-redirect: false
+  auto-route: true
+  auto-redirect: true
 ebpf:
   local_tcp: true
   require: true

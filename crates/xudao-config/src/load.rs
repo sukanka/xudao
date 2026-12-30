@@ -1177,6 +1177,36 @@ pub(crate) fn validate(
                 "tun.mtu {mtu} is too small; the minimum is 576"
             )));
         }
+        if !tun.include_interface.is_empty() && !tun.exclude_interface.is_empty() {
+            return Err(ConfigError::Invalid(
+                "tun.include-interface and tun.exclude-interface cannot both be configured [tun-interface-scope]"
+                    .to_string(),
+            ));
+        }
+        for name in tun
+            .include_interface
+            .iter()
+            .chain(tun.exclude_interface.iter())
+        {
+            if !is_valid_linux_interface_name(name) {
+                return Err(ConfigError::Invalid(format!(
+                    "tun capture interface `{name}` is not a valid Linux interface name (1-15 characters: letters, digits, `_`, `-`, `.`)"
+                )));
+            }
+        }
+        let scoped = !tun.route_address.is_empty()
+            || !tun.include_interface.is_empty()
+            || !tun.exclude_interface.is_empty()
+            || !tun.include_uid.is_empty()
+            || !tun.exclude_uid.is_empty()
+            || !tun.include_mac_address.is_empty()
+            || !tun.exclude_mac_address.is_empty();
+        if scoped && config.ebpf.any_attachment_requested() {
+            return Err(ConfigError::Invalid(
+                "tun route, interface, UID and MAC scopes cannot be combined with eBPF capture paths; remove the scopes or the eBPF paths [ebpf-tun-scope]"
+                    .to_string(),
+            ));
+        }
         if let Some(stack) = tun
             .stack
             .as_deref()
@@ -1186,17 +1216,20 @@ pub(crate) fn validate(
                 "tun.stack `{stack}` is ignored; the Linux hybrid datapath uses a raw L3 TUN device"
             ));
         }
+        // xudao captures with nftables marks and TPROXY, not with routes into
+        // the TUN. Without the TUN stack that carries TCP (XUD-922), turning
+        // these switches off would silently move traffic outside the proxy.
         if tun.auto_route == Some(false) {
-            warnings.push(
-                    "tun.auto-route=false is approximated; the hybrid datapath still installs the policy routes required for UDP capture"
-                        .to_string(),
-                );
+            return Err(ConfigError::Invalid(
+                "tun.auto-route=false disables the capture routes and nftables rules xudao needs; the TUN stack does not proxy TCP yet, so keep auto-route unset [tun-auto-route-unsupported]"
+                    .to_string(),
+            ));
         }
         if tun.auto_redirect == Some(false) {
-            warnings.push(
-                    "tun.auto-redirect=false is approximated; transparent TCP still uses nftables TPROXY"
-                        .to_string(),
-                );
+            return Err(ConfigError::Invalid(
+                "tun.auto-redirect=false would leave transparent TCP outside capture; routing TCP through the TUN stack is not implemented yet, so keep auto-redirect unset [tun-auto-redirect-unsupported]"
+                    .to_string(),
+            ));
         }
         let mut requests_dns = false;
         for entry in &tun.dns_hijack {

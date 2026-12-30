@@ -87,9 +87,25 @@ pub struct HybridOptions {
     pub dns: Option<DnsCapture>,
     pub block_quic: bool,
     pub route_exclude: Vec<IpNet>,
+    pub route_address: Vec<IpNet>,
+    pub include_interface: Vec<String>,
+    pub exclude_interface: Vec<String>,
+    /// Inclusive UID ranges.
+    pub include_uid: Vec<(u32, u32)>,
+    pub exclude_uid: Vec<(u32, u32)>,
+    pub include_mac_address: Vec<[u8; 6]>,
+    pub exclude_mac_address: Vec<[u8; 6]>,
     /// `tun.strict-route`: reject traffic the capture cannot serve.
     pub strict_route: bool,
     pub handler: Arc<dyn TrafficHandler>,
+}
+
+/// Effective `[tun]` policy of a running hybrid server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HybridPolicy {
+    pub auto_route: bool,
+    pub auto_redirect: bool,
+    pub strict_route: bool,
 }
 
 pub struct HybridServer {
@@ -99,6 +115,8 @@ pub struct HybridServer {
     // The kernel guard stops capture and detaches TCX before the listeners
     // and their sockets (or the TUN device) are released.
     kernel: nft::Guard,
+    policy: HybridPolicy,
+    mtu: Option<u16>,
     #[cfg(feature = "ebpf")]
     tcp_sockets: Vec<tproxy::socket::AcceptTask>,
     tasks: ListenerTasks,
@@ -153,6 +171,21 @@ impl Drop for ListenerTasks {
 impl HybridServer {
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Effective policy this server was started with.
+    pub fn policy(&self) -> HybridPolicy {
+        self.policy
+    }
+
+    /// Effective MTU of the owned TUN, or `None` without a TUN device.
+    pub fn mtu(&self) -> Option<u16> {
+        self.mtu
+    }
+
+    /// Every running hybrid owns its capture policy routing.
+    pub fn capture_routing_owned(&self) -> bool {
+        true
     }
 
     /// Blocking check of installed rules, policy routing and socket delivery.
@@ -323,6 +356,7 @@ struct Capture {
     dns: Option<nft::DnsRedirect>,
     block_quic: bool,
     switches: nft::CaptureSwitches,
+    scope: nft::CaptureScope,
     families: nft::Families,
     #[cfg(feature = "ebpf")]
     tcp: Option<tproxy::socket::Listeners>,
@@ -342,6 +376,7 @@ impl Capture {
             self.families,
             Some(udp),
             self.switches,
+            &self.scope,
         )
     }
 
@@ -362,6 +397,7 @@ impl Capture {
                 self.families,
                 udp,
                 self.switches,
+                &self.scope,
             )?;
             (guard, None)
         };
@@ -389,6 +425,7 @@ impl Capture {
             udp,
             nft::TcpSocketCapture { v4_port, v6_port },
             self.switches,
+            &self.scope,
         )?;
         // TCX starts consuming requests on attach. Hold the dormant reservation
         // across both attachments, including rollback if the second one fails.
@@ -457,6 +494,15 @@ fn start_inner(
         switches: nft::CaptureSwitches {
             strict_route: options.strict_route,
         },
+        scope: nft::CaptureScope {
+            route_address: options.route_address.clone(),
+            include_interface: options.include_interface.clone(),
+            exclude_interface: options.exclude_interface.clone(),
+            include_uid: options.include_uid.clone(),
+            exclude_uid: options.exclude_uid.clone(),
+            include_mac_address: options.include_mac_address.clone(),
+            exclude_mac_address: options.exclude_mac_address.clone(),
+        },
         families,
         #[cfg(feature = "ebpf")]
         tcp: matches!(mode, CaptureMode::TcpSocket | CaptureMode::BothSockets)
@@ -511,6 +557,11 @@ fn start_inner(
             );
             (kernel, UdpBackend::Tun(tun), reader, writer)
         }
+    };
+    let mtu = match &udp {
+        UdpBackend::Tun(tun) => Some(tun.mtu),
+        #[cfg(feature = "ebpf")]
+        UdpBackend::Socket(_) => None,
     };
     #[cfg(feature = "ebpf")]
     let tcp_sockets = capture.tcp.map_or_else(Vec::new, |listeners| {
@@ -570,6 +621,12 @@ fn start_inner(
         #[cfg(feature = "ebpf")]
         ipv4_tcp: families.v4,
         kernel,
+        policy: HybridPolicy {
+            auto_route: true,
+            auto_redirect: true,
+            strict_route: options.strict_route,
+        },
+        mtu,
         #[cfg(feature = "ebpf")]
         tcp_sockets,
         tasks: ListenerTasks {
@@ -1449,6 +1506,7 @@ fn checksum(data: &[u8]) -> u16 {
 
 struct TunDevice {
     name: String,
+    mtu: u16,
     // Closing this nonpersistent TUN removes only the owned link, even when
     // an unrelated device has since taken its original name.
     fd: Arc<AsyncFd<File>>,
@@ -1499,19 +1557,20 @@ impl TunDevice {
             DataPathError::Tun(format!("failed to create TUN device `{name}`: {error}"))
         })?;
 
-        let mtu = mtu.to_string();
-        nft::run_ip(&["link", "set", "dev", name, "up", "mtu", &mtu])?;
+        let mtu_text = mtu.to_string();
+        nft::run_ip(&["link", "set", "dev", name, "up", "mtu", &mtu_text])?;
         tune_rp_filter(name)?;
-        Self::register(name, file)
+        Self::register(name, mtu, file)
     }
 
-    fn register(name: &str, file: File) -> Result<Self, DataPathError> {
+    fn register(name: &str, mtu: u16, file: File) -> Result<Self, DataPathError> {
         // SAFETY: AsyncFd owns the newly opened nonblocking TUN descriptor
         // until deregistration and close.
         let fd = unsafe { AsyncFd::register(file) }
             .map_err(|error| DataPathError::Tun(format!("cannot register TUN fd: {error}")))?;
         Ok(Self {
             name: name.to_string(),
+            mtu,
             fd: Arc::new(fd),
         })
     }
@@ -1733,7 +1792,7 @@ mod tests {
 
         let (device, _peer) = tokio::net::UnixDatagram::pair().unwrap();
         let file = File::from(OwnedFd::from(device.into_std().unwrap()));
-        let tun = TunDevice::register("fixture", file).unwrap();
+        let tun = TunDevice::register("fixture", DEFAULT_MTU, file).unwrap();
         let fd = Arc::downgrade(&tun.fd);
         let (record, _flows) = mpsc::channel(1);
         let (relay, replies) = UdpRelay::new(
@@ -1998,6 +2057,13 @@ mod tests {
             dns: None,
             block_quic: false,
             route_exclude: Vec::new(),
+            route_address: Vec::new(),
+            include_interface: Vec::new(),
+            exclude_interface: Vec::new(),
+            include_uid: Vec::new(),
+            exclude_uid: Vec::new(),
+            include_mac_address: Vec::new(),
+            exclude_mac_address: Vec::new(),
             strict_route: false,
             handler: Arc::new(RecordFlow(record)),
         }
@@ -2119,7 +2185,16 @@ mod tests {
         let start = || start_inner(&options, (true, true), CaptureMode::UdpSocket);
         // Without CAP_BPF or CAP_SYS_ADMIN even attempting attachment would
         // return UdpSocketLink, masking either of these conflicts.
-        let owner = nft::apply(7891, None, false, nft::Families::DUAL, None).unwrap();
+        let owner = nft::apply(
+            7891,
+            None,
+            false,
+            nft::Families::DUAL,
+            None,
+            nft::CaptureSwitches::default(),
+            &nft::CaptureScope::default(),
+        )
+        .unwrap();
         assert!(matches!(start(), Err(DataPathError::NftOwnership(_))));
         owner.check_capture().unwrap();
         drop(owner);

@@ -118,6 +118,7 @@ async fn start_inner(
         families,
         None,
         nft::CaptureSwitches::default(),
+        &nft::CaptureScope::default(),
     )?;
     let inbound: Arc<str> = Arc::from(inbound);
     let mut handles = Vec::with_capacity(2);

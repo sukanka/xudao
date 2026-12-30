@@ -1224,7 +1224,20 @@ impl RunningGeneration {
             return Ok(KernelStage::default());
         }
         let tc_requested = ebpf.attachment_requested();
-        let local_requested = ebpf.local_tcp_requested();
+        let local_conflict = strict_local_tcp_conflict(&state.config);
+        if local_conflict {
+            let error = local_strict_route_error();
+            tracing::warn!(
+                code = error.code(),
+                %error,
+                required = ebpf.require,
+                "local-output TCP DIRECT admission unavailable"
+            );
+            if ebpf.require {
+                return Err(CoreError::Ebpf { source: error });
+            }
+        }
+        let local_requested = ebpf.local_tcp_requested() && !local_conflict;
         if !tc_requested && !local_requested {
             return Ok(KernelStage::default());
         }
@@ -1819,6 +1832,25 @@ fn reject_unsupported_fast_path(state: &EngineState) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Strict routing rejects traffic the capture cannot classify, but the
+/// mark-free `local_tcp_direct` admission has no observable marker. Disable
+/// that scope rather than weakening strict routing or ADR 0039.
+#[cfg(all(target_os = "linux", feature = "ebpf"))]
+fn strict_local_tcp_conflict(config: &Config) -> bool {
+    config.ebpf.local_tcp_requested()
+        && config.tun.as_ref().is_some_and(|tun| {
+            tun.enable && tun.auto_route.unwrap_or(true) && tun.strict_route.unwrap_or(false)
+        })
+}
+
+#[cfg(all(target_os = "linux", feature = "ebpf"))]
+fn local_strict_route_error() -> EbpfError {
+    EbpfError::LocalTcpPlan {
+        message: "tun.strict-route cannot prove mark-free local-output TCP DIRECT admission; disable ebpf.local_tcp or tun.strict-route"
+            .into(),
+    }
+}
+
 /// Start LAN TC and local TCP admission after the capture server creates its
 /// nft table. The hybrid server already owns any TCP and UDP socket attachments.
 ///
@@ -1832,7 +1864,23 @@ fn start_kernel_servers(
 ) -> Result<(Option<EbpfServer>, Option<LocalTcpServer>), CoreError> {
     let ebpf = &state.config.ebpf;
     let tc_requested = ebpf.attachment_requested();
-    let local_requested = ebpf.local_tcp_requested();
+    // The local DIRECT path admits a mark-free SYN, which strict routing cannot
+    // distinguish from traffic that escaped capture. Degrade only this scope
+    // instead of changing the ADR 0039 mark-free local-output model.
+    let local_conflict = strict_local_tcp_conflict(&state.config);
+    if local_conflict {
+        let error = local_strict_route_error();
+        tracing::warn!(
+            code = error.code(),
+            %error,
+            required = ebpf.require,
+            "local-output TCP DIRECT admission unavailable"
+        );
+        if ebpf.require {
+            return Err(CoreError::Ebpf { source: error });
+        }
+    }
+    let local_requested = ebpf.local_tcp_requested() && !local_conflict;
     if !tc_requested && !local_requested {
         if ebpf.require && ebpf.enable && !ebpf.any_attachment_requested() {
             return Err(CoreError::EbpfUnavailable {
@@ -2169,6 +2217,21 @@ impl Engine {
                 dns: dns_capture,
                 block_quic,
                 route_exclude: tun.route_exclude_address.clone(),
+                route_address: tun.route_address.clone(),
+                include_interface: tun.include_interface.clone(),
+                exclude_interface: tun.exclude_interface.clone(),
+                include_uid: tun
+                    .include_uid
+                    .iter()
+                    .map(|range| (range.start, range.end))
+                    .collect(),
+                exclude_uid: tun
+                    .exclude_uid
+                    .iter()
+                    .map(|range| (range.start, range.end))
+                    .collect(),
+                include_mac_address: tun.include_mac_address.clone(),
+                exclude_mac_address: tun.exclude_mac_address.clone(),
                 strict_route: tun.strict_route.unwrap_or(false),
                 handler,
             };
@@ -6351,6 +6414,13 @@ mod tests {
             strict_route: None,
             dns_hijack: Vec::new(),
             route_exclude_address: Vec::new(),
+            route_address: Vec::new(),
+            include_interface: Vec::new(),
+            exclude_interface: Vec::new(),
+            include_uid: Vec::new(),
+            exclude_uid: Vec::new(),
+            include_mac_address: Vec::new(),
+            exclude_mac_address: Vec::new(),
             mtu: None,
         }
     }

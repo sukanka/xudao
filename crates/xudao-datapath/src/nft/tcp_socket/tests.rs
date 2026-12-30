@@ -55,7 +55,16 @@ fn socket_selection_preserves_exemptions_and_both_udp_backends() {
         let legacy = script(7891, dns, true, true, capture);
         assert!(!legacy.contains("tcp socket"));
         assert!(!legacy.contains("0x41"));
-        let rules = capture_script(7891, dns, true, Families::DUAL, capture, TCP.rules());
+        let rules = capture_script(
+            7891,
+            dns,
+            true,
+            Families::DUAL,
+            capture,
+            TCP.rules(),
+            CaptureSwitches::default(),
+            &CaptureScope::default(),
+        );
         let nat = chain_body(&rules, "output_nat");
         let (before, after) = nat.split_once(SELECT_V4).unwrap();
         for exemption in [
@@ -124,6 +133,8 @@ fn only_verified_original_tcp_can_reach_the_owner_exception() {
         Families::DUAL,
         Capture::Tun(tun()),
         TCP.rules(),
+        CaptureSwitches::default(),
+        &CaptureScope::default(),
     );
     let route = chain_body(&rules, "output_tcp");
     assert!(route.contains("type route hook output priority -99;"));
@@ -192,6 +203,8 @@ fn absent_families_preserve_redirect_and_invalid_ports_fail_without_setup() {
             Families::DUAL,
             Capture::Socket(sockets()),
             tcp.rules(),
+            CaptureSwitches::default(),
+            &CaptureScope::default(),
         );
         assert!(rules.contains(present));
         assert!(!rules.contains(absent));
@@ -215,7 +228,8 @@ fn absent_families_preserve_redirect_and_invalid_ports_fail_without_setup() {
                 Families { v4: true, v6: ipv6 },
                 TcpSocketUdp::Tun(tun()),
                 tcp,
-                CaptureSwitches::default()
+                CaptureSwitches::default(),
+                &CaptureScope::default()
             )
             .is_err()
         );
@@ -232,7 +246,8 @@ fn absent_families_preserve_redirect_and_invalid_ports_fail_without_setup() {
             Families::DUAL,
             TcpSocketUdp::Socket(invalid),
             TCP,
-            CaptureSwitches::default()
+            CaptureSwitches::default(),
+            &CaptureScope::default()
         ),
         Err(DataPathError::ZeroPort)
     ));
@@ -365,12 +380,22 @@ fn netns_existing_foreign_connections_keep_their_mark_and_path() {
                 TcpSocketUdp::Tun(tun()),
                 TCP,
                 CaptureSwitches::default(),
+                &CaptureScope::default(),
             )
             .unwrap()
             .activate()
             .unwrap()
         } else {
-            apply(7891, None, false, Families::DUAL, None).unwrap()
+            apply(
+                7891,
+                None,
+                false,
+                Families::DUAL,
+                None,
+                CaptureSwitches::default(),
+                &CaptureScope::default(),
+            )
+            .unwrap()
         };
         guard.check_capture().unwrap();
         let before = packets("foreign");
@@ -403,6 +428,7 @@ fn netns_clearing_the_mark_on_syn_ack_preserves_delivery() {
         TcpSocketUdp::Tun(tun()),
         tcp,
         CaptureSwitches::default(),
+        &CaptureScope::default(),
     )
     .unwrap()
     .activate()
@@ -457,6 +483,7 @@ fn netns_pending_syn_cannot_escape_on_legacy_restart() {
         TcpSocketUdp::Tun(tun()),
         tcp,
         CaptureSwitches::default(),
+        &CaptureScope::default(),
     )
     .unwrap();
     let link = crate::ebpf::TcpSocketLink::attach(Some(private.as_fd()), None).unwrap();
@@ -477,9 +504,27 @@ fn netns_pending_syn_cannot_escape_on_legacy_restart() {
     run_nft("flush chain inet observe later\n").unwrap();
     for udp_socket in [false, true] {
         let legacy = if udp_socket {
-            apply_udp_socket(7891, None, false, Families::DUAL, sockets()).unwrap()
+            apply_udp_socket(
+                7891,
+                None,
+                false,
+                Families::DUAL,
+                sockets(),
+                CaptureSwitches::default(),
+                &CaptureScope::default(),
+            )
+            .unwrap()
         } else {
-            apply(7891, None, false, Families::DUAL, Some(tun())).unwrap()
+            apply(
+                7891,
+                None,
+                false,
+                Families::DUAL,
+                Some(tun()),
+                CaptureSwitches::default(),
+                &CaptureScope::default(),
+            )
+            .unwrap()
         };
         legacy.check_capture().unwrap();
         let before = packets("retry");
@@ -515,6 +560,7 @@ fn netns_pending_syn_cannot_escape_on_legacy_restart() {
             v6_port: None,
         },
         CaptureSwitches::default(),
+        &CaptureScope::default(),
     )
     .unwrap()
     .activate()
@@ -560,6 +606,7 @@ fn netns_tcp_socket_conflicts_and_rollback() {
             TcpSocketUdp::Tun(tun()),
             TCP,
             CaptureSwitches::default(),
+            &CaptureScope::default(),
         )
     };
     let clean = || {
@@ -690,6 +737,7 @@ fn netns_health_tracks_foreign_reservations_during_lan_reload() {
             udp,
             TCP,
             CaptureSwitches::default(),
+            &CaptureScope::default(),
         )
         .unwrap()
         .activate()
@@ -792,6 +840,7 @@ fn netns_foreign_socket_and_policy_loss_fail_closed() {
         TcpSocketUdp::Socket(sockets()),
         tcp,
         CaptureSwitches::default(),
+        &CaptureScope::default(),
     )
     .unwrap()
     .activate()
@@ -831,9 +880,17 @@ fn netns_tcp_socket_fallback_and_cleanup() {
             v4_port: Some(v4.local_addr().unwrap().port()),
             v6_port: Some(v6.local_addr().unwrap().port()),
         };
-        let prepared =
-            prepare_tcp_socket(7891, Some(dns(1053, true)), true, Families::DUAL, udp, tcp)
-                .unwrap();
+        let prepared = prepare_tcp_socket(
+            7891,
+            Some(dns(1053, true)),
+            true,
+            Families::DUAL,
+            udp,
+            tcp,
+            CaptureSwitches::default(),
+            &CaptureScope::default(),
+        )
+        .unwrap();
         assert_eq!(
             prepared.routes.len(),
             if matches!(udp, TcpSocketUdp::Tun(_)) {
