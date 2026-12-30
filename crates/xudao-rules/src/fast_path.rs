@@ -609,6 +609,17 @@ impl FamilyPlan {
                 self.exclusions.push((piece_start, piece_end));
             }
         }
+        // Only exclusions have been decided so far. Adjacent exclusions can
+        // cover the family together and need just one /0 punt.
+        let family_end = match family {
+            FastPathFamily::V4 => u128::from(u32::MAX),
+            FastPathFamily::V6 => u128::MAX,
+        };
+        if self.decided.get(&0) == Some(&family_end) {
+            self.exclusions.clear();
+            self.exclusions.push((0, family_end));
+            self.exclusions_shadow_default = true;
+        }
         true
     }
 
@@ -825,11 +836,7 @@ impl FamilyPlan {
             return Exclusions::Incomplete;
         }
         let mut complete = true;
-        let mut default_punt = false;
         for (start, end) in exclusions {
-            if start == 0 && end == u128::MAX {
-                default_punt = true;
-            }
             if self.rules.len() >= self.limit() {
                 complete = false;
                 continue;
@@ -846,8 +853,9 @@ impl FamilyPlan {
         if complete {
             self.exclusions.clear();
             self.exclusions_materialized = true;
-            self.exclusions_shadow_default = default_punt;
-            Exclusions::Complete { default_punt }
+            Exclusions::Complete {
+                default_punt: self.exclusions_shadow_default,
+            }
         } else {
             Exclusions::Incomplete
         }
