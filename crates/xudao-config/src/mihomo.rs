@@ -3404,6 +3404,7 @@ fn convert_proxy_providers(
         // published as an empty provider. Literal YAML documents and inline
         // payloads keep their own semantics, including a deliberate empty list.
         let mut wrapped_body = false;
+        let mut rejected_lines = false;
         let document: MihomoProviderDocument = if kind == ProxyProviderKind::Inline {
             MihomoProviderDocument {
                 proxies: provider.payload.ok_or_else(|| {
@@ -3418,6 +3419,7 @@ fn convert_proxy_providers(
                     ignored,
                 }) => {
                     wrapped_body = true;
+                    rejected_lines = !skipped.is_empty();
                     for (reason, count) in skipped {
                         warnings.push(format!(
                             "proxy provider `{name}` skipped {count} subscription line(s): {reason}"
@@ -3469,9 +3471,9 @@ fn convert_proxy_providers(
             .unwrap_or_default();
         let mut nodes = Vec::new();
         let mut name_bytes = 0usize;
-        // Entries removed by the operator's own filters. Operator intent is the
-        // only reason a wrapped subscription body may publish no nodes.
-        let mut filtered = 0usize;
+        // An empty subscription is intentional only when the operator's filters
+        // excluded every entry. URI parse failures never reached those filters.
+        let mut all_filtered = !rejected_lines && !document.proxies.is_empty();
         for mut proxy in document.proxies {
             // Provider `exclude-type` matches the declared type token, and it
             // applies before name validation so excluded nodes stay inert.
@@ -3479,7 +3481,6 @@ fn convert_proxy_providers(
                 if decorated_is_global(&proxy.name, prefix, suffix) {
                     return Err(skipped_global());
                 }
-                filtered += 1;
                 continue;
             }
             let source_name = proxy.name.clone();
@@ -3490,7 +3491,6 @@ fn convert_proxy_providers(
                 if decorated_is_global(&source_name, prefix, suffix) {
                     return Err(skipped_global());
                 }
-                filtered += 1;
                 continue;
             }
             if let Some(filter) = &exclude
@@ -3499,9 +3499,9 @@ fn convert_proxy_providers(
                 if decorated_is_global(&source_name, prefix, suffix) {
                     return Err(skipped_global());
                 }
-                filtered += 1;
                 continue;
             }
+            all_filtered = false;
             let final_name = if prefix.is_empty() && suffix.is_empty() {
                 source_name
             } else {
@@ -3549,7 +3549,7 @@ fn convert_proxy_providers(
                 return Err(skipped_global());
             }
         }
-        if wrapped_body && nodes.is_empty() && filtered == 0 {
+        if wrapped_body && nodes.is_empty() && !all_filtered {
             return Err(ConfigError::Invalid(format!(
                 "proxy provider `{name}` subscription body contains no usable proxy node \
                  [provider-subscription-unusable]"
