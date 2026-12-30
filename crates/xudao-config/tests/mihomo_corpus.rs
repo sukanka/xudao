@@ -1004,7 +1004,7 @@ fn vless_reality_and_flow_fixture() {
         other => panic!("expected VLESS with browser TLS, got {other:?}"),
     }
 
-    assert_warning(&loaded, "XTLS flow requires REALITY Vision");
+    assert_warning(&loaded, "Vision requires TLS on raw TCP");
     assert_warning(&loaded, "VLESS option `fingerprint` is unsupported");
     for warning in &loaded.warnings {
         assert!(!warning.contains("00000000-0000"));

@@ -183,6 +183,7 @@ fn loads_full_desktop_fixture() {
             "[primary]HY ports".to_string(),
             "[primary]JP Reality Vision".to_string(),
             "[primary]TUIC".to_string(),
+            "[primary]JP Vision".to_string(),
             "[primary]TR WS".to_string()
         ]
     );
@@ -232,7 +233,13 @@ fn loads_full_desktop_fixture() {
         other => panic!("expected Trojan WebSocket, got {other:?}"),
     }
     assert!(config.resolve_outbound("[primary]JP Reality").is_none());
-    assert!(config.resolve_outbound("[primary]JP Vision").is_none());
+    let Some(Outbound::Vless(vision_plain)) = config.resolve_outbound("[primary]JP Vision") else {
+        panic!("expected a VLESS Vision outbound");
+    };
+    assert!(vision_plain.tls);
+    assert_eq!(vision_plain.transport, StreamTransport::Tcp);
+    assert_eq!(vision_plain.tls_profile, VlessTlsProfile::Vision(None));
+    assert_eq!(vision_plain.udp, VlessUdpMode::Disabled);
     let hk = match config.resolve_outbound("[primary]HK 01") {
         Some(Outbound::Hysteria2(settings)) => settings,
         other => panic!("expected Hysteria2, got {other:?}"),
@@ -272,7 +279,7 @@ fn loads_full_desktop_fixture() {
         loaded
             .warnings
             .iter()
-            .any(|w| w.starts_with("1 VLESS REALITY Vision proxy node(s)")
+            .any(|w| w.starts_with("1 VLESS REALITY proxy node(s)")
                 && w.contains("[vless-reality-skip-cert-verify]"))
     );
     let hopping = match config.resolve_outbound("[primary]HY ports") {
@@ -303,7 +310,8 @@ fn loads_full_desktop_fixture() {
             "[primary]VM 01".to_string(),
             "[primary]HY ports".to_string(),
             "[primary]JP Reality Vision".to_string(),
-            "[primary]TUIC".to_string()
+            "[primary]TUIC".to_string(),
+            "[primary]JP Vision".to_string()
         ]
     );
     let empty = &config.groups["仅美国"];
@@ -368,16 +376,9 @@ fn loads_full_desktop_fixture() {
             .any(|warning| warning.contains("unsupported kind: `vmess`"))
     );
     assert!(
-        loaded
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("REALITY requires flow xtls-rprx-vision"))
-    );
-    assert!(
-        loaded
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("XTLS flow requires REALITY Vision"))
+        loaded.warnings.iter().any(
+            |warning| warning.contains("REALITY requires a chrome, safari, or ios fingerprint")
+        )
     );
     assert!(
         !loaded

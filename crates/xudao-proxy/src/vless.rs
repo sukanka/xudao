@@ -50,10 +50,11 @@ pub(crate) async fn connect(
     pooled: bool,
 ) -> Result<ProxyTransport> {
     let uuid = parse_uuid(uuid)?;
-    if matches!(tls_profile, VlessTlsProfile::RealityVision { .. }) {
+    if tls_profile.vision() {
         let stream = connect_vision(
             (server, port),
             sni,
+            skip_cert_verify,
             tls_profile,
             &uuid,
             Command::Tcp(target),
@@ -100,6 +101,7 @@ fn parse_uuid(uuid: &str) -> Result<Uuid> {
 async fn connect_vision(
     (server, port): (&str, u16),
     sni: Option<&str>,
+    skip_cert_verify: bool,
     profile: &VlessTlsProfile,
     uuid: &Uuid,
     command: Command<'_>,
@@ -108,7 +110,8 @@ async fn connect_vision(
     let mut request = build_request(uuid, command, VISION_ADDON)?;
     vision::append_initial_frame(&mut request, uuid.as_bytes());
     let tcp = dialer.connect_proxy_server(server, port).await?;
-    let mut stream = connect_profile(tcp, sni.unwrap_or(server), profile, false, false).await?;
+    let mut stream =
+        connect_profile(tcp, sni.unwrap_or(server), profile, skip_cert_verify, false).await?;
     write_handshake(&mut stream, &request, true).await?;
     Ok(vision::VisionStream::new(stream, *uuid.as_bytes()))
 }
@@ -147,7 +150,7 @@ pub(crate) async fn connect_udp(
     target: &Target,
     dialer: &Dialer,
 ) -> Result<Box<dyn UdpSession>> {
-    let vision = matches!(tls_profile, VlessTlsProfile::RealityVision { .. });
+    let vision = tls_profile.vision();
     let uuid = parse_uuid(uuid)?;
     let (command, xudp) = match udp {
         VlessUdpMode::Disabled => {
@@ -170,8 +173,16 @@ pub(crate) async fn connect_udp(
         }
     };
     if vision {
-        let stream =
-            connect_vision((server, port), sni, tls_profile, &uuid, command, dialer).await?;
+        let stream = connect_vision(
+            (server, port),
+            sni,
+            skip_cert_verify,
+            tls_profile,
+            &uuid,
+            command,
+            dialer,
+        )
+        .await?;
         return start_udp_session(Box::new(stream), ResponseHeader::Vision, xudp).await;
     }
     let request = build_request(&uuid, command, &[])?;

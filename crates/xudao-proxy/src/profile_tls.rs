@@ -83,17 +83,25 @@ fn client_config(
     static BROWSER_PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
     static ROOTS: OnceLock<Arc<RootCertStore>> = OnceLock::new();
 
-    let provider = if matches!(profile, VlessTlsProfile::Browser(_)) {
+    let provider = if matches!(
+        profile,
+        VlessTlsProfile::Browser(_) | VlessTlsProfile::Vision(Some(_))
+    ) {
         BROWSER_PROVIDER.get_or_init(|| Arc::new(hello::crypto_provider()))
     } else {
         PROVIDER.get_or_init(|| Arc::new(aws_lc_rs::default_provider()))
     };
     let (plan, proof) = match *profile {
-        VlessTlsProfile::Default => (None, None),
-        VlessTlsProfile::Browser(fingerprint) => {
+        VlessTlsProfile::Default | VlessTlsProfile::Vision(None) => (None, None),
+        VlessTlsProfile::Browser(fingerprint) | VlessTlsProfile::Vision(Some(fingerprint)) => {
             (Some(hello::browser_plan(fingerprint, websocket)?), None)
         }
-        VlessTlsProfile::RealityVision {
+        VlessTlsProfile::Reality {
+            fingerprint,
+            public_key,
+            short_id,
+        }
+        | VlessTlsProfile::RealityVision {
             fingerprint,
             public_key,
             short_id,
