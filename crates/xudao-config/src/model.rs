@@ -865,7 +865,83 @@ pub struct TunConfig {
     /// DNS hijack targets such as `any:53` or `tcp://any:53`.
     pub dns_hijack: Vec<String>,
     pub route_exclude_address: Vec<IpNet>,
+    /// Destination CIDRs to capture; empty captures every eligible destination.
+    pub route_address: Vec<IpNet>,
+    pub include_interface: Vec<String>,
+    pub exclude_interface: Vec<String>,
+    pub include_uid: Vec<UidRange>,
+    pub exclude_uid: Vec<UidRange>,
+    pub include_mac_address: Vec<[u8; 6]>,
+    pub exclude_mac_address: Vec<[u8; 6]>,
     pub mtu: Option<u16>,
+}
+
+/// Inclusive UID range for TUN capture selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UidRange {
+    pub start: u32,
+    pub end: u32,
+}
+
+impl UidRange {
+    pub fn new(start: u32, end: u32) -> Self {
+        Self { start, end }
+    }
+}
+
+/// Parse `start:end` UID ranges; a single value is represented by equal bounds.
+pub(crate) fn parse_uid_ranges(values: &[String]) -> Result<Vec<UidRange>, String> {
+    values
+        .iter()
+        .map(|value| {
+            let (start, end) = value
+                .split_once(':')
+                .ok_or_else(|| format!("expected `start:end`, got `{value}`"))?;
+            let start: u32 = start
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid start UID in `{value}`"))?;
+            let end: u32 = end
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid end UID in `{value}`"))?;
+            if start > end {
+                return Err(format!("UID range `{value}` starts after it ends"));
+            }
+            Ok(UidRange::new(start, end))
+        })
+        .collect()
+}
+
+pub(crate) fn parse_uid_values(values: &[u32]) -> Vec<UidRange> {
+    values.iter().map(|uid| UidRange::new(*uid, *uid)).collect()
+}
+
+/// Parse a colon- or dash-separated unicast MAC address.
+pub(crate) fn parse_mac_address(value: &str) -> Result<[u8; 6], String> {
+    let mut address = [0u8; 6];
+    let parts: Vec<&str> = value.split([':', '-']).collect();
+    if parts.len() != 6 {
+        return Err(format!("expected six octets, got `{value}`"));
+    }
+    for (slot, part) in address.iter_mut().zip(parts) {
+        if part.len() != 2 || !part.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(format!("invalid octet `{part}` in `{value}`"));
+        }
+        *slot = u8::from_str_radix(part, 16).map_err(|_| format!("invalid octet `{part}`"))?;
+    }
+    Ok(address)
+}
+
+pub(crate) fn parse_route_addresses(values: &[String]) -> Result<Vec<IpNet>, String> {
+    values
+        .iter()
+        .map(|value| {
+            value
+                .parse::<IpNet>()
+                .map_err(|error| format!("invalid CIDR `{value}`: {error}"))
+        })
+        .collect()
 }
 
 impl TunConfig {

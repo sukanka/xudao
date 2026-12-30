@@ -1530,8 +1530,8 @@ mod tests {
         assert_eq!(foreign_rule_count(), 1);
 
         use crate::nft::{
-            Families, FastPathHook, SocketCapture, TcpSocketCapture, TcpSocketUdp,
-            prepare_tcp_socket,
+            CaptureScope, CaptureSwitches, Families, FastPathHook, SocketCapture, TcpSocketCapture,
+            TcpSocketUdp, prepare_tcp_socket,
         };
         run_nft("delete table inet xudao\n").unwrap();
         super::super::run_ip(&["link", "set", "lo", "up"]).unwrap();
@@ -1551,10 +1551,19 @@ mod tests {
                 v4: v4_port.is_some(),
                 v6: v6_port.is_some(),
             };
-            let guard = prepare_tcp_socket(7891, None, false, families, udp, tcp)
-                .unwrap()
-                .activate()
-                .unwrap();
+            let guard = prepare_tcp_socket(
+                7891,
+                None,
+                false,
+                families,
+                udp,
+                tcp,
+                CaptureSwitches::default(),
+                &CaptureScope::default(),
+            )
+            .unwrap()
+            .activate()
+            .unwrap();
             let mut lan = FastPathHook::install(None).unwrap();
             let mut hook = LocalTcpHook::install(filter.as_fd()).unwrap();
             hook.revalidate().unwrap();

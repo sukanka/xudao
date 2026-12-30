@@ -7,7 +7,7 @@ use std::time::Instant;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{DataPathError, NFT_PROGRAM, PolicyRoute, health, policy};
+use super::{DataPathError, NFT_PROGRAM, PolicyRoute, Routing, health, policy};
 
 mod rules;
 #[cfg(test)]
@@ -18,6 +18,8 @@ mod tests;
 #[derive(Serialize)]
 pub struct CaptureStatus {
     capture: &'static str,
+    #[serde(skip)]
+    routing: Routing,
     pid: Option<u32>,
     tun: Option<String>,
     chains: Option<Chains>,
@@ -86,9 +88,11 @@ pub fn capture_status() -> CaptureStatus {
         health::MAX_LISTING,
         deadline,
     ));
-    if report.pid.is_some() {
+    if report.pid.is_some() && report.routing.auto_route() {
         for ipv6 in [false, true] {
-            report.routes.push(route(ipv6, false, "lo", deadline));
+            if report.routing == Routing::Hybrid {
+                report.routes.push(route(ipv6, false, "lo", deadline));
+            }
             if let Some(tun) = &report.tun {
                 report.routes.push(route(ipv6, true, tun, deadline));
             }
@@ -126,6 +130,7 @@ impl CaptureStatus {
         };
         Self {
             capture,
+            routing: Routing::Hybrid,
             pid: None,
             tun: None,
             chains: None,

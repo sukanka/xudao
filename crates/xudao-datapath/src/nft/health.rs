@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use super::{Capture, DataPathError, NFT_PROGRAM, TABLE_NAME, TABLE_OWNER, is_missing_object};
+use super::{
+    Capture, DataPathError, NFT_PROGRAM, Routing, TABLE_NAME, TABLE_OWNER, is_missing_object,
+};
 
 pub(super) const TABLE_ARGS: &[&str] = &["-j", "-a", "-t", "list", "table", "inet", TABLE_NAME];
 pub(super) const MAX_LISTING: usize = 16 * 1024 * 1024;
@@ -32,6 +34,19 @@ impl Table {
         self.flags.iter().any(|flag| flag == "dormant")
     }
 
+    pub fn routing(&self) -> Routing {
+        match self
+            .comment
+            .as_deref()
+            .and_then(|text| text.split_once(" routes="))
+        {
+            Some((_, "tun")) => Routing::Tun,
+            Some((_, "manual")) => Routing::Manual { local_tcp: false },
+            Some((_, "manual-local")) => Routing::Manual { local_tcp: true },
+            _ => Routing::Hybrid,
+        }
+    }
+
     pub fn owner(&self) -> Option<(u32, &str)> {
         let record = self
             .comment
@@ -39,6 +54,11 @@ impl Table {
             .strip_prefix(TABLE_OWNER)?
             .strip_prefix(" pid=")?;
         let (pid, tun) = record.split_once(" tun=")?;
+        let tun = match tun.split_once(" routes=") {
+            Some((name, "tun" | "manual" | "manual-local")) if !name.is_empty() => name,
+            Some(_) => return None,
+            None => tun,
+        };
         if pid.starts_with(['+', '0'])
             || (!tun.is_empty() && crate::tun::validate_device_name(tun).is_err())
         {
@@ -99,6 +119,8 @@ impl Listing {
                         | "postrouting_tcp"
                         | "tcp_socket_owner"
                         | "stale_tcp"
+                        | "strict_output"
+                        | "strict_egress"
                         | "direct"
                 )
             {
@@ -119,7 +141,8 @@ impl Listing {
     pub fn capture_rules(
         self,
         capture: Capture<'_>,
-        block_quic: bool,
+        output_filter: bool,
+        strict_output: bool,
         tcp_socket: bool,
         stale_guard: bool,
     ) -> Result<Vec<Rule>, DataPathError> {
@@ -128,13 +151,22 @@ impl Listing {
             Capture::Socket(_) => true,
             Capture::Tcp | Capture::Tun(_) => false,
         };
+        let routing = self.table.routing();
         for (chain, required) in [
-            ("prerouting", true),
-            ("output_nat", true),
-            ("output_udp", !matches!(capture, Capture::Tcp)),
+            ("prerouting", routing.auto_route()),
+            (
+                "output_nat",
+                routing.auto_route() || routing.redirect_local(),
+            ),
+            (
+                "output_udp",
+                routing.auto_route() && !matches!(capture, Capture::Tcp),
+            ),
             ("input_udp", socket),
             ("postrouting_udp", socket),
-            ("output_filter", block_quic),
+            ("output_filter", output_filter),
+            ("strict_output", strict_output),
+            ("strict_egress", strict_output || routing == Routing::Tun),
             ("output_tcp", tcp_socket),
             ("input_tcp", tcp_socket),
             ("postrouting_tcp", tcp_socket),
@@ -399,7 +431,7 @@ mod tests {
     fn a_replacement_or_dormant_table_loses_capture() {
         let mut json = listing();
         let rules = parse(&json)
-            .capture_rules(hybrid(), false, false, false)
+            .capture_rules(hybrid(), false, false, false, false)
             .expect("rules");
         assert!(parse(&json).check(OWNER, Some(18), &rules).is_err());
         assert!(!parse(&json).table.owned_by(OWNER, Some(18)));
@@ -416,7 +448,7 @@ mod tests {
     fn extra_ebpf_rules_are_valid_but_cannot_mask_flushed_capture() {
         let mut json = listing();
         let rules = parse(&json)
-            .capture_rules(hybrid(), false, false, false)
+            .capture_rules(hybrid(), false, false, false, false)
             .expect("hybrid");
         let entries = json["nftables"].as_array_mut().expect("entries");
         entries.extend([
@@ -443,22 +475,22 @@ mod tests {
         json["nftables"].as_array_mut().expect("entries").pop();
         assert!(
             parse(&json)
-                .capture_rules(Capture::Tcp, false, false, false)
+                .capture_rules(Capture::Tcp, false, false, false, false)
                 .is_ok()
         );
         assert!(
             parse(&json)
-                .capture_rules(hybrid(), false, false, false)
+                .capture_rules(hybrid(), false, false, false, false)
                 .is_err()
         );
         assert!(
             parse(&json)
-                .capture_rules(Capture::Tcp, false, false, true)
+                .capture_rules(Capture::Tcp, false, false, false, true)
                 .is_err()
         );
         assert!(
             parse(&json)
-                .capture_rules(Capture::Tcp, true, false, false)
+                .capture_rules(Capture::Tcp, true, false, false, false)
                 .is_err()
         );
     }

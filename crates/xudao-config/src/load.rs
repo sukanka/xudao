@@ -929,6 +929,9 @@ impl ProviderConfigSource {
             result.config.provider_source = Some(Arc::new(source));
         }
         validate(&result.config, &mut result.warnings, format, embedded)?;
+        if let Some(warning) = result.config.normalize_tun_ebpf()? {
+            result.warnings.push(warning.into());
+        }
         Ok(LoadedConfig {
             config: result.config,
             warnings: result.warnings,
@@ -1182,6 +1185,24 @@ pub(crate) fn validate(
                 "tun.mtu {mtu} is too small; the minimum is 576"
             )));
         }
+        if !tun.include_interface.is_empty() && !tun.exclude_interface.is_empty() {
+            return Err(ConfigError::Invalid(
+                "tun.include-interface and tun.exclude-interface cannot both be configured [tun-interface-scope]"
+                    .to_string(),
+            ));
+        }
+        for name in tun
+            .include_interface
+            .iter()
+            .chain(tun.exclude_interface.iter())
+        {
+            if !is_valid_linux_interface_name(name) {
+                return Err(ConfigError::Invalid(format!(
+                    "tun capture interface `{name}` is not a valid Linux interface name (1-15 characters: letters, digits, `_`, `-`, `.`)"
+                )));
+            }
+        }
+        validate_forwarded_scope(tun, &config.ebpf)?;
         if let Some(stack) = tun
             .stack
             .as_deref()
@@ -1191,23 +1212,15 @@ pub(crate) fn validate(
                 "tun.stack `{stack}` is ignored; the Linux hybrid datapath uses a raw L3 TUN device"
             ));
         }
+        if (tun.auto_route == Some(false) || tun.auto_redirect == Some(false))
+            && tun.mtu.is_some_and(|mtu| mtu < 1280)
+        {
+            return Err(ConfigError::Invalid(
+                "TCP-over-TUN requires tun.mtu of at least 1280".into(),
+            ));
+        }
         if tun.auto_route == Some(false) {
-            warnings.push(
-                    "tun.auto-route=false is approximated; the hybrid datapath still installs the policy routes required for UDP capture"
-                        .to_string(),
-                );
-        }
-        if tun.auto_redirect == Some(false) {
-            warnings.push(
-                    "tun.auto-redirect=false is approximated; transparent TCP still uses nftables TPROXY"
-                        .to_string(),
-                );
-        }
-        if tun.strict_route == Some(true) {
-            warnings.push(
-                    "tun.strict-route is not enforced by the hybrid datapath; traffic can still leave through other routes"
-                        .to_string(),
-                );
+            warnings.push("tun.auto-route=false requires operator-managed routes into the TUN and a bypass for outbound mark 0x4 [tun-manual-routing]".into());
         }
         let mut requests_dns = false;
         for entry in &tun.dns_hijack {
@@ -1280,6 +1293,26 @@ pub(crate) fn vpn_route_key(key: &str) -> bool {
     )
 }
 
+// The LAN classifier runs before forwarded scope checks. Socket delivery and
+// local TCP selection already follow their own capture gates.
+fn validate_forwarded_scope(
+    tun: &crate::TunConfig,
+    ebpf: &crate::EbpfConfig,
+) -> Result<bool, ConfigError> {
+    let scoped = ebpf.attachment_requested()
+        && (!tun.route_address.is_empty()
+            || !tun.include_interface.is_empty()
+            || !tun.exclude_interface.is_empty()
+            || !tun.include_mac_address.is_empty()
+            || !tun.exclude_mac_address.is_empty());
+    if scoped && ebpf.require {
+        return Err(ConfigError::Invalid(
+            "required forwarded eBPF classification cannot enforce TUN route, interface or MAC scopes [ebpf-tun-scope]".into(),
+        ));
+    }
+    Ok(scoped)
+}
+
 fn validate_ebpf(config: &Config, warnings: &mut Vec<String>) -> Result<(), ConfigError> {
     let ebpf = &config.ebpf;
     if ebpf.max_rules == 0 {
@@ -1315,7 +1348,7 @@ fn validate_ebpf(config: &Config, warnings: &mut Vec<String>) -> Result<(), Conf
     let tun_device = config.tun.as_ref().and_then(|tun| tun.device.as_deref());
     let mut seen = BTreeSet::new();
     for interface in &ebpf.interfaces {
-        if !is_valid_linux_interface_name(interface) || matches!(interface.as_str(), "." | "..") {
+        if !is_valid_linux_interface_name(interface) {
             return Err(ConfigError::Invalid(format!(
                 "ebpf.interfaces entry `{interface}` is not a valid Linux interface name (1-15 characters: letters, digits, `_`, `-`, `.`)"
             )));
@@ -1374,7 +1407,7 @@ fn validate_ebpf(config: &Config, warnings: &mut Vec<String>) -> Result<(), Conf
 }
 
 fn is_valid_linux_interface_name(name: &str) -> bool {
-    !name.is_empty()
+    !matches!(name, "" | "." | "..")
         && name.len() <= 15
         && name
             .bytes()
@@ -1484,6 +1517,47 @@ pub(crate) fn is_rule_route_target(config: &Config, name: &str, implicit_global:
 }
 
 impl Config {
+    /// Resolve conflicts before compiling a kernel plan or comparing live topology.
+    /// File loads and programmatic snapshots must select the same capture paths.
+    pub fn normalize_tun_ebpf(&mut self) -> Result<Option<&'static str>, ConfigError> {
+        let Some(tun) = self.tun.as_ref().filter(|tun| tun.enable) else {
+            return Ok(None);
+        };
+        let ebpf = &mut self.ebpf;
+        let scoped = validate_forwarded_scope(tun, ebpf)?;
+        // Only manual routing can keep a separate local TCP listener for misses.
+        let manual = tun.auto_route == Some(false);
+        if (manual || tun.auto_redirect == Some(false))
+            && (ebpf.attachment_requested()
+                || ebpf.tcp_socket_requested()
+                || ebpf.udp_socket_requested()
+                || (!manual && ebpf.local_tcp_requested()))
+        {
+            if ebpf.require {
+                return Err(ConfigError::Invalid(
+                    "required eBPF capture conflicts with TCP-over-TUN routing [ebpf-tun-routing]"
+                        .into(),
+                ));
+            }
+            ebpf.interfaces.clear();
+            ebpf.tcp_socket = false;
+            ebpf.udp_socket = false;
+            if !manual {
+                ebpf.local_tcp = false;
+            }
+            return Ok(Some(
+                "incompatible eBPF capture paths disabled for TCP-over-TUN routing [ebpf-tun-routing]",
+            ));
+        }
+        if scoped {
+            ebpf.interfaces.clear();
+            return Ok(Some(
+                "forwarded eBPF classification disabled to enforce TUN capture scopes [ebpf-tun-scope]",
+            ));
+        }
+        Ok(None)
+    }
+
     /// Validate strict mode and domain routing targets after provider and group expansion.
     pub fn validate_routing(&self) -> Result<(), ConfigError> {
         let routing = &self.routing;

@@ -409,8 +409,8 @@ fn tun_fixture() {
     assert_eq!(tun.mtu, Some(9000));
 
     assert_warning(&loaded, "tun.stack `system` is ignored");
-    assert_warning(&loaded, "tun.auto-redirect=false is approximated");
-    assert_warning(&loaded, "tun.strict-route is not enforced");
+    assert_no_warning(&loaded, "tun.auto-redirect");
+    assert_no_warning(&loaded, "tun.strict-route");
     assert_no_warning(&loaded, "tun.auto-detect-interface");
     assert!(tun.hijacks_dns(Network::Tcp));
     assert!(tun.hijacks_dns(Network::Udp));

@@ -87,16 +87,38 @@ pub struct HybridOptions {
     pub dns: Option<DnsCapture>,
     pub block_quic: bool,
     pub route_exclude: Vec<IpNet>,
+    pub route_address: Vec<IpNet>,
+    pub include_interface: Vec<String>,
+    pub exclude_interface: Vec<String>,
+    /// Inclusive UID ranges.
+    pub include_uid: Vec<(u32, u32)>,
+    pub exclude_uid: Vec<(u32, u32)>,
+    pub include_mac_address: Vec<[u8; 6]>,
+    pub exclude_mac_address: Vec<[u8; 6]>,
+    /// `tun.strict-route`: reject traffic the capture cannot serve.
+    pub strict_route: bool,
     pub handler: Arc<dyn TrafficHandler>,
+}
+
+/// Effective `[tun]` policy of a running hybrid server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HybridPolicy {
+    pub auto_route: bool,
+    pub auto_redirect: bool,
+    pub strict_route: bool,
 }
 
 pub struct HybridServer {
     local_addr: SocketAddr,
     #[cfg(feature = "ebpf")]
     ipv4_tcp: bool,
+    #[cfg(feature = "ebpf")]
+    forwarded_scope: bool,
     // The kernel guard stops capture and detaches TCX before the listeners
     // and their sockets (or the TUN device) are released.
-    kernel: nft::Guard,
+    kernel: Option<nft::Guard>,
+    policy: HybridPolicy,
+    mtu: Option<u16>,
     #[cfg(feature = "ebpf")]
     tcp_sockets: Vec<tproxy::socket::AcceptTask>,
     tasks: ListenerTasks,
@@ -110,24 +132,27 @@ enum UdpBackend {
 }
 
 struct ListenerTasks {
-    tcp: JoinHandle<()>,
+    tcp: Option<JoinHandle<()>>,
     tcp_v6: Option<JoinHandle<()>>,
     reader: JoinHandle<()>,
-    writer: JoinHandle<()>,
+    // The TCP/UDP packet pump owns both directions in a single task.
+    writer: Option<JoinHandle<()>>,
 }
 
 impl ListenerTasks {
     fn udp_running(&self) -> bool {
-        !self.reader.is_finished() && !self.writer.is_finished()
+        !self.reader.is_finished() && !self.writer.as_ref().is_some_and(JoinHandle::is_finished)
     }
 
     #[cfg(any(feature = "ebpf", test))]
     fn ipv4_tcp_running(&self, ipv4_tcp: bool) -> bool {
-        ipv4_tcp && !self.tcp.is_finished()
+        ipv4_tcp && self.tcp.as_ref().is_some_and(|task| !task.is_finished())
     }
 
     fn check(&self) -> io::Result<()> {
-        if self.tcp.is_finished() || self.tcp_v6.as_ref().is_some_and(JoinHandle::is_finished) {
+        if self.tcp.as_ref().is_some_and(JoinHandle::is_finished)
+            || self.tcp_v6.as_ref().is_some_and(JoinHandle::is_finished)
+        {
             return Err(io::Error::other("transparent TCP accept loop stopped"));
         }
         if !self.udp_running() {
@@ -139,12 +164,13 @@ impl ListenerTasks {
 
 impl Drop for ListenerTasks {
     fn drop(&mut self) {
-        self.tcp.abort();
-        if let Some(task) = &self.tcp_v6 {
+        for task in [&self.tcp, &self.tcp_v6, &self.writer]
+            .into_iter()
+            .flatten()
+        {
             task.abort();
         }
         self.reader.abort();
-        self.writer.abort();
     }
 }
 
@@ -153,9 +179,30 @@ impl HybridServer {
         self.local_addr
     }
 
+    /// Effective policy this server was started with.
+    pub fn policy(&self) -> HybridPolicy {
+        self.policy
+    }
+
+    /// Effective MTU of the owned TUN, or `None` without a TUN device.
+    pub fn mtu(&self) -> Option<u16> {
+        self.mtu
+    }
+
+    /// Whether this server installed capture policy routing.
+    pub fn capture_routing_owned(&self) -> bool {
+        self.policy.auto_route
+    }
+
+    pub fn has_tcp_listener(&self) -> bool {
+        self.tasks.tcp.is_some()
+    }
+
     /// Blocking check of installed rules, policy routing and socket delivery.
     pub fn check_capture(&self) -> Result<(), DataPathError> {
-        self.kernel.check_capture()?;
+        if let Some(kernel) = &self.kernel {
+            kernel.check_capture()?;
+        }
         #[cfg(feature = "ebpf")]
         for task in &self.tcp_sockets {
             task.check().map_err(DataPathError::TcpSocketCapture)?;
@@ -174,10 +221,17 @@ impl HybridServer {
     }
 
     #[cfg(feature = "ebpf")]
+    pub(crate) fn supports_lan_classifier(&self) -> bool {
+        self.policy.auto_redirect && !self.forwarded_scope
+    }
+
+    #[cfg(feature = "ebpf")]
     pub(crate) fn udp_relay_is_running(&self) -> bool {
         // PROXY_UDP4 requires a live TUN and table 2024, even if the socket
         // backend is successfully serving UDP on the same relay.
-        matches!(self.udp, UdpBackend::Tun(_)) && self.tasks.udp_running()
+        self.supports_lan_classifier()
+            && matches!(self.udp, UdpBackend::Tun(_))
+            && self.tasks.udp_running()
     }
 
     #[cfg(feature = "ebpf")]
@@ -198,6 +252,10 @@ impl HybridServer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CaptureMode {
     Hybrid,
+    Routed {
+        auto_route: bool,
+        local_tcp: bool,
+    },
     #[cfg(feature = "ebpf")]
     UdpSocket,
     #[cfg(feature = "ebpf")]
@@ -221,6 +279,30 @@ pub async fn start_with_dns_socket_modes(
     ipv6_only: (bool, bool),
 ) -> Result<HybridServer, DataPathError> {
     start_inner(&options, ipv6_only, CaptureMode::Hybrid)
+}
+
+/// Terminate both transports on the TUN. Manual routing leaves policy rules
+/// to the operator. An independent local TCP admission still needs its
+/// listener for misses outside the operator's TUN routes.
+pub async fn start_routed(
+    options: HybridOptions,
+    ipv6_only: (bool, bool),
+    auto_route: bool,
+    local_tcp: bool,
+) -> Result<HybridServer, DataPathError> {
+    if local_tcp && (auto_route || options.strict_route) {
+        return Err(DataPathError::NftCapture(
+            "local TCP admission requires non-strict manual routing on TCP-over-TUN",
+        ));
+    }
+    start_inner(
+        &options,
+        ipv6_only,
+        CaptureMode::Routed {
+            auto_route,
+            local_tcp,
+        },
+    )
 }
 
 /// Try transparent UDP sockets with loopback eBPF assignment. If optional,
@@ -320,6 +402,8 @@ struct Capture {
     port: u16,
     dns: Option<nft::DnsRedirect>,
     block_quic: bool,
+    switches: nft::CaptureSwitches,
+    scope: nft::CaptureScope,
     families: nft::Families,
     #[cfg(feature = "ebpf")]
     tcp: Option<tproxy::socket::Listeners>,
@@ -338,6 +422,8 @@ impl Capture {
             self.block_quic,
             self.families,
             Some(udp),
+            self.switches,
+            &self.scope,
         )
     }
 
@@ -351,8 +437,15 @@ impl Capture {
             let (guard, link) = self.prepare_tcp(tcp, nft::TcpSocketUdp::Socket(udp))?;
             (guard, Some(link))
         } else {
-            let guard =
-                nft::prepare_udp_socket(self.port, self.dns, self.block_quic, self.families, udp)?;
+            let guard = nft::prepare_udp_socket(
+                self.port,
+                self.dns,
+                self.block_quic,
+                self.families,
+                udp,
+                self.switches,
+                &self.scope,
+            )?;
             (guard, None)
         };
         let (v4, v6) = sockets.listeners();
@@ -378,6 +471,8 @@ impl Capture {
             self.families,
             udp,
             nft::TcpSocketCapture { v4_port, v6_port },
+            self.switches,
+            &self.scope,
         )?;
         // TCX starts consuming requests on attach. Hold the dormant reservation
         // across both attachments, including rollback if the second one fails.
@@ -393,17 +488,58 @@ fn start_inner(
     ipv6_only: (bool, bool),
     mode: CaptureMode,
 ) -> Result<HybridServer, DataPathError> {
+    if !options.include_interface.is_empty() && !options.exclude_interface.is_empty() {
+        return Err(DataPathError::NftCapture("conflicting interface scopes"));
+    }
+    for name in options
+        .include_interface
+        .iter()
+        .chain(&options.exclude_interface)
+    {
+        validate_device_name(name)?;
+    }
+    if options
+        .include_uid
+        .iter()
+        .chain(&options.exclude_uid)
+        .any(|(start, end)| start > end)
+    {
+        return Err(DataPathError::NftCapture("reversed UID range"));
+    }
     // A new TUN can inherit IPv6 settings different from all existing links.
     let ipv6_udp = ipv6_enabled()?;
-    let (listener, listener_v6) =
-        tproxy::bind_transparent_pair(options.tcp_listen, options.tcp_port_fallback, ipv6_udp)?;
-    let local_addr = listener.local_addr()?;
+    let routing = match mode {
+        CaptureMode::Routed {
+            auto_route: false,
+            local_tcp,
+        } => nft::Routing::Manual { local_tcp },
+        CaptureMode::Routed {
+            auto_route: true, ..
+        } => nft::Routing::Tun,
+        _ => nft::Routing::Hybrid,
+    };
+    let (listener, listener_v6, local_addr, families) = if routing.redirect_local() {
+        let (listener, sibling) =
+            tproxy::bind_transparent_pair(options.tcp_listen, options.tcp_port_fallback, ipv6_udp)?;
+        let addr = listener.local_addr()?;
+        let families = tproxy::listener_families(&listener, addr, sibling.is_some())?;
+        (Some(listener), sibling, addr, families)
+    } else {
+        (
+            None,
+            None,
+            options.tcp_listen,
+            nft::Families {
+                v4: true,
+                v6: ipv6_udp,
+            },
+        )
+    };
     let tcp_port = local_addr.port();
     let local_addr_v6 = match &listener_v6 {
         Some(listener) => Some(listener.local_addr()?),
         None => None,
     };
-    let families = tproxy::listener_families(&listener, local_addr, listener_v6.is_some())?;
 
     let dns_listener = options
         .dns
@@ -443,6 +579,19 @@ fn start_inner(
         port: tcp_port,
         dns: dns_redirect,
         block_quic: options.block_quic,
+        switches: nft::CaptureSwitches {
+            routing,
+            strict_route: options.strict_route,
+        },
+        scope: nft::CaptureScope {
+            route_address: options.route_address.clone(),
+            include_interface: options.include_interface.clone(),
+            exclude_interface: options.exclude_interface.clone(),
+            include_uid: options.include_uid.clone(),
+            exclude_uid: options.exclude_uid.clone(),
+            include_mac_address: options.include_mac_address.clone(),
+            exclude_mac_address: options.exclude_mac_address.clone(),
+        },
         families,
         #[cfg(feature = "ebpf")]
         tcp: matches!(mode, CaptureMode::TcpSocket | CaptureMode::BothSockets)
@@ -478,37 +627,72 @@ fn start_inner(
                 Arc::clone(&sockets).reader(relay),
                 Arc::clone(&sockets).writer(replies),
             );
-            (kernel, UdpBackend::Socket(sockets), reader, writer)
+            (
+                Some(kernel),
+                UdpBackend::Socket(sockets),
+                reader,
+                Some(writer),
+            )
         }
         _ => {
             let tun = TunDevice::create(
                 options.tun_device.as_deref(),
                 options.tun_mtu.unwrap_or(DEFAULT_MTU),
             )?;
-            let kernel = capture.with_tun(UdpCapture {
+            let udp = UdpCapture {
                 device: &tun.name,
                 ipv6: ipv6_udp,
                 dns_targets,
                 route_exclude: &options.route_exclude,
-            })?;
-            let (reader, writer) = spawn_udp(
-                reader_loop(Arc::downgrade(&tun.fd), relay),
-                writer_loop(Arc::downgrade(&tun.fd), replies),
-            );
-            (kernel, UdpBackend::Tun(tun), reader, writer)
+            };
+            if routing == nft::Routing::Hybrid {
+                let kernel = capture.with_tun(udp)?;
+                let (reader, writer) = spawn_udp(
+                    reader_loop(Arc::downgrade(&tun.fd), relay),
+                    writer_loop(Arc::downgrade(&tun.fd), replies),
+                );
+                (Some(kernel), UdpBackend::Tun(tun), reader, Some(writer))
+            } else {
+                let pump = isolated::start_pump(
+                    Arc::downgrade(&tun.fd),
+                    usize::from(tun.mtu),
+                    relay,
+                    replies,
+                    dns_targets.tcp,
+                )?;
+                let kernel = (routing.auto_route()
+                    || routing.redirect_local()
+                    || options.strict_route
+                    || options.block_quic)
+                    .then(|| capture.with_tun(udp))
+                    .transpose()?;
+                let task = tokio::spawn(async move {
+                    if let Err(error) = pump.await {
+                        tracing::error!(%error, "TUN packet pump stopped");
+                    }
+                });
+                (kernel, UdpBackend::Tun(tun), task, None)
+            }
         }
+    };
+    let mtu = match &udp {
+        UdpBackend::Tun(tun) => Some(tun.mtu),
+        #[cfg(feature = "ebpf")]
+        UdpBackend::Socket(_) => None,
     };
     #[cfg(feature = "ebpf")]
     let tcp_sockets = capture.tcp.map_or_else(Vec::new, |listeners| {
         listeners.spawn(&inbound, tcp_port, &options.handler)
     });
-    let tcp = tokio::spawn(tproxy::accept_loop(
-        listener,
-        Arc::clone(&inbound),
-        tcp_port,
-        dns_targets.tcp,
-        Arc::clone(&options.handler),
-    ));
+    let tcp = listener.map(|listener| {
+        tokio::spawn(tproxy::accept_loop(
+            listener,
+            Arc::clone(&inbound),
+            tcp_port,
+            dns_targets.tcp,
+            Arc::clone(&options.handler),
+        ))
+    });
     let tcp_v6 = listener_v6.map(|listener| {
         tokio::spawn(tproxy::accept_loop(
             listener,
@@ -530,6 +714,11 @@ fn start_inner(
         );
     }
     match &udp {
+        UdpBackend::Tun(tun) if routing != nft::Routing::Hybrid => tracing::info!(
+            device = %tun.name, tcp_port, ipv6_udp, ?routing,
+            dns_hijack_tcp = dns_targets.tcp.is_some(), dns_hijack_udp = dns_targets.udp.is_some(),
+            "TCP and UDP TUN datapath started"
+        ),
         UdpBackend::Tun(tun) => tracing::info!(
             device = %tun.name,
             tcp_port,
@@ -555,7 +744,21 @@ fn start_inner(
         local_addr,
         #[cfg(feature = "ebpf")]
         ipv4_tcp: families.v4,
+        // Route exclusions are checked by the nft request rule. UID filters
+        // apply only to local traffic. Neither restricts the LAN classifier.
+        #[cfg(feature = "ebpf")]
+        forwarded_scope: !options.route_address.is_empty()
+            || !options.include_interface.is_empty()
+            || !options.exclude_interface.is_empty()
+            || !options.include_mac_address.is_empty()
+            || !options.exclude_mac_address.is_empty(),
         kernel,
+        policy: HybridPolicy {
+            auto_route: routing.auto_route(),
+            auto_redirect: routing == nft::Routing::Hybrid,
+            strict_route: options.strict_route,
+        },
+        mtu,
         #[cfg(feature = "ebpf")]
         tcp_sockets,
         tasks: ListenerTasks {
@@ -1435,6 +1638,7 @@ fn checksum(data: &[u8]) -> u16 {
 
 struct TunDevice {
     name: String,
+    mtu: u16,
     // Closing this nonpersistent TUN removes only the owned link, even when
     // an unrelated device has since taken its original name.
     fd: Arc<AsyncFd<File>>,
@@ -1485,26 +1689,27 @@ impl TunDevice {
             DataPathError::Tun(format!("failed to create TUN device `{name}`: {error}"))
         })?;
 
-        let mtu = mtu.to_string();
-        nft::run_ip(&["link", "set", "dev", name, "up", "mtu", &mtu])?;
+        let mtu_text = mtu.to_string();
+        nft::run_ip(&["link", "set", "dev", name, "up", "mtu", &mtu_text])?;
         tune_rp_filter(name)?;
-        Self::register(name, file)
+        Self::register(name, mtu, file)
     }
 
-    fn register(name: &str, file: File) -> Result<Self, DataPathError> {
+    fn register(name: &str, mtu: u16, file: File) -> Result<Self, DataPathError> {
         // SAFETY: AsyncFd owns the newly opened nonblocking TUN descriptor
         // until deregistration and close.
         let fd = unsafe { AsyncFd::register(file) }
             .map_err(|error| DataPathError::Tun(format!("cannot register TUN fd: {error}")))?;
         Ok(Self {
             name: name.to_string(),
+            mtu,
             fd: Arc::new(fd),
         })
     }
 }
 
 pub(crate) fn validate_device_name(name: &str) -> Result<(), DataPathError> {
-    if name.is_empty()
+    if matches!(name, "" | "." | "..")
         || name.len() >= libc::IFNAMSIZ
         || !name
             .bytes()
@@ -1719,7 +1924,7 @@ mod tests {
 
         let (device, _peer) = tokio::net::UnixDatagram::pair().unwrap();
         let file = File::from(OwnedFd::from(device.into_std().unwrap()));
-        let tun = TunDevice::register("fixture", file).unwrap();
+        let tun = TunDevice::register("fixture", DEFAULT_MTU, file).unwrap();
         let fd = Arc::downgrade(&tun.fd);
         let (record, _flows) = mpsc::channel(1);
         let (relay, replies) = UdpRelay::new(
@@ -1825,19 +2030,19 @@ mod tests {
         for index in 0..4 {
             let idle = || tokio::spawn(std::future::pending::<()>());
             let mut tasks = ListenerTasks {
-                tcp: idle(),
+                tcp: Some(idle()),
                 tcp_v6: Some(idle()),
                 reader: idle(),
-                writer: idle(),
+                writer: Some(idle()),
             };
             tasks.check().expect("healthy listeners");
             assert!(tasks.ipv4_tcp_running(true));
             assert!(!tasks.ipv4_tcp_running(false));
             let stopped = match index {
-                0 => &mut tasks.tcp,
+                0 => tasks.tcp.as_mut().expect("TCP listener"),
                 1 => tasks.tcp_v6.as_mut().expect("sibling"),
                 2 => &mut tasks.reader,
-                _ => &mut tasks.writer,
+                _ => tasks.writer.as_mut().expect("UDP writer"),
             };
             stopped.abort();
             assert!(stopped.await.expect_err("stopped").is_cancelled());
@@ -1846,10 +2051,10 @@ mod tests {
             assert_eq!(tasks.udp_running(), index < 2);
 
             let remaining = [
-                tasks.tcp.abort_handle(),
+                tasks.tcp.as_ref().expect("TCP listener").abort_handle(),
                 tasks.tcp_v6.as_ref().expect("sibling").abort_handle(),
                 tasks.reader.abort_handle(),
-                tasks.writer.abort_handle(),
+                tasks.writer.as_ref().expect("UDP writer").abort_handle(),
             ];
             drop(tasks);
             tokio::time::timeout(Duration::from_secs(1), async {
@@ -1929,7 +2134,9 @@ mod tests {
                 match mode {
                     BothSockets => Err(failure.take().unwrap()),
                     UdpSocket | TcpSocket => Ok(mode),
-                    Hybrid => Err(DataPathError::Tun("unavailable".into())),
+                    Hybrid | CaptureMode::Routed { .. } => {
+                        Err(DataPathError::Tun("unavailable".into()))
+                    }
                 }
             });
             assert_eq!(selected.unwrap(), UdpSocket);
@@ -1984,6 +2191,14 @@ mod tests {
             dns: None,
             block_quic: false,
             route_exclude: Vec::new(),
+            route_address: Vec::new(),
+            include_interface: Vec::new(),
+            exclude_interface: Vec::new(),
+            include_uid: Vec::new(),
+            exclude_uid: Vec::new(),
+            include_mac_address: Vec::new(),
+            exclude_mac_address: Vec::new(),
+            strict_route: false,
             handler: Arc::new(RecordFlow(record)),
         }
     }
@@ -2104,7 +2319,16 @@ mod tests {
         let start = || start_inner(&options, (true, true), CaptureMode::UdpSocket);
         // Without CAP_BPF or CAP_SYS_ADMIN even attempting attachment would
         // return UdpSocketLink, masking either of these conflicts.
-        let owner = nft::apply(7891, None, false, nft::Families::DUAL, None).unwrap();
+        let owner = nft::apply(
+            7891,
+            None,
+            false,
+            nft::Families::DUAL,
+            None,
+            nft::CaptureSwitches::default(),
+            &nft::CaptureScope::default(),
+        )
+        .unwrap();
         assert!(matches!(start(), Err(DataPathError::NftOwnership(_))));
         owner.check_capture().unwrap();
         drop(owner);

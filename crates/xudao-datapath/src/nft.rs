@@ -22,6 +22,8 @@ const UDP_RULE_PRIORITY: &str = "110";
 
 const BYPASS4_SET: &str = "bypass4";
 const ADMISSION_CHAIN: &str = "ebpf_admit";
+const STRICT_OUTPUT_CHAIN: &str = "strict_output";
+const STRICT_EGRESS_CHAIN: &str = "strict_egress";
 const TABLE_OWNER: &str = "xudao-datapath";
 const TCP_REDIRECT_COMMENT: &str = "xudao local tcp redirect";
 // Reserve these label indices across restarts, including builds without
@@ -268,6 +270,48 @@ pub(crate) struct SocketCapture<'a> {
     pub route_exclude: &'a [IpNet],
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Routing {
+    #[default]
+    Hybrid,
+    Tun,
+    Manual {
+        local_tcp: bool,
+    },
+}
+
+impl Routing {
+    pub(crate) fn auto_route(self) -> bool {
+        !matches!(self, Self::Manual { .. })
+    }
+
+    pub(crate) fn redirect_local(self) -> bool {
+        matches!(self, Self::Hybrid | Self::Manual { local_tcp: true })
+    }
+}
+
+/// Effective `[tun]` switches that change the installed capture rules.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct CaptureSwitches {
+    pub routing: Routing,
+    /// `tun.strict-route`: reject traffic that the installed capture cannot
+    /// serve instead of letting it fall through to a direct route.
+    pub strict_route: bool,
+}
+
+/// Effective `[tun]` include/exclude scopes for the installed capture.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CaptureScope {
+    pub route_address: Vec<IpNet>,
+    pub include_interface: Vec<String>,
+    pub exclude_interface: Vec<String>,
+    /// Inclusive UID ranges.
+    pub include_uid: Vec<(u32, u32)>,
+    pub exclude_uid: Vec<(u32, u32)>,
+    pub include_mac_address: Vec<[u8; 6]>,
+    pub exclude_mac_address: Vec<[u8; 6]>,
+}
+
 #[derive(Clone, Copy)]
 enum Capture<'a> {
     Tcp,
@@ -306,13 +350,20 @@ impl<'a> Capture<'a> {
         }
     }
 
-    fn owner(self) -> String {
+    fn owner(self, routing: Routing) -> String {
         let tun = if let Self::Tun(udp) = self {
             udp.device
         } else {
             ""
         };
-        format!("{TABLE_OWNER} pid={} tun={tun}", std::process::id())
+        // A stale owner may only remove the policy tables it actually used.
+        let routes = match routing {
+            Routing::Hybrid => "",
+            Routing::Tun => " routes=tun",
+            Routing::Manual { local_tcp: false } => " routes=manual",
+            Routing::Manual { local_tcp: true } => " routes=manual-local",
+        };
+        format!("{TABLE_OWNER} pid={} tun={tun}{routes}", std::process::id())
     }
 }
 
@@ -621,14 +672,17 @@ fn reconcile_table() -> Result<(), DataPathError> {
     ))?;
     // Match the exact routes and routing protocol from the stale owner's
     // record. Other routes in the reserved tables survive reconciliation.
+    let routing = table.routing();
     let mut routes = Vec::new();
     for ipv6 in [false, true] {
-        routes.push(PolicyRoute {
-            ipv6,
-            udp: false,
-            device: "lo".into(),
-        });
-        if !tun.is_empty() {
+        if routing == Routing::Hybrid {
+            routes.push(PolicyRoute {
+                ipv6,
+                udp: false,
+                device: "lo".into(),
+            });
+        }
+        if routing.auto_route() && !tun.is_empty() {
             routes.push(PolicyRoute {
                 ipv6,
                 udp: true,
@@ -646,6 +700,8 @@ pub(crate) fn apply(
     block_quic: bool,
     tcp: Families,
     udp: Option<UdpCapture<'_>>,
+    switches: CaptureSwitches,
+    scope: &CaptureScope,
 ) -> Result<Guard, DataPathError> {
     prepare_capture(
         port,
@@ -654,6 +710,8 @@ pub(crate) fn apply(
         tcp,
         udp.map_or(Capture::Tcp, Capture::Tun),
         None,
+        switches,
+        scope,
     )?
     .activate()
 }
@@ -665,9 +723,11 @@ pub(crate) fn apply_udp_socket(
     block_quic: bool,
     tcp: Families,
     udp: SocketCapture<'_>,
+    switches: CaptureSwitches,
+    scope: &CaptureScope,
 ) -> Result<Guard, DataPathError> {
     // Exercise nftables fallback delivery without attaching a classifier.
-    prepare_udp_socket(port, dns, block_quic, tcp, udp)?.activate()
+    prepare_udp_socket(port, dns, block_quic, tcp, udp, switches, scope)?.activate()
 }
 
 #[cfg(feature = "ebpf")]
@@ -677,8 +737,19 @@ pub(crate) fn prepare_udp_socket(
     block_quic: bool,
     tcp: Families,
     udp: SocketCapture<'_>,
+    switches: CaptureSwitches,
+    scope: &CaptureScope,
 ) -> Result<Guard, DataPathError> {
-    prepare_capture(port, dns, block_quic, tcp, Capture::Socket(udp), None)
+    prepare_capture(
+        port,
+        dns,
+        block_quic,
+        tcp,
+        Capture::Socket(udp),
+        None,
+        switches,
+        scope,
+    )
 }
 
 fn tcp_labels() -> String {
@@ -730,6 +801,7 @@ fn install_capture(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_capture(
     port: u16,
     dns: Option<DnsRedirect>,
@@ -737,6 +809,8 @@ fn prepare_capture(
     families: Families,
     capture: Capture<'_>,
     tcp: Option<TcpRules>,
+    switches: CaptureSwitches,
+    scope: &CaptureScope,
 ) -> Result<Guard, DataPathError> {
     if port == 0 {
         return Err(DataPathError::ZeroPort);
@@ -749,7 +823,14 @@ fn prepare_capture(
     }
 
     reconcile_table()?;
-    let local = capture.local_routes(families);
+    let local = if switches.routing == Routing::Hybrid {
+        capture.local_routes(families)
+    } else {
+        Families {
+            v4: false,
+            v6: false,
+        }
+    };
     let tcp_socket = tcp.is_some();
     #[cfg(feature = "ebpf")]
     let sockets = socket::Mode {
@@ -764,7 +845,7 @@ fn prepare_capture(
     if hold_reservation {
         sockets.check_reservation(local)?;
     }
-    let owner = capture.owner();
+    let owner = capture.owner(switches.routing);
     // Claim the table exclusively before touching routes. Activate its hooks
     // only once every family they can mark has a policy route and rule.
     let batch = capture_script(
@@ -774,6 +855,8 @@ fn prepare_capture(
         families,
         capture,
         tcp.unwrap_or_default(),
+        switches,
+        scope,
     );
     #[cfg(feature = "ebpf")]
     let mut receipt = Vec::new();
@@ -817,7 +900,13 @@ fn prepare_capture(
         ));
     }
     guard.handle = Some(installed.table.handle);
-    guard.rules = installed.capture_rules(capture, block_quic, tcp_socket, stale_guard)?;
+    guard.rules = installed.capture_rules(
+        capture,
+        block_quic,
+        switches.strict_route,
+        tcp_socket,
+        stale_guard,
+    )?;
     for (ipv6, needed) in [(false, local.v4), (true, local.v6)] {
         if !needed {
             continue;
@@ -830,7 +919,9 @@ fn prepare_capture(
         route.install()?;
         guard.routes.push(route);
     }
-    if let Capture::Tun(udp) = capture {
+    if switches.routing.auto_route()
+        && let Capture::Tun(udp) = capture
+    {
         for ipv6 in [false, true] {
             if ipv6 && !udp.ipv6 {
                 continue;
@@ -969,9 +1060,12 @@ fn script(
         },
         capture,
         TcpRules::default(),
+        CaptureSwitches::default(),
+        &CaptureScope::default(),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capture_script(
     port: u16,
     dns: Option<DnsRedirect>,
@@ -979,14 +1073,72 @@ fn capture_script(
     families: Families,
     capture: Capture<'_>,
     tcp: TcpRules,
+    switches: CaptureSwitches,
+    scope: &CaptureScope,
 ) -> String {
-    let dns_nat = dns_nat_rules(dns);
+    let mut dns_nat = dns_nat_rules(dns);
     let dns_bypass = dns_udp_bypass(dns);
-    let tproxy = tproxy_rules(port, families, capture.hijack_tcp_dns());
+    let tproxy = if switches.routing == Routing::Hybrid {
+        tproxy_rules(port, families, capture.hijack_tcp_dns())
+    } else {
+        String::new()
+    };
+    let tcp_redirect = if switches.routing.redirect_local() {
+        format!("        meta l4proto tcp redirect to :{port} comment \"{TCP_REDIRECT_COMMENT}\"\n")
+    } else {
+        String::new()
+    };
     let direct = direct_rules();
-    let owner = capture.owner();
+    let owner = capture.owner(switches.routing);
     let v4 = bypass_v4(capture.route_exclude());
     let v6 = bypass_v6(capture.route_exclude());
+    let uid_scope = uid_scope_rules(scope);
+    let (route_v4, route_v6) = route_scope_rules(scope);
+    let local_scope = format!("{uid_scope}{route_v4}{route_v6}");
+    let mut forwarded_scope = format!(
+        "{}{}{route_v4}{route_v6}",
+        interface_scope_rules(scope),
+        mac_scope_rules(scope)
+    );
+    // The reply to a bypassed flow arrives on a different interface and has
+    // the opposite destination. Do not capture it as a new inbound flow.
+    if !forwarded_scope.is_empty() || !capture.route_exclude().is_empty() {
+        forwarded_scope.push_str("        ct state established ct direction reply return\n");
+    }
+    if let (Routing::Manual { local_tcp }, Capture::Tun(tun)) = (switches.routing, capture) {
+        return manual_script(
+            &owner,
+            tun.device,
+            &v4,
+            &v6,
+            &local_scope,
+            &forwarded_scope,
+            switches.strict_route,
+            block_quic,
+            local_tcp,
+            &tcp_redirect,
+        );
+    }
+    let strict_output = if switches.strict_route {
+        // With the DNS service absent, plain DNS must keep working or the host
+        // loses name resolution entirely. With it present, both output NAT and
+        // the UDP route hook handle local DNS before this chain.
+        strict_output_chain(&v4, &v6, dns.is_none(), &local_scope, capture, &tcp)
+    } else if let (Routing::Tun, Capture::Tun(tun)) = (switches.routing, capture) {
+        // A policy lookup can fall through to main even before supervision
+        // detects a lost route. Never forward an intercepted stream this way.
+        format!(
+            "\n    chain {STRICT_EGRESS_CHAIN} {{\n        type filter hook postrouting priority filter; policy accept;\n        meta mark {UDP_MARK:#x} oifname != {{ \"lo\", \"{}\" }} drop\n    }}\n",
+            tun.device
+        )
+    } else {
+        String::new()
+    };
+    let strict_forwarded = if switches.strict_route {
+        STRICT_FORWARDED
+    } else {
+        ""
+    };
     let family_return = if !families.v4 {
         "        meta nfproto ipv4 return\n"
     } else if !families.v6 {
@@ -995,15 +1147,17 @@ fn capture_script(
         ""
     };
 
-    let (quic_prerouting, quic_output) = if block_quic {
-        (
-            "        meta l4proto udp udp dport 443 drop\n",
-            format!(
-                "\n    chain output_filter {{\n        type filter hook output priority mangle; policy accept;\n        meta mark {MARK:#x} return\n        meta mark {OUTBOUND_MARK:#x} return\n        ip daddr {{ {v4} }} return\n        ip6 daddr {{ {v6} }} return\n        meta l4proto udp udp dport 443 drop\n    }}\n",
-            ),
+    let quic_prerouting = if block_quic {
+        "        meta l4proto udp udp dport 443 drop\n"
+    } else {
+        ""
+    };
+    let output_filter = if block_quic {
+        format!(
+            "\n    chain output_filter {{\n        type filter hook output priority mangle; policy accept;\n        meta mark {MARK:#x} return\n        meta mark {OUTBOUND_MARK:#x} return\n        ip daddr {{ {v4} }} return\n        ip6 daddr {{ {v6} }} return\n{local_scope}        meta l4proto udp udp dport 443 drop\n    }}\n",
         )
     } else {
-        ("", String::new())
+        String::new()
     };
 
     let mut udp = UdpRules::default();
@@ -1012,9 +1166,51 @@ fn capture_script(
         Capture::Tun(tun) => {
             udp.ingress_bypass = format!("        iifname \"{}\" return\n", tun.device);
             udp.forwarded = dns_prerouting_rules(tun.dns_targets.udp, tun.ipv6, true);
-            let mark = udp_mark_rule(tun.ipv6, UDP_MARK);
+            let mut mark = udp_mark_rule(tun.ipv6, UDP_MARK);
             udp.forwarded.push_str(&format!("        {mark} accept\n"));
-            udp_output_chain(&mark, &v4, &v6, &dns_bypass, "mangle", "")
+            let mut dns_bypass = dns_bypass;
+            let mut dns_route = String::new();
+            if switches.routing == Routing::Tun {
+                // Mark every original segment, including retransmissions and
+                // established flows. A reply to an outbound must never loop.
+                let family = if tun.ipv6 { "" } else { "meta nfproto ipv4 " };
+                let tcp = format!("{family}meta l4proto tcp meta mark set {UDP_MARK:#x}");
+                udp.forwarded.push_str(&format!(
+                    "        meta l4proto tcp ct direction reply return\n        {tcp} accept\n"
+                ));
+                dns_bypass.push_str("        meta l4proto tcp tcp dport 53 return\n        meta l4proto tcp ct direction reply return\n");
+                mark.push_str(&format!("\n        {tcp}"));
+                if let Some(dns) = dns {
+                    // NAT sees only the first packet of a tuple. Route each
+                    // hijacked query through the TUN even after a restart.
+                    for (proto, hijack, v4, v6) in [
+                        ("udp", tun.dns_targets.udp.is_some(), dns.udp_v4, dns.udp_v6),
+                        ("tcp", tun.dns_targets.tcp.is_some(), dns.tcp_v4, dns.tcp_v6),
+                    ] {
+                        if !hijack {
+                            continue;
+                        }
+                        for (family, covered) in [("ipv4", v4), ("ipv6", tun.ipv6 && v6)] {
+                            let action = if covered {
+                                format!("meta mark set {UDP_MARK:#x} return")
+                            } else {
+                                "drop".into()
+                            };
+                            dns_route.push_str(&format!("        meta nfproto {family} meta l4proto {proto} th dport 53 ct direction original fib daddr type != local {action}\n"));
+                        }
+                    }
+                    dns_nat.insert_str(0, &format!("        meta mark {UDP_MARK:#x} return\n"));
+                }
+            }
+            udp_output_chain(
+                &mark,
+                &v4,
+                &v6,
+                &dns_bypass,
+                &local_scope,
+                "mangle",
+                &dns_route,
+            )
         }
         #[cfg(feature = "ebpf")]
         Capture::Socket(socket) => {
@@ -1026,7 +1222,15 @@ fn capture_script(
                 udp_socket::REQUEST
             );
             let bypass = format!("{dns_bypass}{}", udp_socket::BYPASS_LOCAL);
-            udp_output_chain(&mark, &v4, &v6, &bypass, "mangle + 1", &reserved)
+            udp_output_chain(
+                &mark,
+                &v4,
+                &v6,
+                &bypass,
+                &local_scope,
+                "mangle + 1",
+                &reserved,
+            )
         }
     };
 
@@ -1052,7 +1256,7 @@ fn capture_script(
         meta mark {OUTBOUND_MARK:#x} return
 {ingress_bypass}        ip daddr @{BYPASS4_SET} return
         ip6 daddr {{ {v6} }} return
-{quic_prerouting}{udp_prerouting}{tproxy}    }}
+{forwarded_scope}{quic_prerouting}{udp_prerouting}{tproxy}{strict_forwarded}    }}
 
     chain output_nat {{
         type nat hook output priority -100; policy accept;
@@ -1060,9 +1264,8 @@ fn capture_script(
         meta mark {OUTBOUND_MARK:#x} return
 {dns_nat}{family_return}        ip daddr {{ {v4} }} return
         ip6 daddr {{ {v6} }} return
-{tcp_selection}        meta l4proto tcp redirect to :{port} comment "{TCP_REDIRECT_COMMENT}"
-    }}
-{udp_output}{quic_output}{extra_chains}{tcp_chains}}}
+{local_scope}{tcp_selection}{tcp_redirect}    }}
+{udp_output}{output_filter}{strict_output}{extra_chains}{tcp_chains}}}
 "#,
         tcp_guard = tcp.direct_guard,
         tcp_loopback = tcp.loopback,
@@ -1076,6 +1279,89 @@ fn capture_script(
     )
 }
 
+// Operator routing never creates policy rules or marks packets. When strict
+// routing is requested, verify the chosen device after the route lookup.
+#[allow(clippy::too_many_arguments)]
+fn manual_script(
+    owner: &str,
+    device: &str,
+    v4: &str,
+    v6: &str,
+    local_scope: &str,
+    forwarded_scope: &str,
+    strict: bool,
+    block_quic: bool,
+    local_tcp: bool,
+    tcp_redirect: &str,
+) -> String {
+    let bypass = format!(
+        r#"        meta mark {OUTBOUND_MARK:#x} return
+        ip daddr {{ {v4} }} return
+        ip6 daddr {{ {v6} }} return
+        ct direction reply return
+"#
+    );
+    let mut script =
+        format!("create table inet {TABLE_NAME} {{\n    flags dormant\n    comment \"{owner}\"\n");
+    if local_tcp {
+        // ADR 0039 is an independent local opt-in. Only its misses outside
+        // the operator's TUN routes need the local REDIRECT listener.
+        script.push_str(&format!(
+            r#"
+    chain output_nat {{
+        type nat hook output priority -100; policy accept;
+        oifname "{device}" return
+        meta l4proto tcp tcp dport 53 return
+{bypass}{local_scope}{tcp_redirect}    }}
+"#
+        ));
+    }
+    let quic = if block_quic {
+        "        meta l4proto udp udp dport 443 drop\n"
+    } else {
+        ""
+    };
+    if block_quic {
+        script.push_str(&format!(
+            r#"
+    chain output_filter {{
+        type filter hook output priority mangle; policy accept;
+{bypass}{local_scope}{quic}    }}
+"#
+        ));
+    }
+    if strict || block_quic {
+        let reject = if strict { "        reject\n" } else { "" };
+        script.push_str(&format!(
+            r#"
+    chain {STRICT_EGRESS_CHAIN} {{
+        type filter hook forward priority filter; policy accept;
+        iifname "{device}" return
+{bypass}{forwarded_scope}{quic}        oifname "{device}" return
+{reject}    }}
+"#
+        ));
+    }
+    if strict {
+        // OUTPUT can still report the original interface after an operator's
+        // route hook changes the mark. POSTROUTING sees the final device.
+        // Forwarded traffic has already passed the ingress scope above.
+        script.push_str(&format!(r#"
+    chain {STRICT_OUTPUT_CHAIN} {{
+        type filter hook postrouting priority filter; policy accept;
+        oifname {{ "lo", "{device}" }} return
+        ip daddr 255.255.255.255 return
+{bypass}{local_scope}        icmp type {{ destination-unreachable, time-exceeded, parameter-problem }} return
+        icmpv6 type {{ destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit, nd-router-advert, nd-redirect }} return
+        meta skuid >= 0 drop
+        fib saddr type local drop
+    }}
+"#));
+    }
+    script.push_str("}\n");
+    script
+}
+
 fn udp_mark_rule(ipv6: bool, mark: u32) -> String {
     let family = if ipv6 { "" } else { "meta nfproto ipv4 " };
     format!("{family}meta l4proto udp meta mark set {mark:#x}")
@@ -1086,6 +1372,7 @@ fn udp_output_chain(
     v4: &str,
     v6: &str,
     bypass: &str,
+    scope: &str,
     priority: &str,
     reserved: &str,
 ) -> String {
@@ -1097,7 +1384,7 @@ fn udp_output_chain(
         meta mark {OUTBOUND_MARK:#x} return
 {reserved}        ip daddr {{ {v4} }} return
         ip6 daddr {{ {v6} }} return
-{bypass}        {mark}
+{bypass}{scope}        {mark}
     }}
 "#,
     )
@@ -1139,17 +1426,19 @@ fn dns_nat_rules(dns: Option<DnsRedirect>) -> String {
 fn dns_udp_bypass(dns: Option<DnsRedirect>) -> String {
     match dns {
         Some(dns) => format!(
-            "        meta nfproto ipv4 meta l4proto udp udp dport 53 return\n        meta nfproto ipv6 meta l4proto udp udp dport 53 return\n        meta l4proto udp udp dport {dns_port} fib daddr type local return\n        meta l4proto udp udp sport 53 return\n",
+            "        meta nfproto ipv4 meta l4proto udp udp dport 53 return\n        meta nfproto ipv6 meta l4proto udp udp dport 53 return\n        meta l4proto udp udp dport {dns_port} fib daddr type local return\n        meta l4proto udp ct direction reply udp sport 53 return\n",
             dns_port = dns.port
         ),
-        None => "        meta l4proto udp udp dport 53 return\n        meta l4proto udp udp sport 53 return\n".to_string(),
+        None => "        meta l4proto udp udp dport 53 return\n        meta l4proto udp ct direction reply udp sport 53 return\n".to_string(),
     }
 }
 
 /// An established UDP tuple can carry more original-direction queries. Only
 /// conntrack's reply direction distinguishes the two legs of a 53-to-53 flow.
 fn dns_prerouting_rules(targets: Option<DnsTargets>, ipv6: bool, tun: bool) -> String {
-    let mut rules = "        meta l4proto udp udp sport 53 udp dport != 53 return\n".to_string();
+    let mut rules =
+        "        meta l4proto udp ct direction reply udp sport 53 udp dport != 53 return\n"
+            .to_string();
     let Some(targets) = targets else {
         rules.push_str("        meta l4proto udp udp dport 53 return\n");
         return rules;
@@ -1194,6 +1483,221 @@ fn tproxy_rules(port: u16, families: Families, hijack_dns: bool) -> String {
         rules.push_str("        meta l4proto tcp tcp dport 53 drop\n");
     }
     rules
+}
+
+/// `tun.strict-route` tail for forwarded traffic.
+///
+/// Capture rules accept every flow they serve before this point, and the
+/// deliberate bypasses (marks, the TUN ingress, and excluded destinations)
+/// return first. Established and related replies keep their path; any other
+/// packet would leave through a foreign route, so it fails closed.
+const STRICT_FORWARDED: &str = concat!(
+    "        fib daddr type local return\n",
+    "        ip daddr 255.255.255.255 return\n",
+    "        ct state established,related return\n",
+    "        reject\n",
+);
+
+/// Locally generated traffic the capture could not redirect or mark.
+///
+/// Runs after output NAT and the UDP route hook, so redirected TCP and marked
+/// UDP already belong to the hybrid. Loopback and local delivery, LAN,
+/// multicast, DNS, excluded destinations, proxy egress and established or
+/// related replies keep their path. Everything else (ICMP echo, other
+/// protocols, and new TCP/UDP in an uncaptured family) is rejected instead of
+/// leaking out of the main routing table.
+fn strict_output_chain(
+    v4: &str,
+    v6: &str,
+    allow_dns: bool,
+    scope: &str,
+    capture: Capture<'_>,
+    _tcp: &TcpRules,
+) -> String {
+    let dns = if allow_dns {
+        "        meta l4proto { tcp, udp } th dport 53 return\n"
+    } else {
+        ""
+    };
+    // Postrouting sees the actual device for both local and forwarded packets.
+    // Match only exact capture marks. Socket request marks have their own
+    // postrouting guards, and unrelated marks can share the policy mask.
+    let mut requests = String::new();
+    let tun_guard = match capture {
+        Capture::Tun(tun) => {
+            requests.push_str(&format!("        meta mark {UDP_MARK:#x} return\n"));
+            format!(
+                "        meta mark {UDP_MARK:#x} oifname != \"{}\" drop\n",
+                tun.device
+            )
+        }
+        #[cfg(feature = "ebpf")]
+        Capture::Socket(_) => {
+            requests.push_str(&format!(
+                "        meta l4proto udp meta mark {:#x} return\n",
+                udp_socket::REQUEST
+            ));
+            String::new()
+        }
+        Capture::Tcp => String::new(),
+    };
+    #[cfg(feature = "ebpf")]
+    if !_tcp.selection.is_empty() {
+        requests.push_str(&format!(
+            "        meta l4proto tcp meta mark {:#x} return\n",
+            tcp_socket::REQUEST_MARK
+        ));
+    }
+    format!(
+        r#"
+    chain {STRICT_OUTPUT_CHAIN} {{
+        type filter hook output priority 0; policy accept;
+        meta mark {MARK:#x} return
+{requests}        meta mark {OUTBOUND_MARK:#x} return
+        ct mark & {DIRECT_MARK:#x} == {DIRECT_MARK:#x} return
+        oifname "lo" return
+        fib daddr type local return
+        ip daddr 255.255.255.255 return
+        ip daddr {{ {v4} }} return
+        ip6 daddr {{ {v6} }} return
+{scope}{dns}        icmp type {{ destination-unreachable, time-exceeded, parameter-problem }} return
+        icmpv6 type {{ destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit, nd-router-advert, nd-redirect }} return
+        ct state established,related return
+        reject
+    }}
+
+    chain {STRICT_EGRESS_CHAIN} {{
+        type filter hook postrouting priority filter; policy accept;
+        oifname "lo" return
+        meta mark {MARK:#x} drop
+{tun_guard}    }}
+"#
+    )
+}
+
+fn uid_set(ranges: &[(u32, u32)]) -> String {
+    ranges
+        .iter()
+        .map(|(start, end)| {
+            if start == end {
+                start.to_string()
+            } else {
+                format!("{start}-{end}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// UID selection for locally generated traffic. An include list bypasses every
+/// UID outside it; an exclude list bypasses its members. Include is applied
+/// first, matching the reference order.
+fn uid_scope_rules(scope: &CaptureScope) -> String {
+    let mut rules = String::new();
+    if !scope.include_uid.is_empty() {
+        rules.push_str(&format!(
+            "        meta skuid != {{ {} }} return\n",
+            uid_set(&scope.include_uid)
+        ));
+    }
+    if !scope.exclude_uid.is_empty() {
+        rules.push_str(&format!(
+            "        meta skuid {{ {} }} return\n",
+            uid_set(&scope.exclude_uid)
+        ));
+    }
+    rules
+}
+
+fn interface_set(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|name| format!("\"{name}\""))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Ingress interface selection for forwarded traffic. Local output has no
+/// input interface and is governed by the UID scope instead.
+fn interface_scope_rules(scope: &CaptureScope) -> String {
+    let mut rules = String::new();
+    if !scope.include_interface.is_empty() {
+        rules.push_str(&format!(
+            "        iifname != {{ {} }} return\n",
+            interface_set(&scope.include_interface)
+        ));
+    }
+    if !scope.exclude_interface.is_empty() {
+        rules.push_str(&format!(
+            "        iifname {{ {} }} return\n",
+            interface_set(&scope.exclude_interface)
+        ));
+    }
+    rules
+}
+
+fn mac_set(addresses: &[[u8; 6]]) -> String {
+    addresses
+        .iter()
+        .map(|address| {
+            address
+                .iter()
+                .map(|octet| format!("{octet:02x}"))
+                .collect::<Vec<_>>()
+                .join(":")
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Source MAC selection for forwarded Ethernet traffic. Non-Ethernet ingress is
+/// left to the other gates when an include list is configured.
+fn mac_scope_rules(scope: &CaptureScope) -> String {
+    let mut rules = String::new();
+    if !scope.include_mac_address.is_empty() {
+        rules.push_str("        meta iiftype != ether return\n");
+        rules.push_str(&format!(
+            "        ether saddr != {{ {} }} return\n",
+            mac_set(&scope.include_mac_address)
+        ));
+    }
+    if !scope.exclude_mac_address.is_empty() {
+        rules.push_str(&format!(
+            "        ether saddr {{ {} }} return\n",
+            mac_set(&scope.exclude_mac_address)
+        ));
+    }
+    rules
+}
+
+/// Destination inclusion. Families without entries stay unrestricted.
+fn route_scope_rules(scope: &CaptureScope) -> (String, String) {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for network in &scope.route_address {
+        match network {
+            IpNet::V4(network) => v4.push(network.to_string()),
+            IpNet::V6(network) => v6.push(network.to_string()),
+        }
+    }
+    let lines = |networks: &[String]| {
+        if networks.is_empty() {
+            String::new()
+        } else {
+            format!("        ip daddr != {{ {} }} return\n", networks.join(", "))
+        }
+    };
+    let lines6 = |networks: &[String]| {
+        if networks.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "        ip6 daddr != {{ {} }} return\n",
+                networks.join(", ")
+            )
+        }
+    };
+    (lines(&v4), lines6(&v6))
 }
 
 fn bypass_v4(exclude: &[IpNet]) -> String {
@@ -1410,6 +1914,8 @@ mod tests {
                     dns_targets: ForwardedDns::default(),
                     route_exclude: &[],
                 },
+                CaptureSwitches::default(),
+                &CaptureScope::default(),
             )
             .unwrap()
         };
@@ -1709,6 +2215,8 @@ mod tests {
                 Families::V6,
                 backend,
                 TcpRules::default(),
+                CaptureSwitches::default(),
+                &CaptureScope::default(),
             );
             let pre = chain_body(&rules, "prerouting");
             let nat = chain_body(&rules, "output_nat");
@@ -1781,7 +2289,7 @@ mod tests {
         assert!(before.contains("ip daddr @bypass4 return"));
         assert!(rules.contains("203.0.113.0/24"));
         assert!(before.contains("2001:db8::/32"));
-        assert!(before.contains("udp sport 53 udp dport != 53 return"));
+        assert!(before.contains("ct direction reply udp sport 53 udp dport != 53 return"));
         assert!(!pre.contains("udp sport 53 return"));
         assert!(!pre.contains("udp dport 53 return"));
         assert!(!pre.contains("ct state established return"));
@@ -1952,23 +2460,132 @@ mod tests {
 
     #[test]
     fn hybrid_script_marks_and_routes_udp() {
-        let script = script(7891, Some(dns(1053, false)), true, true, Tun(capture()));
-        assert!(script.contains("type route hook output priority mangle"));
-        assert!(script.contains("meta mark set 0x2"));
-        assert!(script.contains("iifname \"xudao0\" return"));
-        assert!(script.contains("udp dport 53 meta mark set 0x2 accept"));
-        let output = chain_body(&script, "output_udp");
+        let hybrid = script(7891, Some(dns(1053, false)), true, true, Tun(capture()));
+        assert!(hybrid.contains("type route hook output priority mangle"));
+        assert!(hybrid.contains("meta mark set 0x2"));
+        assert!(hybrid.contains("iifname \"xudao0\" return"));
+        assert!(hybrid.contains("udp dport 53 meta mark set 0x2 accept"));
+        let output = chain_body(&hybrid, "output_udp");
         assert!(output.contains("udp dport 1053 fib daddr type local return"));
         assert!(!output.contains("udp dport 1053 return"));
-        let tun_return = script
+        let tun_return = hybrid
             .find("iifname \"xudao0\" return")
             .expect("tun return");
-        let quic_drop = script.find("udp dport 443 drop").expect("quic drop");
-        let udp_mark = script
+        let quic_drop = hybrid.find("udp dport 443 drop").expect("quic drop");
+        let udp_mark = hybrid
             .find("meta l4proto udp meta mark set 0x2")
             .expect("udp mark");
         assert!(tun_return < quic_drop);
         assert!(quic_drop < udp_mark);
+
+        // Strict routing rejects whatever the capture cannot take over, while
+        // loopback, excluded destinations, replies and control traffic return.
+        let strict = capture_script(
+            7891,
+            Some(dns(1053, false)),
+            false,
+            Families::DUAL,
+            Tun(capture()),
+            TcpRules::default(),
+            CaptureSwitches {
+                strict_route: true,
+                ..Default::default()
+            },
+            &CaptureScope::default(),
+        );
+        let output = chain_body(&strict, STRICT_OUTPUT_CHAIN);
+        assert!(
+            output.contains("type filter hook output priority 0"),
+            "{output}"
+        );
+        assert!(output.contains("meta mark 0x2 return"));
+        assert!(output.contains("ct mark & 0x8 == 0x8 return"));
+        assert!(output.contains("oifname \"lo\" return"));
+        assert!(output.contains("ct state established,related return"));
+        assert!(output.ends_with("        reject"));
+        let forwarded = chain_body(&strict, "prerouting");
+        assert!(forwarded.contains("ct state established,related return"));
+        assert!(forwarded.ends_with("        reject"));
+        let ordered = [
+            "meta mark 0x1 return",
+            "ct direction reply udp sport 53 udp dport != 53 return",
+            "tproxy ip to :7891 accept",
+            "reject",
+        ]
+        .map(|line| forwarded.find(line).expect(line));
+        assert!(ordered.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(!script(7891, None, false, true, Tun(capture())).contains(STRICT_OUTPUT_CHAIN));
+
+        // Interface, MAC, UID and destination scopes bypass capture without
+        // changing the existing DNS and reply ordering.
+        let scope = CaptureScope {
+            route_address: Vec::new(),
+            include_interface: vec!["lan0".into()],
+            exclude_interface: Vec::new(),
+            include_uid: vec![(1000, 1999), (42, 42)],
+            exclude_uid: Vec::new(),
+            include_mac_address: vec![[0x02, 0, 0, 0, 0, 1]],
+            exclude_mac_address: Vec::new(),
+        };
+        let scoped = capture_script(
+            7891,
+            Some(dns(1053, false)),
+            false,
+            Families::DUAL,
+            Tun(capture()),
+            TcpRules::default(),
+            CaptureSwitches::default(),
+            &scope,
+        );
+        let pre = chain_body(&scoped, "prerouting");
+        assert!(pre.contains("iifname != { \"lan0\" } return"));
+        assert!(pre.contains("meta iiftype != ether return"));
+        assert!(pre.contains("ether saddr != { 02:00:00:00:00:01 } return"));
+        let nat = chain_body(&scoped, "output_nat");
+        assert!(nat.contains("meta skuid != { 1000-1999, 42 } return"));
+        assert!(
+            chain_body(&scoped, "output_udp").contains("meta skuid != { 1000-1999, 42 } return")
+        );
+
+        let scope = CaptureScope {
+            route_address: vec![
+                "198.51.100.0/24".parse().expect("v4"),
+                "2001:db8::/32".parse().expect("v6"),
+            ],
+            include_interface: Vec::new(),
+            exclude_interface: vec!["wan0".into()],
+            include_uid: Vec::new(),
+            exclude_uid: vec![(0, 50)],
+            include_mac_address: Vec::new(),
+            exclude_mac_address: vec![[0x02, 0, 0, 0, 0, 2]],
+        };
+        let scoped = capture_script(
+            7891,
+            Some(dns(1053, false)),
+            false,
+            Families::DUAL,
+            Tun(capture()),
+            TcpRules::default(),
+            CaptureSwitches {
+                strict_route: true,
+                ..Default::default()
+            },
+            &scope,
+        );
+        let pre = chain_body(&scoped, "prerouting");
+        assert!(pre.contains("iifname { \"wan0\" } return"));
+        assert!(pre.contains("ether saddr { 02:00:00:00:00:02 } return"));
+        assert!(pre.contains("ip daddr != { 198.51.100.0/24 } return"));
+        assert!(pre.contains("ip6 daddr != { 2001:db8::/32 } return"));
+        let nat = chain_body(&scoped, "output_nat");
+        assert!(nat.contains("meta skuid { 0-50 } return"));
+        assert!(nat.contains("ip daddr != { 198.51.100.0/24 } return"));
+        let strict = chain_body(&scoped, STRICT_OUTPUT_CHAIN);
+        let scope_return = strict
+            .find("meta skuid { 0-50 } return")
+            .expect("uid scope");
+        let reject = strict.rfind("        reject").expect("strict reject");
+        assert!(scope_return < reject);
     }
 
     #[test]

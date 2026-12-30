@@ -111,7 +111,15 @@ async fn start_inner(
     let local_addr = listener.local_addr()?;
     let proxy_port = local_addr.port();
     let families = listener_families(&listener, local_addr, listener_v6.is_some())?;
-    let guard = nft::apply(proxy_port, dns, block_quic, families, None)?;
+    let guard = nft::apply(
+        proxy_port,
+        dns,
+        block_quic,
+        families,
+        None,
+        nft::CaptureSwitches::default(),
+        &nft::CaptureScope::default(),
+    )?;
     let inbound: Arc<str> = Arc::from(inbound);
     let mut handles = Vec::with_capacity(2);
     handles.push(tokio::spawn(accept_loop(

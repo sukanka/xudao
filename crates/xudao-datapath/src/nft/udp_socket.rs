@@ -88,8 +88,8 @@ mod tests {
 
     use super::super::tests::{chain_body, dns, packets};
     use super::super::{
-        Capture, DataPathError, DnsTargets, Families, ForwardedDns, apply_udp_socket, health,
-        run_ip, run_ip_program, run_nft, script,
+        Capture, CaptureScope, CaptureSwitches, DataPathError, DnsTargets, Families, ForwardedDns,
+        apply_udp_socket, health, run_ip, run_ip_program, run_nft, script,
     };
     use super::*;
 
@@ -258,7 +258,15 @@ mod tests {
                 ..sockets()
             };
             assert!(matches!(
-                apply_udp_socket(port, None, false, Families::V4, udp),
+                apply_udp_socket(
+                    port,
+                    None,
+                    false,
+                    Families::V4,
+                    udp,
+                    CaptureSwitches::default(),
+                    &CaptureScope::default()
+                ),
                 Err(DataPathError::ZeroPort)
             ));
         }
@@ -349,7 +357,17 @@ mod tests {
             v6_port: Some(v6.local_addr().unwrap().port()),
             ..sockets()
         };
-        let start = || apply_udp_socket(7891, Some(dns(1053, true)), true, Families::V4, udp);
+        let start = || {
+            apply_udp_socket(
+                7891,
+                Some(dns(1053, true)),
+                true,
+                Families::V4,
+                udp,
+                CaptureSwitches::default(),
+                &CaptureScope::default(),
+            )
+        };
         for family in ["-4", "-6"] {
             for selector in [
                 "pref 90 fwmark 0x4",

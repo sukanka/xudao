@@ -253,6 +253,15 @@ pub(crate) struct NativeTun {
     pub(crate) strict_route: Option<bool>,
     pub(crate) dns_hijack: Option<Vec<String>>,
     pub(crate) route_exclude_address: Option<Vec<String>>,
+    pub(crate) route_address: Option<Vec<String>>,
+    pub(crate) include_interface: Option<Vec<String>>,
+    pub(crate) exclude_interface: Option<Vec<String>>,
+    pub(crate) include_uid: Option<Vec<u32>>,
+    pub(crate) include_uid_range: Option<Vec<String>>,
+    pub(crate) exclude_uid: Option<Vec<u32>>,
+    pub(crate) exclude_uid_range: Option<Vec<String>>,
+    pub(crate) include_mac_address: Option<Vec<String>>,
+    pub(crate) exclude_mac_address: Option<Vec<String>>,
     pub(crate) mtu: Option<u16>,
     #[serde(flatten)]
     pub(crate) extra: BTreeMap<String, toml::Value>,
@@ -812,6 +821,42 @@ pub(crate) fn parse_input(
             tun.route_exclude_address
                 .as_ref()
                 .is_some_and(|routes| !routes.is_empty())
+                || tun
+                    .route_address
+                    .as_ref()
+                    .is_some_and(|routes| !routes.is_empty())
+                || tun
+                    .include_interface
+                    .as_ref()
+                    .is_some_and(|entries| !entries.is_empty())
+                || tun
+                    .exclude_interface
+                    .as_ref()
+                    .is_some_and(|entries| !entries.is_empty())
+                || tun
+                    .include_uid
+                    .as_ref()
+                    .is_some_and(|entries| !entries.is_empty())
+                || tun
+                    .include_uid_range
+                    .as_ref()
+                    .is_some_and(|entries| !entries.is_empty())
+                || tun
+                    .exclude_uid
+                    .as_ref()
+                    .is_some_and(|entries| !entries.is_empty())
+                || tun
+                    .exclude_uid_range
+                    .as_ref()
+                    .is_some_and(|entries| !entries.is_empty())
+                || tun
+                    .include_mac_address
+                    .as_ref()
+                    .is_some_and(|entries| !entries.is_empty())
+                || tun
+                    .exclude_mac_address
+                    .as_ref()
+                    .is_some_and(|entries| !entries.is_empty())
                 || tun.extra.iter().any(|(key, value)| {
                     crate::load::vpn_route_key(key) && !value.as_array().is_some_and(Vec::is_empty)
                 })
@@ -1230,6 +1275,34 @@ fn convert_tun(
         })?;
         route_exclude_address.push(network);
     }
+    let parse = |values: Option<Vec<String>>, key: &str| -> Result<Vec<IpNet>, ConfigError> {
+        crate::model::parse_route_addresses(&values.unwrap_or_default())
+            .map_err(|error| ConfigError::Invalid(format!("{key}: {error}")))
+    };
+    let route_address = parse(tun.route_address, "tun.route-address")?;
+    let mut include_uid = crate::model::parse_uid_values(&tun.include_uid.unwrap_or_default());
+    for range in crate::model::parse_uid_ranges(&tun.include_uid_range.unwrap_or_default())
+        .map_err(|error| ConfigError::Invalid(format!("tun.include-uid-range: {error}")))?
+    {
+        include_uid.push(range);
+    }
+    let mut exclude_uid = crate::model::parse_uid_values(&tun.exclude_uid.unwrap_or_default());
+    for range in crate::model::parse_uid_ranges(&tun.exclude_uid_range.unwrap_or_default())
+        .map_err(|error| ConfigError::Invalid(format!("tun.exclude-uid-range: {error}")))?
+    {
+        exclude_uid.push(range);
+    }
+    let parse_macs =
+        |values: Option<Vec<String>>, key: &str| -> Result<Vec<[u8; 6]>, ConfigError> {
+            values
+                .unwrap_or_default()
+                .iter()
+                .map(|value| {
+                    crate::model::parse_mac_address(value)
+                        .map_err(|error| ConfigError::Invalid(format!("{key}: {error}")))
+                })
+                .collect()
+        };
     Ok(Some(TunConfig {
         enable: tun.enable.unwrap_or_default(),
         device: tun.device.filter(|value| !value.trim().is_empty()),
@@ -1240,6 +1313,13 @@ fn convert_tun(
         strict_route: tun.strict_route,
         dns_hijack: tun.dns_hijack.unwrap_or_default(),
         route_exclude_address,
+        route_address,
+        include_interface: tun.include_interface.unwrap_or_default(),
+        exclude_interface: tun.exclude_interface.unwrap_or_default(),
+        include_uid,
+        exclude_uid,
+        include_mac_address: parse_macs(tun.include_mac_address, "tun.include-mac-address")?,
+        exclude_mac_address: parse_macs(tun.exclude_mac_address, "tun.exclude-mac-address")?,
         mtu: tun.mtu,
     }))
 }
