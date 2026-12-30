@@ -117,6 +117,9 @@ pub struct HybridServer {
     // The kernel guard stops capture and detaches TCX before the listeners
     // and their sockets (or the TUN device) are released.
     kernel: Option<nft::Guard>,
+    // Plain manual routing owns no firewall table until the resolver needs
+    // synthetic destination protection. Keep the scope for a later reload.
+    manual_scope: Option<(nft::Families, nft::CaptureScope)>,
     policy: HybridPolicy,
     mtu: Option<u16>,
     #[cfg(feature = "ebpf")]
@@ -204,16 +207,60 @@ impl HybridServer {
         active: &[IpNet],
         retired: &[(IpNet, Instant)],
     ) -> Result<(), DataPathError> {
+        let now = Instant::now();
+        let needed = !active.is_empty() || retired.iter().any(|(_, until)| *until > now);
+        if let Some((families, scope)) = &self.manual_scope {
+            if !needed {
+                self.kernel = None;
+                return Ok(());
+            }
+            if self.kernel.is_none() {
+                // No routes, packet marks or listeners are installed here.
+                // A rejected first batch drops the provisional table owner.
+                let mut guard = nft::apply(
+                    self.local_addr.port(),
+                    None,
+                    false,
+                    *families,
+                    Some(UdpCapture {
+                        device: self.device(),
+                        ipv6: families.v6,
+                        dns_targets: Default::default(),
+                        route_exclude: &[],
+                    }),
+                    nft::CaptureSwitches {
+                        routing: nft::Routing::Manual { local_tcp: false },
+                        strict_route: false,
+                    },
+                    scope,
+                )?;
+                guard.set_fake_ip_ranges(active, retired)?;
+                self.kernel = Some(guard);
+                return Ok(());
+            }
+        }
         if let Some(kernel) = &mut self.kernel {
             return kernel.set_fake_ip_ranges(active, retired);
         }
-        let now = Instant::now();
-        if active.is_empty() && retired.iter().all(|(_, until)| *until <= now) {
+        if !needed {
             return Ok(());
         }
         Err(DataPathError::NftCapture(
             "Fake-IP ranges require an active capture guard",
         ))
+    }
+
+    /// Timed elements expire in the kernel. Release the now-empty manual
+    /// table during periodic supervision, without touching independent guards.
+    pub fn release_expired_fake_ip_guard(&mut self) {
+        if self.manual_scope.is_some()
+            && self
+                .kernel
+                .as_ref()
+                .is_some_and(|guard| !guard.has_live_fake_ip_ranges())
+        {
+            self.kernel = None;
+        }
     }
 
     /// Blocking check of installed rules, policy routing and socket delivery.
@@ -770,6 +817,7 @@ fn start_inner(
             || !options.exclude_interface.is_empty()
             || !options.include_mac_address.is_empty()
             || !options.exclude_mac_address.is_empty(),
+        manual_scope: kernel.is_none().then_some((families, capture.scope)),
         kernel,
         policy: HybridPolicy {
             auto_route: routing.auto_route(),

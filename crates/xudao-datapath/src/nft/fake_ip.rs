@@ -52,7 +52,7 @@ pub(super) struct Ranges {
     retired: Vec<(IpNet, Instant)>,
 }
 
-fn bits(address: IpAddr) -> u128 {
+pub(super) fn bits(address: IpAddr) -> u128 {
     match address {
         IpAddr::V4(ip) => u128::from(ip.to_bits()),
         IpAddr::V6(ip) => ip.to_bits(),
@@ -105,7 +105,55 @@ fn intervals(retired: &[(IpNet, Instant)], v6: bool) -> Vec<(u128, u128, Instant
     result
 }
 
+impl Ranges {
+    pub(super) fn live(&self) -> bool {
+        let now = Instant::now();
+        !self.active.is_empty() || self.retired.iter().any(|(_, until)| *until > now)
+    }
+
+    pub(super) fn check(&self, deadline: Instant) -> Result<(), DataPathError> {
+        if !self.live() {
+            return Ok(());
+        }
+        let active: Vec<_> = self.active.iter().map(|net| (*net, deadline)).collect();
+        for (v6, current, held) in [(false, "fake4", "retired4"), (true, "fake6", "retired6")] {
+            for (name, ranges, timed) in [
+                (current, active.as_slice(), false),
+                (held, self.retired.as_slice(), true),
+            ] {
+                let mut expected = intervals(ranges, v6);
+                let elements = health::fake_ip_elements(name, v6, timed, deadline)?;
+                let now = Instant::now();
+                for (start, end, expires) in elements {
+                    let Some(index) = expected
+                        .iter()
+                        .position(|&(first, last, _)| start == first && end == last)
+                    else {
+                        return Err(DataPathError::NftCapture("unexpected Fake-IP range"));
+                    };
+                    let (_, _, until) = expected.swap_remove(index);
+                    // nft reports integer seconds, including zero during the final second.
+                    if expires.is_some_and(|seconds| {
+                        seconds.abs_diff(until.saturating_duration_since(now).as_secs()) > 1
+                    }) {
+                        return Err(DataPathError::NftCapture("Fake-IP deadline changed"));
+                    }
+                }
+                // A timed element may expire while the listing is in flight.
+                if expected.iter().any(|(_, _, until)| !timed || *until > now) {
+                    return Err(DataPathError::NftCapture("active Fake-IP coverage changed"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Guard {
+    pub(crate) fn has_live_fake_ip_ranges(&self) -> bool {
+        self.fake_ranges.live()
+    }
+
     /// Update all four sets in one nft transaction. The caller stages a
     /// conservative union, then supplies the final handoff deadlines.
     pub(crate) fn set_fake_ip_ranges(
@@ -122,10 +170,15 @@ impl Guard {
                 .filter(|(_, until)| *until > now)
                 .collect(),
         };
+        if !self.fake_ranges.live() && next == self.fake_ranges {
+            return Ok(());
+        }
+        let deadline = health::deadline();
+        current_table(deadline)?.check(&self.owner, self.handle, &self.rules)?;
+        self.fake_ranges.check(deadline)?;
         if next == self.fake_ranges {
             return Ok(());
         }
-        current_table(health::deadline())?.check(&self.owner, self.handle, &self.rules)?;
         let mut batch = String::new();
         for set in ["fake4", "fake6", "retired4", "retired6"] {
             batch.push_str(&format!("flush set inet {TABLE_NAME} {set}\n"));

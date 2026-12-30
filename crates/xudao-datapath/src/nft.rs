@@ -443,6 +443,7 @@ impl Guard {
     pub(crate) fn check_capture(&self) -> Result<(), DataPathError> {
         let deadline = health::deadline();
         current_table(deadline)?.check(&self.owner, self.handle, &self.rules)?;
+        self.fake_ranges.check(deadline)?;
         policy::check(&self.routes, deadline)?;
         #[cfg(feature = "ebpf")]
         {
@@ -816,7 +817,7 @@ fn prepare_capture(
     switches: CaptureSwitches,
     scope: &CaptureScope,
 ) -> Result<Guard, DataPathError> {
-    if port == 0 {
+    if port == 0 && switches.routing.redirect_local() {
         return Err(DataPathError::ZeroPort);
     }
     #[cfg(feature = "ebpf")]
@@ -864,7 +865,10 @@ fn prepare_capture(
     );
     #[cfg(feature = "ebpf")]
     let mut receipt = Vec::new();
-    let stale_guard = install_capture(batch, tcp_socket, |batch| {
+    let synthetic_only = matches!(switches.routing, Routing::Manual { local_tcp: false })
+        && !switches.strict_route
+        && !block_quic;
+    let stale_guard = install_capture(batch, tcp_socket || synthetic_only, |batch| {
         // Capture the rules from our transaction. A later listing alone could
         // include foreign writes that raced with the dormant table setup.
         #[cfg(feature = "ebpf")]
@@ -1108,7 +1112,8 @@ fn capture_script(
     if let (Routing::Manual { local_tcp }, Capture::Tun(tun)) = (switches.routing, capture) {
         return manual_script(
             &owner,
-            tun.device,
+            tun,
+            families,
             &v4,
             &v6,
             &local_scope,
@@ -1259,17 +1264,17 @@ fn capture_script(
         type filter hook prerouting priority mangle; policy accept;
 {tcp_loopback}{loopback}        meta mark {MARK:#x} return
         meta mark {OUTBOUND_MARK:#x} return
-{ingress_bypass}{unsupported}        {REAL4} ip daddr @{BYPASS4_SET} return
+{ingress_bypass}        {REAL4} ip daddr @{BYPASS4_SET} return
         {REAL6} ip6 daddr {{ {v6} }} return
-{forwarded_scope}{quic_prerouting}{udp_prerouting}{tproxy}{strict_forwarded}    }}
+{forwarded_scope}{unsupported}{quic_prerouting}{udp_prerouting}{tproxy}{strict_forwarded}    }}
 
     chain output_nat {{
         type nat hook output priority -100; policy accept;
         meta mark {MARK:#x} return
         meta mark {OUTBOUND_MARK:#x} return
-{dns_nat}{unsupported}{family_return}        {REAL4} ip daddr {{ {v4} }} return
+{dns_nat}        {REAL4} ip daddr {{ {v4} }} return
         {REAL6} ip6 daddr {{ {v6} }} return
-{local_scope}{tcp_selection}{tcp_redirect}    }}
+{local_scope}{unsupported}{family_return}{tcp_selection}{tcp_redirect}    }}
 {udp_output}{output_filter}{strict_output}{extra_chains}{tcp_chains}}}
 "#,
         fake_sets = fake_ip::SETS,
@@ -1290,7 +1295,8 @@ fn capture_script(
 #[allow(clippy::too_many_arguments)]
 fn manual_script(
     owner: &str,
-    device: &str,
+    tun: UdpCapture<'_>,
+    families: Families,
     v4: &str,
     v6: &str,
     local_scope: &str,
@@ -1300,16 +1306,26 @@ fn manual_script(
     local_tcp: bool,
     tcp_redirect: &str,
 ) -> String {
+    let device = tun.device;
+    let unsupported = fake_ip::unsupported(
+        Families {
+            v4: true,
+            v6: tun.ipv6,
+        },
+        Capture::Tun(tun),
+    );
     let bypass = format!(
         r#"        meta mark {OUTBOUND_MARK:#x} return
-        ip daddr {{ {v4} }} return
-        ip6 daddr {{ {v6} }} return
+        {REAL4} ip daddr {{ {v4} }} return
+        {REAL6} ip6 daddr {{ {v6} }} return
         ct direction reply return
 "#
     );
     let mut script =
         format!("create table inet {TABLE_NAME} {{\n    flags dormant\n    comment \"{owner}\"\n");
+    script.push_str(fake_ip::SETS);
     if local_tcp {
+        let unavailable = fake_ip::unsupported(families, Capture::Tun(tun));
         // ADR 0039 is an independent local opt-in. Only its misses outside
         // the operator's TUN routes need the local REDIRECT listener.
         script.push_str(&format!(
@@ -1318,7 +1334,7 @@ fn manual_script(
         type nat hook output priority -100; policy accept;
         oifname "{device}" return
         meta l4proto tcp tcp dport 53 return
-{bypass}{local_scope}{tcp_redirect}    }}
+{bypass}{local_scope}{unavailable}{tcp_redirect}    }}
 "#
         ));
     }
@@ -1336,34 +1352,38 @@ fn manual_script(
 "#
         ));
     }
-    if strict || block_quic {
-        let reject = if strict { "        reject\n" } else { "" };
-        script.push_str(&format!(
-            r#"
+    // In non-strict mode only the selected synthetic destinations require
+    // the operator's TUN route. Do not change routing for ordinary traffic.
+    let ordinary = if strict {
+        String::new()
+    } else {
+        format!("        {REAL4} return\n        {REAL6} return\n")
+    };
+    let reject = if strict { "reject" } else { "drop" };
+    script.push_str(&format!(
+        r#"
     chain {STRICT_EGRESS_CHAIN} {{
         type filter hook forward priority filter; policy accept;
         iifname "{device}" return
-{bypass}{forwarded_scope}{quic}        oifname "{device}" return
-{reject}    }}
+{bypass}{forwarded_scope}{quic}{ordinary}{unsupported}        oifname "{device}" return
+        {reject}
+    }}
 "#
-        ));
-    }
-    if strict {
-        // OUTPUT can still report the original interface after an operator's
-        // route hook changes the mark. POSTROUTING sees the final device.
-        // Forwarded traffic has already passed the ingress scope above.
-        script.push_str(&format!(r#"
+    ));
+    // OUTPUT can still report the original interface after an operator's
+    // route hook changes the mark. POSTROUTING sees the final device.
+    // Forwarded traffic has already passed the ingress scope above.
+    script.push_str(&format!(r#"
     chain {STRICT_OUTPUT_CHAIN} {{
         type filter hook postrouting priority filter; policy accept;
         oifname {{ "lo", "{device}" }} return
         ip daddr 255.255.255.255 return
-{bypass}{local_scope}        icmp type {{ destination-unreachable, time-exceeded, parameter-problem }} return
+{bypass}{local_scope}{ordinary}        icmp type {{ destination-unreachable, time-exceeded, parameter-problem }} return
         icmpv6 type {{ destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit, nd-router-advert, nd-redirect }} return
         meta skuid >= 0 drop
         fib saddr type local drop
     }}
 "#));
-    }
     script.push_str("}\n");
     script
 }
@@ -1564,8 +1584,8 @@ fn strict_output_chain(
         oifname "lo" return
         fib daddr type local return
         ip daddr 255.255.255.255 return
-        ip daddr {{ {v4} }} return
-        ip6 daddr {{ {v6} }} return
+        {REAL4} ip daddr {{ {v4} }} return
+        {REAL6} ip6 daddr {{ {v6} }} return
 {scope}{dns}        icmp type {{ destination-unreachable, time-exceeded, parameter-problem }} return
         icmpv6 type {{ destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit, nd-router-advert, nd-redirect }} return
         ct state established,related return

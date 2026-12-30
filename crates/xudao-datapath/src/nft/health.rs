@@ -2,6 +2,7 @@
 //! handles, even when nft expands large anonymous prefix sets in expressions.
 
 use std::io::{self, Read, Write};
+use std::net::IpAddr;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -165,8 +166,8 @@ impl Listing {
             ("input_udp", socket),
             ("postrouting_udp", socket),
             ("output_filter", output_filter),
-            ("strict_output", strict_output),
-            ("strict_egress", strict_output || routing == Routing::Tun),
+            ("strict_output", strict_output || !routing.auto_route()),
+            ("strict_egress", strict_output || routing != Routing::Hybrid),
             ("output_tcp", tcp_socket),
             ("input_tcp", tcp_socket),
             ("postrouting_tcp", tcp_socket),
@@ -239,6 +240,73 @@ pub(super) fn table_listing(deadline: Instant) -> Result<Option<String>, DataPat
         Err(DataPathError::CommandFailed { stderr, .. }) if is_missing_object(&stderr) => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+// A terse table listing proves ownership and rule identity but omits set
+// elements. Query only the small sets on which the current generation relies.
+type SetElement = (u128, u128, Option<u64>);
+
+pub(super) fn fake_ip_elements(
+    name: &str,
+    v6: bool,
+    timed: bool,
+    deadline: Instant,
+) -> Result<Vec<SetElement>, DataPathError> {
+    let bytes = listing(
+        NFT_PROGRAM,
+        &["-j", "list", "set", "inet", TABLE_NAME, name],
+        None,
+        64 * 1024,
+        deadline,
+    )?;
+    let invalid = || DataPathError::NftCapture("invalid Fake-IP set listing");
+    let data: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    let set = data["nftables"]
+        .as_array()
+        .ok_or_else(invalid)?
+        .iter()
+        .filter_map(|entry| entry.get("set"))
+        .find(|set| set["family"] == "inet" && set["table"] == TABLE_NAME && set["name"] == name)
+        .ok_or_else(invalid)?;
+    let addr = |value: &serde_json::Value| {
+        value
+            .as_str()
+            .and_then(|ip| ip.parse::<IpAddr>().ok())
+            .filter(|ip| ip.is_ipv6() == v6)
+            .ok_or_else(invalid)
+    };
+    let mut elements = Vec::new();
+    if let Some(values) = set.get("elem") {
+        for value in values.as_array().ok_or_else(invalid)? {
+            let (value, expires) = if timed {
+                let entry = &value["elem"];
+                (
+                    &entry["val"],
+                    Some(entry["expires"].as_u64().ok_or_else(invalid)?),
+                )
+            } else {
+                (value, None)
+            };
+            let (start, end) = if let Some(prefix) = value.get("prefix") {
+                let prefix_len = u8::try_from(prefix["len"].as_u64().ok_or_else(invalid)?)
+                    .map_err(|_| invalid())?;
+                let net =
+                    ipnet::IpNet::new(addr(&prefix["addr"])?, prefix_len).map_err(|_| invalid())?;
+                (net.network(), net.broadcast())
+            } else if let Some(range) = value.get("range") {
+                (addr(&range[0])?, addr(&range[1])?)
+            } else {
+                let ip = addr(value)?;
+                (ip, ip)
+            };
+            elements.push((
+                super::fake_ip::bits(start),
+                super::fake_ip::bits(end),
+                expires,
+            ));
+        }
+    }
+    Ok(elements)
 }
 
 pub(super) fn listing(
