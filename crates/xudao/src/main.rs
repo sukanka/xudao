@@ -393,6 +393,10 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
     prepared
         .publish()
         .context("failed to publish configuration caches")?;
+    // Keep the receiver alive while startup, health checks and reloads own
+    // kernel state. An interrupt during that work is handled after it finishes.
+    let mut interrupt =
+        signal(SignalKind::interrupt()).context("failed to install SIGINT handler")?;
     let mut terminate =
         signal(SignalKind::terminate()).context("failed to install SIGTERM handler")?;
     let mut hangup = signal(SignalKind::hangup()).context("failed to install SIGHUP handler")?;
@@ -431,19 +435,13 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
                 server.check_datapath().await.context("lost datapath delivery prerequisites")?;
                 continue;
             }
-            result = tokio::signal::ctrl_c() => {
-                result.context("failed to wait for shutdown signal")?;
-                break;
-            }
+            _ = interrupt.recv() => break,
             _ = terminate.recv() => break,
             _ = hangup.recv() => {},
         };
         let next = tokio::select! {
             biased;
-            result = tokio::signal::ctrl_c() => {
-                result.context("failed to wait for shutdown signal")?;
-                break;
-            }
+            _ = interrupt.recv() => break,
             _ = terminate.recv() => break,
             next = engine.prepare_config_for_reload_with_token(path.clone(), base.clone()) => next,
         };
