@@ -517,6 +517,8 @@ pub struct DnsConfig {
     pub default_nameservers: Vec<DnsServerSpec>,
     pub proxy_server_nameservers: Vec<DnsServerSpec>,
     pub nameserver_policy: IndexMap<String, Vec<DnsServerSpec>>,
+    /// A matching mihomo policy owns the query even if all its servers fail.
+    pub nameserver_policy_terminal: bool,
     pub direct_nameservers: Vec<DnsServerSpec>,
     pub direct_nameserver_follow_policy: bool,
     pub prefer_h3: Option<bool>,
@@ -549,6 +551,7 @@ impl Default for DnsConfig {
             default_nameservers: Vec::new(),
             proxy_server_nameservers: Vec::new(),
             nameserver_policy: IndexMap::new(),
+            nameserver_policy_terminal: false,
             direct_nameservers: Vec::new(),
             direct_nameserver_follow_policy: false,
             prefer_h3: None,

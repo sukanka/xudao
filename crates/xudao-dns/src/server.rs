@@ -490,7 +490,10 @@ async fn resolve_query(
     // answers only when every allowed upstream is transiently exhausted or this
     // request hit its own deadline. Permanent configuration, policy, refusal,
     // socket-policy, local-egress, pending-route and input failures stay hard.
-    let policy = resolver.policy_enabled();
+    // A matched mihomo policy also returns SERVFAIL on exhausted refusals.
+    // The underlying refusal stays hard for internal callers.
+    let policy = resolver.policy_enabled()
+        || (matches!(error, DnsError::Refused(_)) && resolver.matches_terminal_policy(request));
     if (policy || expired || transient_upstream_failure(&error))
         && let Some(response) = servfail(request)
     {

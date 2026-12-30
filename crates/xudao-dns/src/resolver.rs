@@ -448,6 +448,7 @@ pub struct Resolver {
     direct_follow_policy: bool,
     ipv6: bool,
     policy: PolicySet,
+    terminal_policy: bool,
     fake: Option<FakeIpState>,
     cache: ResponseCache,
     proxy_cache: ProxyCache,
@@ -617,6 +618,7 @@ impl Resolver {
             direct_follow_policy: options.direct_nameserver_follow_policy,
             ipv6: options.ipv6,
             policy,
+            terminal_policy: false,
             fake,
             cache: ResponseCache::new(options.cache_size, options.cache_algorithm),
             proxy_cache: ProxyCache::new(options.cache_size),
@@ -638,6 +640,13 @@ impl Resolver {
         })
     }
 
+    /// Limit a matched mihomo policy to its own upstreams, independently of
+    /// fallback scheduling. Standalone resolvers keep their ordered defaults.
+    pub fn with_terminal_nameserver_policy(mut self, enabled: bool) -> Self {
+        self.terminal_policy = enabled;
+        self
+    }
+
     /// Apply the embedder's socket policy before publishing this resolver.
     pub fn with_socket_policy(mut self, sockets: OutboundSockets) -> Self {
         self.sockets = sockets;
@@ -651,6 +660,27 @@ impl Resolver {
 
     pub(crate) fn policy_enabled(&self) -> bool {
         self.strict || self.respect_rules
+    }
+
+    /// Recheck only a refused listener request. Address questions follow the
+    /// hosts alias used for upstream selection, while other types keep QNAME.
+    pub(crate) fn matches_terminal_policy(&self, request: &[u8]) -> bool {
+        if !self.terminal_policy {
+            return false;
+        }
+        let Ok(message) = Message::from_vec(request) else {
+            return false;
+        };
+        let [question] = message.queries.as_slice() else {
+            return false;
+        };
+        let name = normalize_name(question.name());
+        let target = if answers::address_question(&message).is_some() {
+            self.host_lookup(&name).0
+        } else {
+            &name
+        };
+        self.policy.match_domain(target).is_some()
     }
 
     pub fn warnings(&self) -> &[String] {
@@ -971,7 +1001,7 @@ impl Resolver {
         if let Some(set) = policy {
             self.trace_path(Some(set.id()), "policy", "matched");
             candidates.push(set);
-            if self.strict || self.fallback_filter.is_some() {
+            if self.strict || self.terminal_policy || self.fallback_filter.is_some() {
                 return candidates;
             }
         }

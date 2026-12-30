@@ -6069,7 +6069,11 @@ fn build_resolver(
         ..ResolverOptions::default()
     };
     Resolver::new_with_fake_ip_from(options, previous)
-        .map(|resolver| resolver.with_socket_policy(sockets))
+        .map(|resolver| {
+            resolver
+                .with_terminal_nameserver_policy(dns.nameserver_policy_terminal)
+                .with_socket_policy(sockets)
+        })
         .map_err(|source| CoreError::Dns { source })
 }
 
