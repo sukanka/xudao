@@ -503,11 +503,26 @@ impl EngineState {
         port: u16,
         keys: Option<balance::Keys>,
     ) -> Option<Route<'_>> {
+        self.resolve_udp_route_if(name, rule, port, keys, |_| Some(()))
+    }
+
+    pub(super) fn resolve_udp_route_if(
+        &self,
+        name: &str,
+        rule: Option<&Rule>,
+        port: u16,
+        keys: Option<balance::Keys>,
+        validate: impl FnMut(&str) -> Option<()>,
+    ) -> Option<Route<'_>> {
         let mut groups = Vec::new();
-        let (outbound_name, outbound, udp) =
-            self.walk_udp_keyed(name, port, RoutePurpose::Application, keys, |group| {
-                groups.push(group.to_owned())
-            })?;
+        let (outbound_name, outbound, udp) = self.walk_udp_keyed(
+            name,
+            port,
+            RoutePurpose::Application,
+            keys,
+            validate,
+            |group| groups.push(group.to_owned()),
+        )?;
         Some(Route {
             outbound_name,
             outbound,
@@ -525,7 +540,7 @@ impl EngineState {
         purpose: RoutePurpose,
         on_group: impl FnMut(&str),
     ) -> Option<(&str, &ProxyOutbound, Option<Feedback<'_>>)> {
-        self.walk_udp_keyed(name, port, purpose, None, on_group)
+        self.walk_udp_keyed(name, port, purpose, None, |_| Some(()), on_group)
     }
 
     pub(super) fn walk_udp_keyed(
@@ -534,12 +549,14 @@ impl EngineState {
         port: u16,
         purpose: RoutePurpose,
         keys: Option<balance::Keys>,
+        mut validate: impl FnMut(&str) -> Option<()>,
         mut on_group: impl FnMut(&str),
     ) -> Option<(&str, &ProxyOutbound, Option<Feedback<'_>>)> {
         let selected = self.group_selection.load();
         let enforce_udp_disabled = self.has_udp_disabled && purpose == RoutePurpose::Application;
         let global = self.implicit_global_member(name, &selected);
         if global.is_some() {
+            validate(GLOBAL)?;
             on_group(GLOBAL);
         }
         // Explicit routes need neither a candidate cache nor passive health.
@@ -557,6 +574,7 @@ impl EngineState {
                 return Some((name, outbound, None));
             }
             let (name, group) = self.find_group(target)?;
+            validate(name)?;
             on_group(name);
             depth += 1;
             if group.kind != GroupKind::Select {
@@ -586,8 +604,10 @@ impl EngineState {
             });
         }
         plan.follow(next, depth, &mut commits, |group| {
+            validate(group)?;
             self.activate_group(group);
             on_group(group);
+            Some(())
         })?;
         // Only the final admitted path owns pins.
         for commit in commits {
@@ -693,10 +713,11 @@ impl<'a, 's> Planner<'a, 's> {
         mut candidate: Candidate<'a>,
         mut depth: usize,
         commits: &mut Vec<balance::StickyCommit>,
-        mut on_group: impl FnMut(&str),
+        mut on_group: impl FnMut(&str) -> Option<()>,
     ) -> Option<()> {
         while let Some(group) = candidate.via {
             let choice = self.choices.get(&(group, depth))?.as_ref()?;
+            on_group(group)?;
             if let Some(rotation) = choice.rotation {
                 self.state.balance_index(group, rotation, true);
             }
@@ -707,7 +728,6 @@ impl<'a, 's> Planner<'a, 's> {
                     member: sticky.member,
                 });
             }
-            on_group(group);
             candidate = choice.candidate;
             depth += 1;
         }
@@ -817,7 +837,7 @@ impl<'a, 's> Planner<'a, 's> {
         if advance {
             // Nested turns belong to the baseline path even when the replacement
             // takes a different branch. The proxy-only pass never consumes turns.
-            self.follow(*winner, depth, &mut Vec::new(), |_| {})?;
+            self.follow(*winner, depth, &mut Vec::new(), |_| Some(()))?;
         }
         *self = proxies;
         Some(alternative)

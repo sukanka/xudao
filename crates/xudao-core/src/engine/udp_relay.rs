@@ -79,19 +79,16 @@ impl<'a> RetryRoute<'a> {
             prefix.push(canonical.to_owned());
             name = admitted.member(canonical, group)?;
         }
-        let mut route = state.resolve_udp_route_keyed(name, None, port, self.keys)?;
-        if prefix.len() + route.groups.len() > 16 + implicit {
-            return None;
-        }
-        // Never send the captured traffic through a newly selected inner leaf.
-        for name in &route.groups {
+        // A rejected retry must not publish a sticky choice. Check only the
+        // selected path, while the planner still owns the pending elections.
+        let mut remaining = 16 + implicit - prefix.len();
+        let mut route = state.resolve_udp_route_if(name, None, port, self.keys, |name| {
+            remaining = remaining.checked_sub(1)?;
             let group = state.groups.get(name)?;
-            if group.kind == GroupKind::Select
-                && current.member(name, group) != admitted.member(name, group)
-            {
-                return None;
-            }
-        }
+            (group.kind != GroupKind::Select
+                || current.member(name, group) == admitted.member(name, group))
+            .then_some(())
+        })?;
         prefix.append(&mut route.groups);
         route.groups = prefix;
         Some(route)
