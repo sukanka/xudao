@@ -44,6 +44,10 @@ const MAX_PROVIDER_TRIE_NODES: usize = 262_144;
 const MAX_PROVIDER_TRIE_PATTERNS: usize = 131_072;
 const MAX_PROVIDER_MATCH_VISITS: u32 = 16_384;
 const MAX_RANGE_SEGMENTS: usize = 28;
+const MAX_PROCESS_PATTERN_BYTES: usize = 512;
+const MAX_PROCESS_VALUE_BYTES: usize = 4096;
+const MAX_PROCESS_REGEX_BYTES: usize = 1024;
+const MAX_PROCESS_REGEX_COMPILED_BYTES: usize = 256 * 1024;
 
 /// Bounded inclusive integer ranges using mihomo's range syntax.
 ///
@@ -303,6 +307,127 @@ fn wildcard_match(pattern: &[u8], text: &[u8]) -> bool {
         pattern_index += 1;
     }
     pattern_index == pattern.len()
+}
+
+/// Compiled mihomo `PROCESS-NAME-WILDCARD`/`PROCESS-PATH-WILDCARD` pattern.
+///
+/// The pattern is lowercased at configuration load and matching folds ASCII
+/// case without allocating. `*` matches zero or more bytes and `?` exactly one
+/// byte, following mihomo's wildcard component.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessWildcard {
+    pattern: Box<str>,
+}
+
+impl ProcessWildcard {
+    fn new(pattern: &str, kind: &str) -> Result<Self, RuleParseError> {
+        if pattern.is_empty() {
+            return Err(RuleParseError::Invalid(format!("{kind} pattern is empty")));
+        }
+        if pattern.len() > MAX_PROCESS_PATTERN_BYTES {
+            return Err(RuleParseError::Invalid(format!(
+                "{kind} pattern exceeds {MAX_PROCESS_PATTERN_BYTES} bytes"
+            )));
+        }
+        Ok(Self {
+            pattern: pattern.to_ascii_lowercase().into_boxed_str(),
+        })
+    }
+
+    pub fn pattern(&self) -> &str {
+        &self.pattern
+    }
+
+    pub fn matches(&self, value: &str) -> bool {
+        if value.len() > MAX_PROCESS_VALUE_BYTES {
+            return false;
+        }
+        wildcard_match_ignore_ascii_case(self.pattern.as_bytes(), value.as_bytes())
+    }
+}
+
+/// Case-folded wildcard match. The pattern is already lowercase.
+fn wildcard_match_ignore_ascii_case(pattern: &[u8], text: &[u8]) -> bool {
+    let mut pattern_index = 0usize;
+    let mut text_index = 0usize;
+    let mut star: Option<usize> = None;
+    let mut star_text = 0usize;
+    while text_index < text.len() {
+        let matched = match pattern.get(pattern_index) {
+            Some(b'*') => {
+                star = Some(pattern_index);
+                star_text = text_index;
+                pattern_index += 1;
+                continue;
+            }
+            Some(b'?') => true,
+            Some(byte) => *byte == text[text_index].to_ascii_lowercase(),
+            None => false,
+        };
+        if matched {
+            pattern_index += 1;
+            text_index += 1;
+        } else if let Some(star_index) = star {
+            pattern_index = star_index + 1;
+            star_text += 1;
+            text_index = star_text;
+        } else {
+            return false;
+        }
+    }
+    while pattern.get(pattern_index) == Some(&b'*') {
+        pattern_index += 1;
+    }
+    pattern_index == pattern.len()
+}
+
+/// Compiled mihomo `PROCESS-NAME-REGEX`/`PROCESS-PATH-REGEX` pattern.
+///
+/// mihomo compiles these expressions case-insensitively. The bounded Rust
+/// regex engine replaces the reference's backtracking engine; unsupported
+/// syntax fails configuration load instead of matching differently later.
+#[derive(Debug, Clone)]
+pub struct ProcessRegex {
+    pattern: Box<str>,
+    regex: regex::Regex,
+}
+
+impl PartialEq for ProcessRegex {
+    fn eq(&self, other: &Self) -> bool {
+        self.pattern == other.pattern
+    }
+}
+
+impl Eq for ProcessRegex {}
+
+impl ProcessRegex {
+    fn new(pattern: &str, kind: &str) -> Result<Self, RuleParseError> {
+        if pattern.is_empty() {
+            return Err(RuleParseError::Invalid(format!("{kind} pattern is empty")));
+        }
+        if pattern.len() > MAX_PROCESS_REGEX_BYTES {
+            return Err(RuleParseError::InvalidRegex(format!(
+                "{kind} pattern exceeds {MAX_PROCESS_REGEX_BYTES} bytes"
+            )));
+        }
+        let regex = regex::RegexBuilder::new(pattern)
+            .case_insensitive(true)
+            .size_limit(MAX_PROCESS_REGEX_COMPILED_BYTES)
+            .build()
+            .map_err(|error| RuleParseError::InvalidRegex(format!("{kind}: {error}")))?;
+        Ok(Self {
+            pattern: pattern.into(),
+            regex,
+        })
+    }
+
+    pub fn pattern(&self) -> &str {
+        &self.pattern
+    }
+
+    pub fn matches(&self, value: &str) -> bool {
+        value.len() <= MAX_PROCESS_VALUE_BYTES && self.regex.is_match(value)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1023,6 +1148,26 @@ pub enum Rule {
         value: String,
         target: String,
     },
+    ProcessNameWildcard {
+        value: String,
+        matcher: ProcessWildcard,
+        target: String,
+    },
+    ProcessPathWildcard {
+        value: String,
+        matcher: ProcessWildcard,
+        target: String,
+    },
+    ProcessNameRegex {
+        value: String,
+        matcher: Arc<ProcessRegex>,
+        target: String,
+    },
+    ProcessPathRegex {
+        value: String,
+        matcher: Arc<ProcessRegex>,
+        target: String,
+    },
     Uid {
         value: IntRanges<u32>,
         target: String,
@@ -1070,6 +1215,10 @@ impl Rule {
             | Self::GeoSiteSet { target, .. }
             | Self::ProcessName { target, .. }
             | Self::ProcessPath { target, .. }
+            | Self::ProcessNameWildcard { target, .. }
+            | Self::ProcessPathWildcard { target, .. }
+            | Self::ProcessNameRegex { target, .. }
+            | Self::ProcessPathRegex { target, .. }
             | Self::Uid { target, .. }
             | Self::And { target, .. }
             | Self::Or { target, .. }
@@ -1099,6 +1248,10 @@ impl Rule {
             Self::GeoSite { .. } | Self::GeoSiteSet { .. } => "GeoSite",
             Self::ProcessName { .. } => "ProcessName",
             Self::ProcessPath { .. } => "ProcessPath",
+            Self::ProcessNameWildcard { .. } => "ProcessNameWildcard",
+            Self::ProcessPathWildcard { .. } => "ProcessPathWildcard",
+            Self::ProcessNameRegex { .. } => "ProcessNameRegex",
+            Self::ProcessPathRegex { .. } => "ProcessPathRegex",
             Self::Uid { .. } => "Uid",
             Self::And { .. } => "And",
             Self::Or { .. } => "Or",
@@ -1132,7 +1285,12 @@ impl Rule {
             | Self::IpAsnSet { asn, .. }
             | Self::SrcIpAsn { asn, .. }
             | Self::SrcIpAsnSet { asn, .. } => asn.to_string(),
-            Self::ProcessName { value, .. } | Self::ProcessPath { value, .. } => value.clone(),
+            Self::ProcessName { value, .. }
+            | Self::ProcessPath { value, .. }
+            | Self::ProcessNameWildcard { value, .. }
+            | Self::ProcessPathWildcard { value, .. }
+            | Self::ProcessNameRegex { value, .. }
+            | Self::ProcessPathRegex { value, .. } => value.clone(),
             Self::Uid { value, .. } => value.text().to_string(),
             Self::And { rules, .. } | Self::Or { rules, .. } | Self::Not { rules, .. } => {
                 join_conditions(rules)
@@ -1154,6 +1312,62 @@ impl Rule {
             } => true,
             _ => false,
         }
+    }
+
+    /// Compile one process wildcard predicate at configuration load time.
+    pub fn process_name_wildcard(
+        value: impl Into<String>,
+        target: impl Into<String>,
+    ) -> Result<Self, RuleParseError> {
+        let value = value.into();
+        let matcher = ProcessWildcard::new(&value, "PROCESS-NAME-WILDCARD")?;
+        Ok(Self::ProcessNameWildcard {
+            value,
+            matcher,
+            target: target.into(),
+        })
+    }
+
+    /// Compile one process path wildcard predicate at configuration load time.
+    pub fn process_path_wildcard(
+        value: impl Into<String>,
+        target: impl Into<String>,
+    ) -> Result<Self, RuleParseError> {
+        let value = value.into();
+        let matcher = ProcessWildcard::new(&value, "PROCESS-PATH-WILDCARD")?;
+        Ok(Self::ProcessPathWildcard {
+            value,
+            matcher,
+            target: target.into(),
+        })
+    }
+
+    /// Compile one process name regular expression at configuration load time.
+    pub fn process_name_regex(
+        value: impl Into<String>,
+        target: impl Into<String>,
+    ) -> Result<Self, RuleParseError> {
+        let value = value.into();
+        let matcher = Arc::new(ProcessRegex::new(&value, "PROCESS-NAME-REGEX")?);
+        Ok(Self::ProcessNameRegex {
+            value,
+            matcher,
+            target: target.into(),
+        })
+    }
+
+    /// Compile one process path regular expression at configuration load time.
+    pub fn process_path_regex(
+        value: impl Into<String>,
+        target: impl Into<String>,
+    ) -> Result<Self, RuleParseError> {
+        let value = value.into();
+        let matcher = Arc::new(ProcessRegex::new(&value, "PROCESS-PATH-REGEX")?);
+        Ok(Self::ProcessPathRegex {
+            value,
+            matcher,
+            target: target.into(),
+        })
     }
 
     /// Compile one bounded `DOMAIN-REGEX` predicate at configuration load time.
@@ -1407,6 +1621,34 @@ impl Rule {
                     target: require_target(fields[2])?,
                 })
             }
+            "PROCESS-NAME-WILDCARD" => {
+                require_len(&fields, 3)?;
+                Ok(Self::process_name_wildcard(
+                    require_value(fields[1])?,
+                    require_target(fields[2])?,
+                )?)
+            }
+            "PROCESS-PATH-WILDCARD" => {
+                require_len(&fields, 3)?;
+                Ok(Self::process_path_wildcard(
+                    require_value(fields[1])?,
+                    require_target(fields[2])?,
+                )?)
+            }
+            "PROCESS-NAME-REGEX" => {
+                require_len(&fields, 3)?;
+                Ok(Self::process_name_regex(
+                    require_value(fields[1])?,
+                    require_target(fields[2])?,
+                )?)
+            }
+            "PROCESS-PATH-REGEX" => {
+                require_len(&fields, 3)?;
+                Ok(Self::process_path_regex(
+                    require_value(fields[1])?,
+                    require_target(fields[2])?,
+                )?)
+            }
             "UID" => {
                 require_len(&fields, 3)?;
                 Ok(Self::Uid {
@@ -1422,7 +1664,12 @@ impl Rule {
     fn collect_metadata_requirements(&self, requirements: &mut MetadataRequirements) {
         match self {
             Self::Uid { .. } => requirements.uid = true,
-            Self::ProcessName { .. } | Self::ProcessPath { .. } => requirements.process = true,
+            Self::ProcessName { .. }
+            | Self::ProcessPath { .. }
+            | Self::ProcessNameWildcard { .. }
+            | Self::ProcessPathWildcard { .. }
+            | Self::ProcessNameRegex { .. }
+            | Self::ProcessPathRegex { .. } => requirements.process = true,
             Self::And { rules, .. } | Self::Or { rules, .. } | Self::Not { rules, .. } => {
                 for rule in rules {
                     rule.collect_metadata_requirements(requirements);
@@ -1489,6 +1736,36 @@ impl Rule {
                     return Eval::NeedsProcess;
                 }
                 Eval::Decided(flow.process_path.is_some_and(|path| path == value))
+            }
+            Self::ProcessNameWildcard { matcher, .. } => {
+                if !context.process_ready && flow.process_name.is_none() {
+                    return Eval::NeedsProcess;
+                }
+                Eval::Decided(
+                    flow.process_name
+                        .is_some_and(|process| matcher.matches(process)),
+                )
+            }
+            Self::ProcessPathWildcard { matcher, .. } => {
+                if !context.process_ready && flow.process_path.is_none() {
+                    return Eval::NeedsProcess;
+                }
+                Eval::Decided(flow.process_path.is_some_and(|path| matcher.matches(path)))
+            }
+            Self::ProcessNameRegex { matcher, .. } => {
+                if !context.process_ready && flow.process_name.is_none() {
+                    return Eval::NeedsProcess;
+                }
+                Eval::Decided(
+                    flow.process_name
+                        .is_some_and(|process| matcher.matches(process)),
+                )
+            }
+            Self::ProcessPathRegex { matcher, .. } => {
+                if !context.process_ready && flow.process_path.is_none() {
+                    return Eval::NeedsProcess;
+                }
+                Eval::Decided(flow.process_path.is_some_and(|path| matcher.matches(path)))
             }
             Self::Uid { value, .. } => {
                 if !context.process_ready && flow.uid.is_none() {
@@ -1601,6 +1878,24 @@ impl Rule {
             Self::ProcessPath { value, .. } => {
                 find_process();
                 flow.process_path.is_some_and(|path| path == value)
+            }
+            Self::ProcessNameWildcard { matcher, .. } => {
+                find_process();
+                flow.process_name
+                    .is_some_and(|process| matcher.matches(process))
+            }
+            Self::ProcessPathWildcard { matcher, .. } => {
+                find_process();
+                flow.process_path.is_some_and(|path| matcher.matches(path))
+            }
+            Self::ProcessNameRegex { matcher, .. } => {
+                find_process();
+                flow.process_name
+                    .is_some_and(|process| matcher.matches(process))
+            }
+            Self::ProcessPathRegex { matcher, .. } => {
+                find_process();
+                flow.process_path.is_some_and(|path| matcher.matches(path))
             }
             Self::Uid { value, .. } => {
                 find_process();
@@ -2088,6 +2383,22 @@ fn parse_condition(input: &str, depth: usize) -> Result<Rule, RuleParseError> {
                 value: require_value(fields[1])?,
                 target,
             })
+        }
+        "PROCESS-NAME-WILDCARD" => {
+            require_len(&fields, 2)?;
+            Rule::process_name_wildcard(require_value(fields[1])?, target)
+        }
+        "PROCESS-PATH-WILDCARD" => {
+            require_len(&fields, 2)?;
+            Rule::process_path_wildcard(require_value(fields[1])?, target)
+        }
+        "PROCESS-NAME-REGEX" => {
+            require_len(&fields, 2)?;
+            Rule::process_name_regex(require_value(fields[1])?, target)
+        }
+        "PROCESS-PATH-REGEX" => {
+            require_len(&fields, 2)?;
+            Rule::process_path_regex(require_value(fields[1])?, target)
         }
         "UID" => {
             require_len(&fields, 2)?;

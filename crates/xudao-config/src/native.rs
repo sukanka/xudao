@@ -576,6 +576,22 @@ pub(crate) enum NativeRule {
         value: String,
         target: String,
     },
+    ProcessNameWildcard {
+        value: String,
+        target: String,
+    },
+    ProcessPathWildcard {
+        value: String,
+        target: String,
+    },
+    ProcessNameRegex {
+        value: String,
+        target: String,
+    },
+    ProcessPathRegex {
+        value: String,
+        target: String,
+    },
     Uid {
         value: NativeRange,
         target: String,
@@ -663,6 +679,18 @@ pub(crate) enum NativeCondition {
         value: String,
     },
     ProcessPath {
+        value: String,
+    },
+    ProcessNameWildcard {
+        value: String,
+    },
+    ProcessPathWildcard {
+        value: String,
+    },
+    ProcessNameRegex {
+        value: String,
+    },
+    ProcessPathRegex {
         value: String,
     },
     Uid {
@@ -1811,6 +1839,30 @@ fn convert_rule(rule: NativeRule) -> Result<Rule, ConfigError> {
             validate_nonempty(&target, "rule target")?;
             Ok(Rule::ProcessPath { value, target })
         }
+        NativeRule::ProcessNameWildcard { value, target } => {
+            validate_nonempty(&value, "process name")?;
+            validate_nonempty(&target, "rule target")?;
+            Rule::process_name_wildcard(value, target)
+                .map_err(|error| ConfigError::Invalid(error.to_string()))
+        }
+        NativeRule::ProcessPathWildcard { value, target } => {
+            validate_nonempty(&value, "process path")?;
+            validate_nonempty(&target, "rule target")?;
+            Rule::process_path_wildcard(value, target)
+                .map_err(|error| ConfigError::Invalid(error.to_string()))
+        }
+        NativeRule::ProcessNameRegex { value, target } => {
+            validate_nonempty(&value, "process name")?;
+            validate_nonempty(&target, "rule target")?;
+            Rule::process_name_regex(value, target)
+                .map_err(|error| ConfigError::Invalid(error.to_string()))
+        }
+        NativeRule::ProcessPathRegex { value, target } => {
+            validate_nonempty(&value, "process path")?;
+            validate_nonempty(&target, "rule target")?;
+            Rule::process_path_regex(value, target)
+                .map_err(|error| ConfigError::Invalid(error.to_string()))
+        }
         NativeRule::Uid { value, target } => {
             let value = uid_ranges(&value)?;
             validate_nonempty(&target, "rule target")?;
@@ -1948,6 +2000,26 @@ fn convert_condition(condition: NativeCondition) -> Result<Rule, ConfigError> {
         NativeCondition::ProcessPath { value } => {
             validate_nonempty(&value, "process path")?;
             Ok(Rule::ProcessPath { value, target })
+        }
+        NativeCondition::ProcessNameWildcard { value } => {
+            validate_nonempty(&value, "process name")?;
+            Rule::process_name_wildcard(value, target)
+                .map_err(|error| ConfigError::Invalid(error.to_string()))
+        }
+        NativeCondition::ProcessPathWildcard { value } => {
+            validate_nonempty(&value, "process path")?;
+            Rule::process_path_wildcard(value, target)
+                .map_err(|error| ConfigError::Invalid(error.to_string()))
+        }
+        NativeCondition::ProcessNameRegex { value } => {
+            validate_nonempty(&value, "process name")?;
+            Rule::process_name_regex(value, target)
+                .map_err(|error| ConfigError::Invalid(error.to_string()))
+        }
+        NativeCondition::ProcessPathRegex { value } => {
+            validate_nonempty(&value, "process path")?;
+            Rule::process_path_regex(value, target)
+                .map_err(|error| ConfigError::Invalid(error.to_string()))
         }
         NativeCondition::Uid { value } => Ok(Rule::Uid {
             value: uid_ranges(&value)?,

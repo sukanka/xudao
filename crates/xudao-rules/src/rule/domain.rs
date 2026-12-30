@@ -233,6 +233,10 @@ impl Rule {
             | Self::GeoIpSet { .. }
             | Self::ProcessName { .. }
             | Self::ProcessPath { .. }
+            | Self::ProcessNameWildcard { .. }
+            | Self::ProcessPathWildcard { .. }
+            | Self::ProcessNameRegex { .. }
+            | Self::ProcessPathRegex { .. }
             | Self::Uid { .. }
             | Self::Match { .. } => {
                 let mut requested = false;
