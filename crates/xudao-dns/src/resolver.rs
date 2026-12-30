@@ -334,15 +334,19 @@ impl FallbackFilterState {
         !self.domain.is_empty() && self.domain.matches(name)
     }
 
-    /// Whether any primary address is polluted. An empty answer is never
-    /// polluted; the ordinary fallback order handles a missing answer.
+    /// Whether any address is polluted. An empty answer is never polluted;
+    /// the ordinary fallback order handles a missing answer.
+    ///
+    /// The country check exempts private, loopback, link-local, multicast and
+    /// unspecified addresses, as the reference does, so a local answer from a
+    /// `nameserver-policy` or LAN resolver is never mistaken for a foreign one.
+    /// An explicit `ipcidr` entry still marks those addresses.
     fn polluted(&self, addresses: &[IpAddr]) -> bool {
         addresses.iter().any(|address| {
             self.ipcidr.iter().any(|network| network.contains(address))
-                || self
-                    .geoip
-                    .as_ref()
-                    .is_some_and(|matcher| !matcher.contains(*address))
+                || self.geoip.as_ref().is_some_and(|matcher| {
+                    !is_local_answer(*address) && !matcher.contains(*address)
+                })
         })
     }
 }
@@ -537,6 +541,18 @@ impl Resolver {
             )?),
             None => None,
         };
+        if options.strict
+            && fallback_filter.is_some()
+            && fallback.as_ref().is_some_and(|set| !has_proxied_route(set))
+        {
+            // Strict DNS would reject every unproxied fallback entry, so the
+            // filter cannot be honored; keep regular strict resolution instead
+            // of failing the name.
+            warnings.push(
+                "dns.fallback-filter is inactive in strict DNS without a proxied dns.fallback entry"
+                    .to_string(),
+            );
+        }
 
         let hosts = load_hosts(&options, &mut warnings)?;
 
@@ -968,6 +984,7 @@ impl Resolver {
         } else if let Some(filter) = &self.fallback_filter
             && let Some(fallback) = &self.fallback
             && filter.matches_domain(name)
+            && (!self.strict || has_proxied_route(fallback))
         {
             // A name the filter marks as polluted is answered by the fallback
             // set only: the primary sets must not see it at all.
@@ -984,13 +1001,16 @@ impl Resolver {
         candidates
     }
 
-    /// Whether this primary answer must give way to the fallback set.
+    /// Whether a regular-nameserver answer must give way to the fallback set.
     ///
     /// Only ordinary client and target lookups participate: bootstrap and
-    /// protected lookups keep their existing fail-closed selection, and an
-    /// answer from the fallback set is always accepted. `address_question`
-    /// lets an address query replace a primary NODATA or NXDOMAIN answer with
-    /// the fallback answer, as the reference does.
+    /// protected lookups keep their existing fail-closed selection. Only the
+    /// regular `nameservers` set is filtered, so an explicit
+    /// `nameserver-policy` or `direct-nameserver` answer keeps its configured
+    /// priority and a strict policy stays terminal. An answer from the fallback
+    /// set is always accepted. `address_question` lets an address query replace
+    /// a regular NODATA or NXDOMAIN answer with the fallback answer, as the
+    /// reference does.
     fn primary_answer_rejected(
         &self,
         scope: QueryScope,
@@ -998,22 +1018,29 @@ impl Resolver {
         addresses: &[IpAddr],
         address_question: bool,
     ) -> bool {
-        if scope != QueryScope::Normal {
+        if scope != QueryScope::Normal || set.id() != self.normal.id() {
             return false;
         }
         let Some(filter) = &self.fallback_filter else {
             return false;
         };
-        let Some(fallback) = &self.fallback else {
-            return false;
-        };
-        if fallback.id() == set.id() {
+        if !self.fallback_filter_usable() {
             return false;
         }
         if addresses.is_empty() {
             return address_question;
         }
         filter.polluted(addresses)
+    }
+
+    /// Whether the fallback set can answer for the filter in this mode. Strict
+    /// DNS rejects every unproxied entry, so an unusable fallback set leaves
+    /// the filter inactive instead of failing the name.
+    fn fallback_filter_usable(&self) -> bool {
+        let Some(fallback) = &self.fallback else {
+            return false;
+        };
+        !self.strict || has_proxied_route(fallback)
     }
 
     fn query_types(&self) -> &'static [RecordType] {
@@ -1459,33 +1486,12 @@ impl Resolver {
         alias: Option<&Name>,
     ) -> Result<QueryAnswer, DnsError> {
         let mut last_error = None;
-        let address_question = matches!(
-            request.queries.as_slice(),
-            [query] if query.query_class == DNSClass::IN
-                && matches!(query.query_type, RecordType::A | RecordType::AAAA)
-        );
         for set in self.candidate_sets(name, None) {
             match self
                 .query_set_cached(request, request_bytes, alias, &set)
                 .await
             {
-                Ok(response) => {
-                    // The pollution check needs the terminal addresses, which
-                    // a cache hit keeps only inside the wire answer.
-                    let addresses =
-                        answers::terminal_addresses(&response.message, alias).unwrap_or_default();
-                    if self.primary_answer_rejected(
-                        QueryScope::Normal,
-                        &set,
-                        &addresses,
-                        address_question,
-                    ) {
-                        self.trace_path(Some(set.id()), "fallback-filter", "ip");
-                        remember_dns_error(&mut last_error, DnsError::NoAddresses(name.to_owned()));
-                        continue;
-                    }
-                    return Ok(response);
-                }
+                Ok(response) => return Ok(response),
                 Err(error) if error.is_socket_policy_error() => return Err(error),
                 Err(error) => remember_dns_error(&mut last_error, error),
             }
@@ -1521,6 +1527,9 @@ impl Resolver {
             if let Ok(message) = Message::from_vec(&cached)
                 && answers::matches_request(request, &message)
             {
+                if self.reject_answer(request, alias, set, &message) {
+                    return Err(DnsError::NoAddresses(request_name(request)));
+                }
                 // A hit must never restart the upstream TTL.
                 #[cfg(target_os = "linux")]
                 self.learn_answers(request, &message, alias, Some(_expires));
@@ -1535,6 +1544,11 @@ impl Resolver {
         let answer = self
             .query_set(request, request_bytes, set, QueryScope::Normal, None)
             .await?;
+        // A rejected answer is neither cached nor published as domain evidence,
+        // so the polluted address cannot reach rule matching or a later query.
+        if self.reject_answer(request, alias, set, &answer.message) {
+            return Err(DnsError::NoAddresses(request_name(request)));
+        }
         if !answer.message.metadata.truncation {
             #[cfg(target_os = "linux")]
             self.learn_answers(request, &answer.message, alias, None);
@@ -1545,6 +1559,30 @@ impl Resolver {
             }
         }
         Ok(answer)
+    }
+
+    /// Apply the fallback-filter decision to one upstream answer.
+    fn reject_answer(
+        &self,
+        request: &Message,
+        alias: Option<&Name>,
+        set: &NameserverSet,
+        message: &Message,
+    ) -> bool {
+        let address_question = matches!(
+            request.queries.as_slice(),
+            [query] if query.query_class == DNSClass::IN
+                && matches!(query.query_type, RecordType::A | RecordType::AAAA)
+        );
+        // The pollution check needs the terminal addresses, which the cached
+        // wire answer carries and the fresh answer exposes separately.
+        let addresses = answers::terminal_addresses(message, alias).unwrap_or_default();
+        let rejected =
+            self.primary_answer_rejected(QueryScope::Normal, set, &addresses, address_question);
+        if rejected {
+            self.trace_path(Some(set.id()), "fallback-filter", "ip");
+        }
+        rejected
     }
 
     fn trace_path(&self, set_id: Option<u64>, path: &'static str, outcome: &'static str) {
@@ -2814,6 +2852,47 @@ fn hosts_cname(query: &Query, target: Name) -> Record {
 
 fn normalize_name(name: &Name) -> String {
     name.to_utf8().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// The question name of one standard request, for diagnostics and errors.
+fn request_name(request: &Message) -> String {
+    request
+        .queries
+        .first()
+        .map(|query| normalize_name(query.name()))
+        .unwrap_or_default()
+}
+
+/// Addresses the `fallback-filter` country check never treats as foreign.
+///
+/// This mirrors the reference's private, loopback, link-local, multicast and
+/// unspecified exemption, so a local answer from a LAN or policy resolver is
+/// not mistaken for a polluted one. Shared address space (100.64.0.0/10),
+/// documentation ranges and reserved ranges stay comparable on purpose.
+fn is_local_answer(address: IpAddr) -> bool {
+    match address.to_canonical() {
+        IpAddr::V4(address) => {
+            address.is_loopback()
+                || address.is_private()
+                || address.is_link_local()
+                || address.is_multicast()
+                || address.is_unspecified()
+        }
+        IpAddr::V6(address) => {
+            address.is_loopback()
+                || address.is_unspecified()
+                || address.is_unique_local()
+                || address.is_unicast_link_local()
+                || address.is_multicast()
+        }
+    }
+}
+
+/// Whether a set has any entry strict DNS could accept as proxied.
+fn has_proxied_route(set: &NameserverSet) -> bool {
+    set.servers()
+        .iter()
+        .any(|server| server.effective_proxy().is_some() || server.explicit_rules())
 }
 
 fn encode_message(message: Message) -> Result<Vec<u8>, DnsError> {

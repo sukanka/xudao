@@ -52,9 +52,9 @@ use xudao_proxy::{
     StreamTransport as ProxyTransport, Target, TargetHost, TcpOptions, TrafficHandler,
     TuicOutbound, UdpCounters, UdpFlow, UdpSession, WsOptions as ProxyWsOptions, udp,
 };
+use xudao_rules::IpMatcher;
 use xudao_rules::{
-    DomainMatcher, Engine as RuleEngine, Flow, IpMatcher, Network, Rule,
-    compile_fast_path_with_endpoints,
+    DomainMatcher, Engine as RuleEngine, Flow, Network, Rule, compile_fast_path_with_endpoints,
 };
 
 #[cfg(target_os = "linux")]
