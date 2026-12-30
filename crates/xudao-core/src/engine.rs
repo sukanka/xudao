@@ -3541,24 +3541,10 @@ impl EngineState {
             Mode::Direct => DIRECT,
             Mode::Global => GLOBAL,
             Mode::Rule => {
-                // URL hosts include brackets around IPv6 literals. A daemon download
-                // has no inbound, client tuple or process metadata.
+                // URL hosts include brackets around IPv6 literals.
                 let dst_ip = host.trim_matches(['[', ']']).parse().ok();
                 self.rules
-                    .route(&Flow {
-                        ingress: Default::default(),
-                        domain: dst_ip.is_none().then_some(host),
-                        dst_ip,
-                        dst_port: port,
-                        src_ip: None,
-                        src_port: 0,
-                        inbound: None,
-                        inbound_port: 0,
-                        network: Network::Tcp,
-                        process_name: None,
-                        process_path: None,
-                        uid: None,
-                    })
+                    .route(&inner_rule_flow(host, dst_ip, port, Network::Tcp))
                     .ok_or("geo-route-unmatched")?
             }
         };
@@ -6212,9 +6198,17 @@ fn dns_upstream_ip(host: &str) -> Option<IpAddr> {
 fn dns_rule_flow(host: &str, port: u16, network: Network) -> Flow<'_> {
     // Match only the endpoint as configured. Resolving a hostname here could
     // re-enter the very DNS policy whose upstream we are selecting.
-    let dst_ip = dns_upstream_ip(host);
+    inner_rule_flow(host, dns_upstream_ip(host), port, network)
+}
+
+// Rule-driven DNS and Geo requests originate in the daemon. They have no
+// client tuple, authenticated user, process or observed packet metadata.
+fn inner_rule_flow(host: &str, dst_ip: Option<IpAddr>, port: u16, network: Network) -> Flow<'_> {
     Flow {
-        ingress: Default::default(),
+        ingress: xudao_rules::IngressFacts {
+            inbound_type: Some("INNER"),
+            ..Default::default()
+        },
         domain: dst_ip.is_none().then_some(host),
         dst_ip,
         dst_port: port,
