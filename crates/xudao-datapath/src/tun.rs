@@ -112,6 +112,8 @@ pub struct HybridServer {
     local_addr: SocketAddr,
     #[cfg(feature = "ebpf")]
     ipv4_tcp: bool,
+    #[cfg(feature = "ebpf")]
+    forwarded_scope: bool,
     // The kernel guard stops capture and detaches TCX before the listeners
     // and their sockets (or the TUN device) are released.
     kernel: Option<nft::Guard>,
@@ -219,10 +221,17 @@ impl HybridServer {
     }
 
     #[cfg(feature = "ebpf")]
+    pub(crate) fn supports_lan_classifier(&self) -> bool {
+        self.policy.auto_redirect && !self.forwarded_scope
+    }
+
+    #[cfg(feature = "ebpf")]
     pub(crate) fn udp_relay_is_running(&self) -> bool {
         // PROXY_UDP4 requires a live TUN and table 2024, even if the socket
         // backend is successfully serving UDP on the same relay.
-        self.policy.auto_route && matches!(self.udp, UdpBackend::Tun(_)) && self.tasks.udp_running()
+        self.supports_lan_classifier()
+            && matches!(self.udp, UdpBackend::Tun(_))
+            && self.tasks.udp_running()
     }
 
     #[cfg(feature = "ebpf")]
@@ -281,6 +290,11 @@ pub async fn start_routed(
     auto_route: bool,
     local_tcp: bool,
 ) -> Result<HybridServer, DataPathError> {
+    if local_tcp && (auto_route || options.strict_route) {
+        return Err(DataPathError::NftCapture(
+            "local TCP admission requires non-strict manual routing on TCP-over-TUN",
+        ));
+    }
     start_inner(
         &options,
         ipv6_only,
@@ -730,6 +744,14 @@ fn start_inner(
         local_addr,
         #[cfg(feature = "ebpf")]
         ipv4_tcp: families.v4,
+        // Route exclusions are checked by the nft request rule. UID filters
+        // apply only to local traffic. Neither restricts the LAN classifier.
+        #[cfg(feature = "ebpf")]
+        forwarded_scope: !options.route_address.is_empty()
+            || !options.include_interface.is_empty()
+            || !options.exclude_interface.is_empty()
+            || !options.include_mac_address.is_empty()
+            || !options.exclude_mac_address.is_empty(),
         kernel,
         policy: HybridPolicy {
             auto_route: routing.auto_route(),

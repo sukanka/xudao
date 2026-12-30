@@ -89,7 +89,7 @@ impl EbpfServer {
         hybrid: Option<&HybridServer>,
         allow_udp_direct: bool,
     ) -> Result<Self, EbpfError> {
-        check_tcp_capture(initial_plan, hybrid)?;
+        check_classifier_capture(initial_plan, hybrid)?;
         interfaces::validate_and_probe(interfaces)?;
         let ingress = nft::interface_indices(interfaces)?;
         let generation = 1;
@@ -394,7 +394,7 @@ fn check_guarded_plan(
     interfaces: &[String],
     program_id: Option<u32>,
 ) -> Result<(), EbpfError> {
-    check_tcp_capture(plan, hybrid)?;
+    check_classifier_capture(plan, hybrid)?;
     let reserve_direct = plan.tcp_direct().is_some();
     if plan.has_proxy_udp4() {
         check_redirect(hybrid, interfaces, program_id, reserve_direct)
@@ -405,7 +405,17 @@ fn check_guarded_plan(
     }
 }
 
-fn check_tcp_capture(plan: &FastPathPlan, hybrid: Option<&HybridServer>) -> Result<(), EbpfError> {
+fn check_classifier_capture(
+    plan: &FastPathPlan,
+    hybrid: Option<&HybridServer>,
+) -> Result<(), EbpfError> {
+    if hybrid.is_some_and(|server| !server.supports_lan_classifier()) {
+        return Err(EbpfError::PlanUnsupported {
+            message:
+                "forwarded eBPF classification requires hybrid capture without forwarded scopes"
+                    .into(),
+        });
+    }
     if plan.tcp_direct().is_some() && !hybrid.is_some_and(HybridServer::ipv4_tcp_capture_is_running)
     {
         return Err(EbpfError::PlanUnsupported {
