@@ -503,6 +503,11 @@ pub struct DnsConfig {
     /// Mihomo `fallback-filter`. `None` keeps the ordinary fallback order.
     pub fallback_filter: Option<FallbackFilterConfig>,
     pub fake_ip_range: Option<IpNet>,
+    /// An empty explicit IPv4 range disables A synthesis for IPv6-only pools.
+    pub fake_ip_disable_v4: bool,
+    pub fake_ip_range6: Option<IpNet>,
+    /// Check for an assigned IPv6 unicast address when building a mihomo resolver.
+    pub fake_ip_check_ipv6: bool,
     pub fake_ip_filter_mode: FakeIpFilterMode,
     pub fake_ip_filter: Vec<String>,
     /// Static answers keyed by normalized hosts pattern. Entries are
@@ -541,6 +546,9 @@ impl Default for DnsConfig {
             fallback_lazy_query: true,
             fallback_filter: None,
             fake_ip_range: None,
+            fake_ip_disable_v4: false,
+            fake_ip_range6: None,
+            fake_ip_check_ipv6: false,
             fake_ip_filter_mode: FakeIpFilterMode::Blacklist,
             fake_ip_filter: Vec::new(),
             hosts: IndexMap::new(),

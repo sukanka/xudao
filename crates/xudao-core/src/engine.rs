@@ -189,6 +189,8 @@ pub(crate) struct EngineState {
     /// Candidate for Rule mode, independent of the initial or live mode.
     /// Only the effective plan may be published to the kernel.
     fast_path_plan: Option<FastPathPlan>,
+    #[cfg(target_os = "linux")]
+    fake_capture: Vec<ipnet::IpNet>,
     outbounds: BTreeMap<String, RuntimeOutbound>,
     groups: BTreeMap<String, ProxyGroup>,
     /// True when any configured group rejects application UDP; ordinary
@@ -898,7 +900,15 @@ impl RunningGeneration {
                 "profile reload requires an embedded server".into(),
             ));
         }
-        let state = EngineState::build(config, Arc::clone(&self.engine.shared), None)?;
+        // A full reload cannot share mutable allocator or transport state.
+        // Read the predecessor only to stage exclusions for outstanding DNS answers.
+        let state = EngineState::build_staged(
+            config,
+            Arc::clone(&self.engine.shared),
+            None,
+            Some(&current.resolver),
+            None,
+        )?;
         if policy == ReloadPolicy::RefreshProfile {
             let mode = current.mode();
             if mode != current.profile_mode {
@@ -993,7 +1003,7 @@ impl RunningGeneration {
                 "routing mode changed during provider validation",
             ));
         }
-        let staged = if current.effective_plan() != state.effective_plan() {
+        let staged = if current.needs_kernel_update(&state) {
             self.prepare_kernel(current, &state).map_err(|_| {
                 ProviderRefreshError::new(
                     "provider-generation-rejected",
@@ -1023,7 +1033,7 @@ impl RunningGeneration {
         if !Arc::ptr_eq(current, &self.engine.current()) || state.config.mode != current.mode() {
             return Ok(false);
         }
-        let staged = if current.effective_plan() != state.effective_plan() {
+        let staged = if current.needs_kernel_update(state) {
             self.prepare_kernel(current, state)?
         } else {
             KernelStage::default()
@@ -1086,22 +1096,34 @@ impl RunningGeneration {
         _previous: &EngineState,
         _state: &EngineState,
     ) -> Result<KernelStage, CoreError> {
+        _state.validate_live_fake_ip()?;
         if self.embedded {
             return Ok(KernelStage::default());
         }
         #[cfg(all(target_os = "linux", feature = "ebpf"))]
-        {
-            self.prepare_fast_path_reload(_previous, _state, _state.mode())
-        }
+        let staged = self.prepare_fast_path_reload(_previous, _state, _state.mode())?;
         #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
-        {
+        let staged = {
             #[cfg(target_os = "linux")]
             reject_unsupported_fast_path(_state)?;
-            Ok(KernelStage::default())
+            KernelStage::default()
+        };
+        #[cfg(target_os = "linux")]
+        if let Err(error) = set_fake_capture(self._hybrid.as_mut(), &mut self._tproxy, _state, true)
+        {
+            self.restore_kernel(_previous, staged);
+            return Err(error);
         }
+        Ok(staged)
     }
 
     fn restore_kernel(&mut self, _previous: &EngineState, _staged: KernelStage) {
+        #[cfg(target_os = "linux")]
+        if let Err(error) =
+            set_fake_capture(self._hybrid.as_mut(), &mut self._tproxy, _previous, false)
+        {
+            tracing::error!(%error, "cannot restore the previous Fake-IP capture ranges");
+        }
         #[cfg(all(target_os = "linux", feature = "ebpf"))]
         if _staged.any_touched() {
             // A reload stages generations and suspends admissions even when the
@@ -1306,6 +1328,13 @@ impl RunningGeneration {
         // Retire the old allocator only after all fallible checks and group work.
         // Provider and geo updates already share it, so handoff is a no-op there.
         state.resolver.inherit_fake_ip(&current.resolver);
+        // All active and potentially held networks were staged before publication.
+        // Failure to refine them to exact deadlines leaves conservative capture.
+        #[cfg(target_os = "linux")]
+        if let Err(error) = set_fake_capture(self._hybrid.as_mut(), &mut self._tproxy, state, false)
+        {
+            tracing::warn!(%error, "retaining staged Fake-IP capture ranges");
+        }
         // New flows must see the reverse map before DNS can issue its first new answer.
         self.engine.state.store(Arc::clone(state));
         if let Some(dns) = &self.dns {
@@ -1832,7 +1861,7 @@ fn needs_fast_path_plan(config: &Config) -> bool {
 fn compile_fast_path_plan(
     rules: &RuleEngine,
     config: &Config,
-    resolver: &Resolver,
+    fake_capture: &[ipnet::IpNet],
 ) -> Option<FastPathPlan> {
     if config.interface_name.is_some() {
         tracing::debug!(
@@ -1925,7 +1954,7 @@ fn compile_fast_path_plan(
         && endpoints_known
         && config.proxy_providers.is_empty())
     .then_some(&endpoints);
-    let excluded = fast_path_exclusions(resolver)?;
+    let excluded = fast_path_exclusions(fake_capture)?;
     match compile_fast_path_with_exclusions(
         rules.rules(),
         max_rules,
@@ -1956,24 +1985,11 @@ fn compile_fast_path_plan(
 
 /// Destination prefixes the kernel must never treat directly.
 ///
-/// A prefix list, not a single IPv4 network: an active Fake-IP pool may be IPv4
-/// or IPv6, and the boundary keeps room for more than one range without
-/// changing the compiler or its proof. The list is empty when Fake-IP is
-/// inactive.
-fn fast_path_exclusions(resolver: &Resolver) -> Option<Vec<FastPathPrefix>> {
-    let range = match resolver.fake_ip_range() {
-        Ok(range) => range,
-        Err(error) => {
-            tracing::warn!(
-                code = "ebpf.plan.fake-ip-range",
-                %error,
-                "eBPF fast path unavailable: the active Fake-IP pool is unknown"
-            );
-            return None;
-        }
-    };
+/// Both families must reach userspace for reverse ownership checks, including
+/// addresses in the active prefixes that have no live mapping.
+fn fast_path_exclusions(fake_capture: &[ipnet::IpNet]) -> Option<Vec<FastPathPrefix>> {
     let mut excluded = Vec::new();
-    if let Some(range) = range {
+    for &range in fake_capture {
         let Some(prefix) = fast_path_prefix(range) else {
             tracing::warn!(
                 code = "ebpf.plan.fake-ip-range",
@@ -1998,6 +2014,48 @@ fn fast_path_prefix(value: ipnet::IpNet) -> Option<FastPathPrefix> {
 fn normalize_tun_ebpf(config: &mut Config) -> Result<(), CoreError> {
     if let Some(warning) = config.normalize_tun_ebpf()? {
         tracing::warn!("{warning}");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn set_fake_capture(
+    hybrid: Option<&mut xudao_datapath::tun::HybridServer>,
+    tproxy: &mut [xudao_datapath::tproxy::TproxyServer],
+    state: &EngineState,
+    staging: bool,
+) -> Result<(), CoreError> {
+    // Keep the existing IPv4-only capture contract. A dual-stack generation
+    // must override implicit LAN bypass for its private synthetic pools.
+    let active: Vec<_> = state
+        .resolver
+        .fake_ip_ranges()
+        .into_iter()
+        .flatten()
+        .collect();
+    let (ranges, held) = if !state
+        .fake_capture
+        .iter()
+        .any(|net| matches!(net, ipnet::IpNet::V6(_)))
+    {
+        (&[][..], &[][..])
+    } else if staging {
+        (state.fake_capture.as_slice(), &[][..])
+    } else {
+        (
+            active.as_slice(),
+            state.resolver.retired_fake_ip_deadlines(),
+        )
+    };
+    if let Some(server) = hybrid {
+        server
+            .set_fake_ip_ranges(ranges, held)
+            .map_err(CoreError::Capture)?;
+    }
+    for server in tproxy {
+        server
+            .set_fake_ip_ranges(ranges, held)
+            .map_err(CoreError::Capture)?;
     }
     Ok(())
 }
@@ -2236,6 +2294,14 @@ impl Engine {
     /// Reload and embedded users use this to preserve connection tracking and
     /// health history across configuration changes.
     pub(crate) fn with_shared(config: Config, shared: Arc<SharedState>) -> Result<Self, CoreError> {
+        Self::with_fake_ip_snapshot(config, shared, None)
+    }
+
+    fn with_fake_ip_snapshot(
+        config: Config,
+        shared: Arc<SharedState>,
+        snapshot: Option<xudao_dns::FakeIpSnapshot>,
+    ) -> Result<Self, CoreError> {
         // The exec TUN uses daemon admission limits without owning a listener.
         #[cfg(target_os = "linux")]
         let tcp_admission = if !shared.isolated_exec && config.inbounds.is_empty() {
@@ -2247,7 +2313,7 @@ impl Engine {
             )?;
             Some(Arc::new(TcpAdmission::new(limit)))
         };
-        let state = EngineState::build(config, Arc::clone(&shared), None)?;
+        let state = EngineState::build_staged(config, Arc::clone(&shared), None, None, snapshot)?;
         state.initialize_groups(&Selections::default());
         Ok(Self {
             state: ArcSwap::from(state),
@@ -2357,6 +2423,15 @@ impl Engine {
             ),
             None => None,
         };
+        let transparent = state.config.tun.as_ref().is_some_and(|tun| tun.enable)
+            || state
+                .config
+                .inbounds
+                .iter()
+                .any(|inbound| inbound.transparent);
+        if transparent && state.resolver.fake_ip_ranges()[1].is_some() {
+            state.resolver.set_fake_ip_capture_pending(true);
+        }
         let dns = start_dns(&state, dns_listen_addr(&state.config.dns)).await?;
 
         let mut bound = Vec::with_capacity(state.config.inbounds.len());
@@ -2505,10 +2580,12 @@ impl Engine {
             }
         }
 
+        set_fake_capture(hybrid.as_mut(), &mut tproxy, &state, false)?;
         // The hybrid relay and capture state must be ready before rule-based admission.
         // On a required failure the hybrid owner takes care of teardown.
         #[cfg(all(target_os = "linux", feature = "ebpf"))]
         let (ebpf, local_ebpf) = start_kernel_servers(&state, hybrid.as_ref())?;
+        state.resolver.set_fake_ip_capture_pending(false);
 
         let mut handles = Vec::with_capacity(bound.len());
         for (name, address, protocols, listener, udp) in bound {
@@ -2568,6 +2645,7 @@ async fn start_dns(
     if !state.config.dns.enable {
         return Ok(None);
     }
+    state.validate_live_fake_ip()?;
     let options = ListenerOptions {
         listen,
         resolver: Arc::clone(state),
@@ -2655,11 +2733,53 @@ fn member_aliases(config: &Config) -> HashMap<String, String> {
 }
 
 impl EngineState {
+    fn validate_live_fake_ip(&self) -> Result<(), CoreError> {
+        self.resolver
+            .validate_live_fake_ip()
+            .map_err(|source| CoreError::Dns { source })?;
+        #[cfg(target_os = "linux")]
+        if self
+            .fake_capture
+            .iter()
+            .any(|net| matches!(net, ipnet::IpNet::V6(_)))
+        {
+            let tun = self.config.tun.as_ref().filter(|tun| tun.enable);
+            if tun.is_some()
+                || self
+                    .config
+                    .inbounds
+                    .iter()
+                    .any(|inbound| inbound.transparent)
+            {
+                let excluded = tun.map_or(&[][..], |tun| tun.route_exclude_address.as_slice());
+                xudao_datapath::nft::validate_fake_ip_capture(&self.fake_capture, excluded)
+                    .map_err(|reason| CoreError::InvalidConfig(reason.into()))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Build and fully validate one immutable routing snapshot.
     fn build(
+        config: Config,
+        shared: Arc<SharedState>,
+        previous: Option<&Self>,
+    ) -> Result<Arc<Self>, CoreError> {
+        Self::build_staged(
+            config,
+            shared,
+            previous,
+            previous.map(|p| p.resolver.as_ref()),
+            None,
+        )
+    }
+
+    fn build_staged(
         mut config: Config,
         shared: Arc<SharedState>,
         previous: Option<&Self>,
+        previous_dns: Option<&Resolver>,
+        snapshot: Option<xudao_dns::FakeIpSnapshot>,
     ) -> Result<Arc<Self>, CoreError> {
         #[cfg(target_os = "linux")]
         {
@@ -2724,12 +2844,25 @@ impl EngineState {
             sockets.clone(),
             previous.map(|state| state.resolver.as_ref()),
         )?);
+        if let Some(snapshot) = snapshot
+            && let Err(error) = resolver.restore_fake_ip(snapshot)
+        {
+            // A valid profile can reach the retirement bound when the operator
+            // switches networks at restart. Do not silently discard its guards.
+            if matches!(error, DnsError::Policy(_)) {
+                return Err(CoreError::Dns { source: error });
+            }
+            tracing::warn!(%error, "cannot restore fake-IP snapshot [profile-fake-ip-invalid]");
+        }
+        let fake_capture = resolver
+            .fake_ip_capture_ranges(previous_dns)
+            .map_err(|source| CoreError::Dns { source })?;
         // Compile the kernel plan after the resolver publishes the active
         // Fake-IP pool, and before any listener or reload state is touched. A
         // compiler limit is a fast-path-only failure: log it and keep the
         // userspace configuration authoritative.
         let fast_path_plan = if needs_fast_path_plan(&config) {
-            compile_fast_path_plan(&rules, &config, &resolver)
+            compile_fast_path_plan(&rules, &config, &fake_capture)
         } else {
             None
         };
@@ -2763,6 +2896,8 @@ impl EngineState {
             rules,
             suspended_rules,
             fast_path_plan,
+            #[cfg(target_os = "linux")]
+            fake_capture,
             outbounds,
             groups,
             has_udp_disabled,
@@ -4698,6 +4833,16 @@ impl EngineState {
         self.plan_for_mode(self.mode())
     }
 
+    fn needs_kernel_update(&self, next: &Self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.fake_capture != next.fake_capture
+            || self.resolver.fake_ip_ranges() != next.resolver.fake_ip_ranges()
+        {
+            return true;
+        }
+        self.effective_plan() != next.effective_plan()
+    }
+
     /// The caller holds the generation lock or has excluded startup.
     fn set_mode(&self, mode: Mode, _live: Option<&mut RunningGeneration>) -> Result<(), String> {
         let current = self.mode();
@@ -6534,6 +6679,9 @@ fn build_resolver(
             .map(|(name, matcher)| (name.clone(), Arc::clone(matcher)))
             .collect(),
         fake_ip_range: dns.fake_ip_range,
+        fake_ip_disable_v4: dns.fake_ip_disable_v4,
+        fake_ip_range6: dns.fake_ip_range6,
+        fake_ip_check_ipv6: dns.fake_ip_check_ipv6,
         fake_ip_filter_mode: match dns.fake_ip_filter_mode {
             ConfigFakeIpFilterMode::Blacklist => xudao_dns::FakeIpFilterMode::Blacklist,
             ConfigFakeIpFilterMode::Whitelist => xudao_dns::FakeIpFilterMode::Whitelist,

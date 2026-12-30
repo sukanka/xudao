@@ -682,6 +682,7 @@ pub(crate) struct NativeDns {
     pub(crate) respect_rules: Option<bool>,
     pub(crate) listen: Option<String>,
     pub(crate) mode: Option<String>,
+    pub(crate) ipv6: Option<bool>,
     pub(crate) nameservers: Option<Vec<String>>,
     pub(crate) fallback: Option<Vec<String>>,
     #[serde(alias = "fallback-lazy-query")]
@@ -708,6 +709,8 @@ pub(crate) struct NativeDns {
     pub(crate) direct_nameservers: Option<Vec<String>>,
     #[serde(alias = "fake-ip-range")]
     pub(crate) fake_ip_range: Option<String>,
+    #[serde(alias = "fake-ip-range6")]
+    pub(crate) fake_ip_range6: Option<String>,
     #[serde(alias = "fake-ip-filter")]
     pub(crate) fake_ip_filter: Option<Vec<String>>,
     #[serde(alias = "fake-ip-filter-mode")]
@@ -740,6 +743,7 @@ impl NativeDns {
             || self.respect_rules.is_some()
             || self.listen.is_some()
             || self.mode.is_some()
+            || self.ipv6.is_some()
             || self.nameservers.is_some()
             || self.fallback.is_some()
             || self.fallback_lazy_query.is_some()
@@ -748,6 +752,7 @@ impl NativeDns {
             || self.proxy_server_nameservers.is_some()
             || self.direct_nameservers.is_some()
             || self.fake_ip_range.is_some()
+            || self.fake_ip_range6.is_some()
             || self.fake_ip_filter.is_some()
             || self.fake_ip_filter_mode.is_some()
             || self.use_hosts.is_some()
@@ -2105,6 +2110,50 @@ fn validate_port(value: u16, field: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// A missing IPv4 range uses the built-in pool. An explicit empty range is
+/// meaningful only alongside an IPv6 pool in Fake-IP mode.
+pub(crate) fn fake_ip_ranges(
+    v4: Option<&str>,
+    v6: Option<&str>,
+    mode: DnsMode,
+) -> Result<(Option<IpNet>, Option<IpNet>), ConfigError> {
+    let ipv4 = v4
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            let net = value.parse::<IpNet>().map_err(|error| {
+                ConfigError::Invalid(format!("invalid fake-IP range `{value}`: {error}"))
+            })?;
+            if !matches!(net, IpNet::V4(_)) {
+                return Err(ConfigError::Invalid(format!(
+                    "fake-IP range `{value}` must be IPv4"
+                )));
+            }
+            Ok(net)
+        })
+        .transpose()?;
+    let ipv6 = v6.filter(|value| !value.is_empty()).map(|value| {
+        let net = value.parse::<ipnet::Ipv6Net>().map_err(|_| {
+            ConfigError::Invalid("dns.fake-ip-range6 must be an IPv6 prefix".into())
+        })?;
+        let base = net.network();
+        if net.prefix_len() > 125 || base.is_unspecified() || base.is_multicast()
+            || base.is_unicast_link_local() || base.to_ipv4_mapped().is_some()
+            || net.contains(&std::net::Ipv4Addr::UNSPECIFIED.to_ipv6_mapped())
+            || net.contains(&std::net::Ipv6Addr::from(0xfe80u128 << 112))
+            || net.contains(&std::net::Ipv6Addr::from(0xff00u128 << 112))
+        {
+            return Err(ConfigError::Invalid("dns.fake-ip-range6 must be an unmapped unicast IPv6 pool with a prefix length at most 125".into()));
+        }
+        Ok(IpNet::V6(net))
+    }).transpose()?;
+    if mode == DnsMode::FakeIp && v4 == Some("") && ipv6.is_none() {
+        return Err(ConfigError::Invalid(
+            "fake-IP requires at least one address range".into(),
+        ));
+    }
+    Ok((ipv4, ipv6))
+}
+
 fn convert_dns(dns: NativeDns, warnings: &mut Vec<String>) -> Result<DnsConfig, ConfigError> {
     let listen = dns
         .listen
@@ -2121,15 +2170,17 @@ fn convert_dns(dns: NativeDns, warnings: &mut Vec<String>) -> Result<DnsConfig, 
         }
         None => DnsMode::default(),
     };
-    let fake_ip_range = dns
-        .fake_ip_range
-        .as_deref()
-        .map(|value| {
-            value.parse::<IpNet>().map_err(|error| {
-                ConfigError::Invalid(format!("invalid fake-IP range `{value}`: {error}"))
-            })
-        })
-        .transpose()?;
+    let (fake_ip_range, fake_ip_range6) = fake_ip_ranges(
+        dns.fake_ip_range.as_deref(),
+        dns.fake_ip_range6.as_deref(),
+        mode,
+    )?;
+    let fake_ip_disable_v4 = dns.fake_ip_range.as_deref() == Some("");
+    if mode == DnsMode::FakeIp && fake_ip_disable_v4 && dns.ipv6 != Some(true) {
+        return Err(ConfigError::Invalid(
+            "IPv6-only fake-IP requires dns.ipv6".into(),
+        ));
+    }
 
     let hosts = parse_hosts(dns.hosts, "dns.hosts")?;
     let cache_algorithm = match dns.cache_algorithm.as_deref() {
@@ -2151,6 +2202,7 @@ fn convert_dns(dns: NativeDns, warnings: &mut Vec<String>) -> Result<DnsConfig, 
         respect_rules: dns.respect_rules.unwrap_or_default(),
         listen,
         mode,
+        ipv6: dns.ipv6.unwrap_or(false),
         nameservers: parse_servers(
             dns.nameservers.as_deref().unwrap_or_default(),
             "dns.nameservers",
@@ -2174,6 +2226,8 @@ fn convert_dns(dns: NativeDns, warnings: &mut Vec<String>) -> Result<DnsConfig, 
             "dns.direct_nameservers",
         )?,
         fake_ip_range,
+        fake_ip_disable_v4,
+        fake_ip_range6,
         fake_ip_filter: dns.fake_ip_filter.unwrap_or_default(),
         fake_ip_filter_mode: parse_fake_ip_filter_mode(
             dns.fake_ip_filter_mode.as_deref(),

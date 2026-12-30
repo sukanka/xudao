@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr};
+use std::hash::Hash;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -7,7 +8,9 @@ use ipnet::IpNet;
 
 use crate::error::DnsError;
 
+mod pools;
 mod snapshot;
+pub(crate) use pools::{FakeIpPools, check_range_limit};
 pub use snapshot::FakeIpSnapshot;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +26,72 @@ pub(crate) const DEFAULT_FAKE_IP_RANGE: &str = "198.18.0.0/15";
 const MAX_ENTRIES_LIMIT: usize = 65_536;
 const MAX_MAPPING_TTL_SECS: u64 = 86_400;
 
+pub(crate) trait PoolAddress: Copy + Hash + Eq {
+    fn bits(self) -> u128;
+    fn address(bits: u128) -> Self;
+    fn bounds(range: IpNet) -> Result<(u128, u128, u128), DnsError>;
+}
+
+impl PoolAddress for Ipv4Addr {
+    fn bits(self) -> u128 {
+        u128::from(u32::from(self))
+    }
+
+    fn address(bits: u128) -> Self {
+        Self::from(bits as u32)
+    }
+
+    fn bounds(range: IpNet) -> Result<(u128, u128, u128), DnsError> {
+        let IpNet::V4(network) = range else {
+            return Err(DnsError::Unsupported(
+                "fake-IP range must be an IPv4 network".to_string(),
+            ));
+        };
+        // Keep the existing IPv4 cursor and the /31 and /32 pool semantics.
+        let prefix = network.prefix_len();
+        let size = 1u128 << (32 - prefix);
+        let (first, last) = if prefix <= 30 {
+            (1, size - 2)
+        } else {
+            (0, size - 1)
+        };
+        Ok((network.network().bits(), first, last))
+    }
+}
+
+impl PoolAddress for Ipv6Addr {
+    fn bits(self) -> u128 {
+        u128::from(self)
+    }
+
+    fn address(bits: u128) -> Self {
+        Self::from(bits)
+    }
+
+    fn bounds(range: IpNet) -> Result<(u128, u128, u128), DnsError> {
+        let IpNet::V6(network) = range else {
+            return Err(DnsError::Config(
+                "fake-IP range6 must be an IPv6 network".into(),
+            ));
+        };
+        let base = network.network();
+        if network.prefix_len() > 125
+            || base.is_unspecified()
+            || base.is_loopback()
+            || base.is_multicast()
+            || base.is_unicast_link_local()
+            || base.to_ipv4_mapped().is_some()
+            || network.contains(&Ipv4Addr::UNSPECIFIED.to_ipv6_mapped())
+            || network.contains(&Ipv6Addr::from(0xfe80u128 << 112))
+            || network.contains(&Ipv6Addr::from(0xff00u128 << 112))
+        {
+            return Err(DnsError::Config("fake-IP range6 must be an unmapped unicast IPv6 pool with a prefix length at most 125".into()));
+        }
+        // Mihomo reserves the first four addresses and the final address.
+        Ok((base.bits(), 4, (u128::MAX >> network.prefix_len()) - 1))
+    }
+}
+
 #[derive(Clone)]
 struct ReverseEntry {
     domain: Arc<str>,
@@ -33,37 +102,45 @@ struct ReverseEntry {
     sequence: u64,
 }
 
-type ReversePage = HashMap<Ipv4Addr, ReverseEntry>;
+type ReversePage<A> = HashMap<A, ReverseEntry>;
 
 /// Retired resolvers need the exact bindings and deadlines they saw at handoff.
 /// Share the directory and split only the affected 64-address page on a write.
-#[derive(Clone, Default)]
-struct ReverseIndex {
-    pages: Arc<HashMap<u32, Arc<ReversePage>>>,
+#[derive(Clone)]
+struct ReverseIndex<A> {
+    pages: Arc<HashMap<u128, Arc<ReversePage<A>>>>,
 }
 
-impl ReverseIndex {
-    fn page(address: Ipv4Addr) -> u32 {
-        u32::from(address) >> 6
+impl<A> Default for ReverseIndex<A> {
+    fn default() -> Self {
+        Self {
+            pages: Arc::default(),
+        }
+    }
+}
+
+impl<A: PoolAddress> ReverseIndex<A> {
+    fn page(address: A) -> u128 {
+        address.bits() >> 6
     }
 
-    fn get(&self, address: Ipv4Addr) -> Option<&ReverseEntry> {
+    fn get(&self, address: A) -> Option<&ReverseEntry> {
         self.pages.get(&Self::page(address))?.get(&address)
     }
 
-    fn get_mut(&mut self, address: Ipv4Addr) -> Option<&mut ReverseEntry> {
+    fn get_mut(&mut self, address: A) -> Option<&mut ReverseEntry> {
         let page = Arc::make_mut(&mut self.pages).get_mut(&Self::page(address))?;
         Arc::make_mut(page).get_mut(&address)
     }
 
-    fn insert(&mut self, address: Ipv4Addr, entry: ReverseEntry) {
+    fn insert(&mut self, address: A, entry: ReverseEntry) {
         let page = Arc::make_mut(&mut self.pages)
             .entry(Self::page(address))
             .or_default();
         Arc::make_mut(page).insert(address, entry);
     }
 
-    fn remove(&mut self, address: Ipv4Addr) -> Option<ReverseEntry> {
+    fn remove(&mut self, address: A) -> Option<ReverseEntry> {
         let pages = Arc::make_mut(&mut self.pages);
         let key = Self::page(address);
         let page = Arc::make_mut(pages.get_mut(&key)?);
@@ -74,23 +151,23 @@ impl ReverseIndex {
         removed
     }
 
-    fn iter(&self) -> impl Iterator<Item = (&Ipv4Addr, &ReverseEntry)> {
+    fn iter(&self) -> impl Iterator<Item = (&A, &ReverseEntry)> {
         self.pages.values().flat_map(|page| page.iter())
     }
 }
 
 #[derive(Clone)]
-struct FlushedAddresses {
+struct FlushedAddresses<A> {
     reuse_after: Instant,
     // None reserves the whole pool if overlapping flushes exceed max_entries.
-    addresses: Option<Arc<HashSet<Ipv4Addr>>>,
+    addresses: Option<Arc<HashSet<A>>>,
 }
 
-impl FlushedAddresses {
+impl<A: PoolAddress> FlushedAddresses<A> {
     fn reserve(
         reservations: &mut Option<Self>,
         max_entries: usize,
-        address: Ipv4Addr,
+        address: A,
         now: Instant,
         until: Instant,
     ) {
@@ -117,48 +194,38 @@ impl FlushedAddresses {
     }
 }
 
+#[cfg(test)]
+type FakeIpAllocator = Pool<Ipv4Addr>;
+
 /// Bounded fake-IP allocator with a stable domain -> address mapping and a
 /// TTL-bounded reverse mapping.
-pub struct FakeIpAllocator {
+pub(crate) struct Pool<A> {
     range: IpNet,
-    network: u32,
-    first_offset: u64,
-    last_offset: u64,
-    next_offset: u64,
+    network: u128,
+    first_offset: u128,
+    last_offset: u128,
+    next_offset: u128,
     max_entries: usize,
     mapping_ttl: Duration,
     answer_ttl: Duration,
     next_sequence: u64,
     pub(crate) revision: u64,
     retired: bool,
-    forward: HashMap<Arc<str>, Ipv4Addr>,
-    reverse: ReverseIndex,
-    flushed: Option<FlushedAddresses>,
+    forward: HashMap<Arc<str>, A>,
+    reverse: ReverseIndex<A>,
+    flushed: Option<FlushedAddresses<A>>,
 }
 
-impl FakeIpAllocator {
+impl<A: PoolAddress> Pool<A> {
     pub fn new(range: IpNet, max_entries: usize, mapping_ttl_secs: u64) -> Result<Self, DnsError> {
-        let IpNet::V4(network) = range else {
-            return Err(DnsError::Unsupported(
-                "fake-IP range must be an IPv4 network".to_string(),
-            ));
-        };
-        let prefix = network.prefix_len();
-        let size = 1u64 << (32 - prefix);
-        // Avoid the network and broadcast addresses for normal subnets so the
-        // first allocated address matches mihomo's 198.18.0.1 default.
-        let (first_offset, last_offset) = if prefix <= 30 {
-            (1, size - 2)
-        } else {
-            (0, size - 1)
-        };
+        let (network, first_offset, last_offset) = A::bounds(range)?;
         let capacity = last_offset - first_offset + 1;
-        let max_entries = max_entries.clamp(1, MAX_ENTRIES_LIMIT) as u64;
+        let max_entries = max_entries.clamp(1, MAX_ENTRIES_LIMIT) as u128;
         let max_entries = max_entries.min(capacity) as usize;
 
         Ok(Self {
             range,
-            network: u32::from(network.network()),
+            network,
             first_offset,
             last_offset,
             next_offset: first_offset,
@@ -195,6 +262,7 @@ impl FakeIpAllocator {
         self.range.trunc()
     }
 
+    #[cfg(test)]
     pub fn contains(&self, address: IpAddr) -> bool {
         self.range.contains(&address)
     }
@@ -219,15 +287,15 @@ impl FakeIpAllocator {
     }
 
     /// Return the stable fake address for `domain`, allocating one if needed.
-    pub fn allocate(&mut self, domain: &str) -> Result<Ipv4Addr, DnsError> {
+    pub fn allocate(&mut self, domain: &str) -> Result<A, DnsError> {
         self.allocate_at(domain, Instant::now())
     }
 
-    pub fn domain_for_ip(&self, address: Ipv4Addr) -> Option<String> {
+    pub fn domain_for_ip(&self, address: A) -> Option<String> {
         self.domain_for_ip_at(address, Instant::now())
     }
 
-    pub(crate) fn allocate_at(&mut self, domain: &str, now: Instant) -> Result<Ipv4Addr, DnsError> {
+    pub(crate) fn allocate_at(&mut self, domain: &str, now: Instant) -> Result<A, DnsError> {
         if self.retired {
             return Err(DnsError::Resolve(
                 "fake-IP resolver has been replaced".into(),
@@ -274,17 +342,20 @@ impl FakeIpAllocator {
                 return Err(exhausted());
             }
         }
-        if reusable.is_none() && (reserved_count + self.forward.len()) as u64 >= capacity {
+        let occupied = reserved_count + self.forward.len();
+        if reusable.is_none() && occupied as u128 >= capacity {
             return Err(exhausted());
         }
-        for _ in 0..capacity {
+        // At most `occupied` distinct addresses can block the cursor, even
+        // when the network is a sparse IPv6 /64 or larger.
+        for _ in 0..=occupied {
             let offset = self.next_offset;
             self.next_offset = if offset >= self.last_offset {
                 self.first_offset
             } else {
                 offset + 1
             };
-            let address = Ipv4Addr::from(self.network.wrapping_add(offset as u32));
+            let address = A::address(self.network + offset);
             if (reusable == Some(address) || self.reverse.get(address).is_none())
                 && reserved.is_none_or(|ips| !ips.contains(&address))
             {
@@ -306,12 +377,12 @@ impl FakeIpAllocator {
     }
 
     #[cfg(test)]
-    pub(crate) fn lookup_at(&mut self, domain: &str, now: Instant) -> Option<Ipv4Addr> {
+    pub(crate) fn lookup_at(&mut self, domain: &str, now: Instant) -> Option<A> {
         let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
         self.refresh(&domain, now)
     }
 
-    fn refresh(&mut self, domain: &str, now: Instant) -> Option<Ipv4Addr> {
+    fn refresh(&mut self, domain: &str, now: Instant) -> Option<A> {
         let address = *self.forward.get(domain)?;
         let entry = self.reverse.get_mut(address)?;
         if entry.expires <= now {
@@ -324,7 +395,7 @@ impl FakeIpAllocator {
         Some(address)
     }
 
-    pub(crate) fn domain_for_ip_at(&self, address: Ipv4Addr, now: Instant) -> Option<String> {
+    pub(crate) fn domain_for_ip_at(&self, address: A, now: Instant) -> Option<String> {
         let entry = self.reverse.get(address)?;
         if entry.expires <= now {
             return None;
@@ -347,7 +418,7 @@ impl FakeIpAllocator {
     fn insert(
         &mut self,
         domain: String,
-        address: Ipv4Addr,
+        address: A,
         last_used: Instant,
         expires: Instant,
         answer_until: Instant,
@@ -367,7 +438,7 @@ impl FakeIpAllocator {
         );
     }
 
-    fn remove(&mut self, address: Ipv4Addr, now: Instant) {
+    fn remove(&mut self, address: A, now: Instant) {
         if let Some(entry) = self.reverse.remove(address) {
             self.forward.remove(&entry.domain);
             FlushedAddresses::reserve(

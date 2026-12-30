@@ -433,6 +433,8 @@ struct MihomoDns {
     enhanced_mode: Option<String>,
     #[serde(default)]
     fake_ip_range: Option<String>,
+    #[serde(default, alias = "fake_ip_range6", deserialize_with = "crate::present")]
+    fake_ip_range6: Option<String>,
     #[serde(default, deserialize_with = "deserialize_dns_string")]
     fake_ip_filter_mode: Option<String>,
     #[serde(default, deserialize_with = "deserialize_dns_list")]
@@ -804,7 +806,9 @@ impl MihomoConfig {
         yaml.respect_rules = dns.respect_rules.unwrap_or(yaml.respect_rules);
         yaml.listen = dns.listen.or(yaml.listen.take());
         yaml.enhanced_mode = dns.mode.or(yaml.enhanced_mode.take());
+        yaml.ipv6 = dns.ipv6.or(yaml.ipv6);
         yaml.fake_ip_range = dns.fake_ip_range.or(yaml.fake_ip_range.take());
+        yaml.fake_ip_range6 = dns.fake_ip_range6.or(yaml.fake_ip_range6.take());
         yaml.fake_ip_filter_mode = dns.fake_ip_filter_mode.or(yaml.fake_ip_filter_mode.take());
         if let Some(filter) = dns.fake_ip_filter {
             yaml.fake_ip_filter = filter;
@@ -1172,6 +1176,14 @@ pub(crate) fn parse_with_files(
     }
     files.inputs.get_mut().top_level_proxies = top_level_proxies;
     let mut dns = convert_dns(raw.dns, raw.hosts, yaml_dns, &mut warnings)?;
+    if dns.mode == DnsMode::FakeIp && dns.fake_ip_range6.is_some() && raw.ipv6 == Some(false) {
+        if dns.fake_ip_disable_v4 {
+            return Err(ConfigError::Invalid(
+                "IPv6-only fake-IP requires global IPv6".into(),
+            ));
+        }
+        dns.ipv6 = false;
+    }
     dns.validate_strict()?;
     files.set_download_policy(
         tun.as_ref().is_some_and(|tun| tun.enable)
@@ -4467,21 +4479,11 @@ fn convert_dns(
         }
         None => DnsMode::default(),
     };
-    let fake_ip_range = dns
-        .fake_ip_range
-        .as_deref()
-        .map(|value| {
-            let network = value.parse::<IpNet>().map_err(|error| {
-                ConfigError::Invalid(format!("invalid fake-IP range `{value}`: {error}"))
-            })?;
-            if matches!(network, IpNet::V6(_)) {
-                return Err(ConfigError::Invalid(format!(
-                    "fake-IP range `{value}` must be IPv4"
-                )));
-            }
-            Ok(network)
-        })
-        .transpose()?;
+    let (fake_ip_range, fake_ip_range6) = native::fake_ip_ranges(
+        dns.fake_ip_range.as_deref(),
+        dns.fake_ip_range6.as_deref(),
+        mode,
+    )?;
     let fake_ip_filter_mode = parse_fake_ip_filter_mode(
         dns.fake_ip_filter_mode.as_deref(),
         "dns.fake-ip-filter-mode",
@@ -4532,6 +4534,9 @@ fn convert_dns(
         fallback,
         fallback_filter,
         fake_ip_range,
+        fake_ip_disable_v4: dns.fake_ip_range.as_deref() == Some(""),
+        fake_ip_range6,
+        fake_ip_check_ipv6: yaml_dns && fake_ip_range6.is_some(),
         fake_ip_filter_mode,
         fake_ip_filter: dns.fake_ip_filter,
         hosts: hosts.addresses,

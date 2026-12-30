@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -32,7 +32,7 @@ use crate::domain_map::DomainMap;
 use crate::doq;
 use crate::doq_relay::Relay;
 use crate::error::DnsError;
-use crate::fake_ip::{DEFAULT_FAKE_IP_RANGE, FakeIpAllocator, FakeIpFilterMode, FakeIpSnapshot};
+use crate::fake_ip::{DEFAULT_FAKE_IP_RANGE, FakeIpFilterMode, FakeIpPools, FakeIpSnapshot};
 use crate::hosts::{HostMatch, HostsTable, ResolverHosts};
 use crate::policy::{DomainSet, PolicySet};
 use crate::upstream::{Nameserver, NameserverKind, NameserverSet, scan_fragment};
@@ -164,9 +164,15 @@ pub struct ResolverOptions {
     /// Compiled provider matchers keyed by exact `rule-set:` name.
     pub rule_sets: HashMap<String, Arc<DomainMatcher>>,
     pub fake_ip_range: Option<IpNet>,
+    /// An explicitly empty IPv4 range opts into IPv6-only synthesis.
+    pub fake_ip_disable_v4: bool,
+    /// Optional synthetic IPv6 network. Omission retains IPv4-only behavior.
+    pub fake_ip_range6: Option<IpNet>,
+    /// Mihomo profiles require a usable assigned IPv6 address at build time.
+    pub fake_ip_check_ipv6: bool,
     pub fake_ip_filter_mode: FakeIpFilterMode,
     pub fake_ip_filter: Vec<String>,
-    /// TTL for synthesized fake A answers, clamped to 1..=60 seconds.
+    /// TTL for synthesized A and AAAA answers, clamped to 1..=60 seconds.
     pub fake_ip_answer_ttl: u32,
     /// Lifetime of a domain -> fake IP mapping, clamped to 1..=86400 seconds.
     pub fake_ip_mapping_ttl: u64,
@@ -248,6 +254,9 @@ impl Default for ResolverOptions {
             geosites: HashMap::new(),
             rule_sets: HashMap::new(),
             fake_ip_range: None,
+            fake_ip_disable_v4: false,
+            fake_ip_range6: None,
+            fake_ip_check_ipv6: false,
             fake_ip_filter_mode: FakeIpFilterMode::Blacklist,
             fake_ip_filter: Vec::new(),
             fake_ip_answer_ttl: 1,
@@ -277,18 +286,47 @@ impl Default for ResolverOptions {
 pub type Options = ResolverOptions;
 
 struct FakeIpState {
-    allocator: Arc<Mutex<FakeIpAllocator>>,
+    ranges: [Option<IpNet>; 2],
+    range6_configured: bool,
+    missing_interface: bool,
+    capture_pending: AtomicBool,
     filter: DomainSet,
     filter_mode: FakeIpFilterMode,
     answer_ttl: u32,
 }
 
-impl FakeIpState {
-    fn lock_allocator(&self) -> Result<MutexGuard<'_, FakeIpAllocator>, DnsError> {
-        self.allocator
-            .lock()
-            .map_err(|_| DnsError::Resolve("fake-IP allocator lock is poisoned".to_string()))
+struct FakeIpStorage {
+    pools: Mutex<FakeIpPools>,
+    // Published once at restoration or handoff. Ordinary destinations never
+    // need the allocator lock to check retired address space.
+    retired: OnceLock<Vec<(IpNet, Instant)>>,
+}
+
+fn fake_ipv6_available(options: &ResolverOptions) -> bool {
+    if options.fake_ip_range6.is_none() {
+        return false;
     }
+    #[cfg(target_os = "linux")]
+    if options.fake_ip_check_ipv6 {
+        // Check the daemon's network namespace once per generation. A ULA on
+        // loopback qualifies, but ::1 and link-local addresses alone do not.
+        return nix::ifaddrs::getifaddrs().is_ok_and(|mut interfaces| {
+            interfaces.any(|entry| {
+                let Some(address) = entry.address else {
+                    return false;
+                };
+                address.as_sockaddr_in6().is_some_and(|socket| {
+                    let ip = socket.ip();
+                    !ip.is_unspecified()
+                        && !ip.is_loopback()
+                        && !ip.is_unicast_link_local()
+                        && !ip.is_multicast()
+                        && ip.to_ipv4_mapped().is_none()
+                })
+            })
+        });
+    }
+    true
 }
 
 #[derive(Debug, Default)]
@@ -456,6 +494,8 @@ pub struct Resolver {
     policy: PolicySet,
     terminal_policy: bool,
     fake: Option<FakeIpState>,
+    // A generation without active pools still carries pending reuse deadlines.
+    fake_pools: Arc<FakeIpStorage>,
     cache: ResponseCache,
     proxy_cache: ProxyCache,
     domain_map: Arc<DomainMap>,
@@ -554,30 +594,34 @@ impl Resolver {
 
         let hosts = load_hosts(&options, &mut warnings)?;
 
+        let mut pools = FakeIpPools::default();
         let fake = match options.mode {
             DnsMode::Normal => None,
             DnsMode::FakeIp => {
                 let range = match options.fake_ip_range {
-                    Some(range) => range,
-                    None => DEFAULT_FAKE_IP_RANGE.parse::<IpNet>().map_err(|error| {
+                    _ if options.fake_ip_disable_v4 => None,
+                    Some(range) => Some(range),
+                    None => Some(DEFAULT_FAKE_IP_RANGE.parse::<IpNet>().map_err(|error| {
                         DnsError::Config(format!(
                             "invalid built-in fake-IP range `{DEFAULT_FAKE_IP_RANGE}`: {error}"
                         ))
-                    })?,
+                    })?),
                 };
                 let answer_ttl = options.fake_ip_answer_ttl.clamp(1, 60);
-                let allocator = FakeIpAllocator::new(
+                let ipv6_available = fake_ipv6_available(&options);
+                if range.is_none() && !options.ipv6 && !options.fake_ip_check_ipv6 {
+                    return Err(DnsError::Config(
+                        "IPv6-only fake-IP requires dns.ipv6".into(),
+                    ));
+                }
+                pools = FakeIpPools::new(
                     range,
+                    options.fake_ip_range6,
+                    options.ipv6 && ipv6_available,
                     options.max_fake_ip_entries,
                     options.fake_ip_mapping_ttl,
-                )?
-                .with_answer_ttl(Duration::from_secs(answer_ttl.into()));
-                let allocator = match previous.and_then(|resolver| resolver.fake.as_ref()) {
-                    Some(old) if old.lock_allocator()?.same_settings(&allocator) => {
-                        Arc::clone(&old.allocator)
-                    }
-                    _ => Arc::new(Mutex::new(allocator)),
-                };
+                    Duration::from_secs(answer_ttl.into()),
+                )?;
                 let mut filter = DomainSet::builder();
                 for (name, matcher) in &options.rule_sets {
                     filter.define_rule_set(name, Arc::clone(matcher));
@@ -594,7 +638,10 @@ impl Resolver {
                 let filter = filter.build()?;
                 warnings.extend(filter.warnings().iter().cloned());
                 Some(FakeIpState {
-                    allocator,
+                    ranges: pools.ranges(),
+                    range6_configured: options.fake_ip_range6.is_some(),
+                    missing_interface: range.is_none() && !ipv6_available,
+                    capture_pending: AtomicBool::new(false),
                     filter,
                     filter_mode: options.fake_ip_filter_mode,
                     answer_ttl,
@@ -602,6 +649,13 @@ impl Resolver {
             }
         };
 
+        let fake_pools = match previous {
+            Some(old) if old.lock_allocator()?.same_settings(&pools) => Arc::clone(&old.fake_pools),
+            _ => Arc::new(FakeIpStorage {
+                pools: Mutex::new(pools),
+                retired: OnceLock::new(),
+            }),
+        };
         let base_tls = options.tls_config.unwrap_or_else(default_tls_config);
         let tls_dot = with_alpn(&base_tls, b"dot");
         let tls_doh = with_alpn(&base_tls, b"http/1.1");
@@ -629,6 +683,7 @@ impl Resolver {
             policy,
             terminal_policy: false,
             fake,
+            fake_pools,
             cache: ResponseCache::new(options.cache_size, options.cache_algorithm),
             proxy_cache: ProxyCache::new(options.cache_size),
             domain_map: options.domain_map,
@@ -1212,31 +1267,41 @@ impl Resolver {
         Err(last_error.unwrap_or_else(|| DnsError::NoAddresses(host.to_owned())))
     }
 
+    fn lock_allocator(&self) -> Result<MutexGuard<'_, FakeIpPools>, DnsError> {
+        self.fake_pools
+            .pools
+            .lock()
+            .map_err(|_| DnsError::Resolve("fake-IP allocator lock is poisoned".to_string()))
+    }
+
     /// Copy live assignments only when the allocator changed since the last checkpoint.
     pub fn fake_ip_snapshot(
         &self,
         previous: Option<u64>,
     ) -> Result<Option<(u64, FakeIpSnapshot)>, DnsError> {
-        let Some(fake) = &self.fake else {
+        if self.fake.is_none() {
             return Ok(None);
-        };
-        let allocator = fake.lock_allocator()?;
-        if previous == Some(allocator.revision) {
+        }
+        let allocator = self.lock_allocator()?;
+        let revision = allocator.revision();
+        if previous == Some(revision) {
             return Ok(None);
         }
         let snapshot = allocator.snapshot(Instant::now(), FakeIpSnapshot::wall_clock_ms()?);
-        Ok(Some((allocator.revision, snapshot)))
+        Ok(Some((revision, snapshot)))
     }
 
     /// Restore into a new resolver before publication, using its own filter and hosts policy.
     pub fn restore_fake_ip(&self, snapshot: FakeIpSnapshot) -> Result<(), DnsError> {
-        if let Some(fake) = &self.fake {
-            fake.lock_allocator()?.restore(
+        if self.fake.is_some() {
+            let mut pools = self.lock_allocator()?;
+            pools.restore(
                 snapshot,
                 Instant::now(),
                 FakeIpSnapshot::wall_clock_ms()?,
                 |name| self.restorable_domain(name),
             )?;
+            self.fake_pools.retired.get_or_init(|| pools.held.clone());
         }
         Ok(())
     }
@@ -1245,83 +1310,141 @@ impl Resolver {
         self.fake_eligible(name) && self.hosts.lookup(name).is_none()
     }
 
+    /// Prepare kernel exclusions without retiring the predecessor. A final
+    /// query can still allocate until publication, so include its entire old
+    /// network here. Userspace uses the exact deadlines sampled at handoff.
+    pub fn fake_ip_capture_ranges(&self, previous: Option<&Self>) -> Result<Vec<IpNet>, DnsError> {
+        let now = Instant::now();
+        let old = previous.unwrap_or(self);
+        let active = self.fake_ip_ranges();
+        let mut ranges: Vec<_> = old.retired_fake_ip_ranges(now).collect();
+        let prior = old.fake_ip_ranges();
+        if active[1].is_some() || prior[1].is_some() || !ranges.is_empty() {
+            for net in prior.into_iter().flatten() {
+                if !active.contains(&Some(net)) && !ranges.contains(&net) {
+                    ranges.push(net);
+                }
+            }
+        }
+        crate::fake_ip::check_range_limit(ranges.len())?;
+        for net in active.into_iter().flatten() {
+            if !ranges.contains(&net) {
+                ranges.push(net);
+            }
+        }
+        Ok(ranges)
+    }
+
+    fn retired_fake_ip_ranges(&self, now: Instant) -> impl Iterator<Item = IpNet> + '_ {
+        self.fake_pools
+            .retired
+            .get()
+            .into_iter()
+            .flatten()
+            .filter_map(move |&(net, until)| (until > now).then_some(net))
+    }
+
+    /// Original deadlines for installing expiring Linux capture exceptions.
+    pub fn retired_fake_ip_deadlines(&self) -> &[(IpNet, Instant)] {
+        self.fake_pools.retired.get().map_or(&[], Vec::as_slice)
+    }
+
+    /// A bound listener must wait until transparent routing owns its prefixes.
+    pub fn set_fake_ip_capture_pending(&self, pending: bool) {
+        if let Some(fake) = &self.fake {
+            fake.capture_pending.store(pending, Ordering::Release);
+        }
+    }
+
     /// Commit a full reload into this unpublished resolver after all fallible publication steps.
     pub fn inherit_fake_ip(&self, previous: &Self) {
-        let Some(old) = &previous.fake else { return };
-        if self
-            .fake
-            .as_ref()
-            .is_some_and(|new| Arc::ptr_eq(&old.allocator, &new.allocator))
-        {
+        if Arc::ptr_eq(&previous.fake_pools, &self.fake_pools) {
             return;
         }
-        let mut allocator = old
-            .allocator
+        let mut allocator = previous
+            .fake_pools
+            .pools
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut next = self.fake.as_ref().map(|new| {
-            new.allocator
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        });
-        allocator.handoff(next.as_deref_mut(), Instant::now(), |name| {
+        let mut next = self
+            .fake_pools
+            .pools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Err(error) = allocator.handoff(&mut next, Instant::now(), |name| {
             self.restorable_domain(name)
-        });
+        }) {
+            // The engine preflights the limit before publication. A standalone
+            // caller that skipped staging cannot retire this live allocator.
+            tracing::warn!(%error, "Fake-IP handoff rejected");
+            return;
+        }
+        self.fake_pools.retired.get_or_init(|| next.held.clone());
     }
 
     /// Invalidate both directions of the fake-IP mapping for this resolver.
     pub fn flush_fake_ip(&self) -> Result<(), DnsError> {
-        if let Some(fake) = &self.fake {
-            fake.lock_allocator()?.flush(Instant::now());
+        if self.fake.is_some() {
+            self.lock_allocator()?.flush(Instant::now());
         }
         Ok(())
     }
 
     pub fn fake_ip_for(&self, domain: &str) -> Option<IpAddr> {
-        self.try_fake_ip_for(domain).ok().flatten().map(IpAddr::V4)
+        self.try_fake_ip_for(domain).ok().flatten()
     }
 
-    fn try_fake_ip_for(&self, domain: &str) -> Result<Option<Ipv4Addr>, DnsError> {
-        let Some(fake) = &self.fake else {
-            return Ok(None);
-        };
+    fn try_fake_ip_for(&self, domain: &str) -> Result<Option<IpAddr>, DnsError> {
         if domain.is_empty() || !self.fake_eligible(domain) {
             return Ok(None);
         }
-        fake.lock_allocator()?.allocate(domain).map(Some)
+        self.lock_allocator()?.allocate(domain, false)
     }
 
     pub fn domain_for_ip(&self, address: IpAddr) -> Option<String> {
-        let IpAddr::V4(address) = address else {
-            return None;
-        };
-        self.fake
-            .as_ref()?
-            .allocator
-            .lock()
-            .ok()?
-            .domain_for_ip(address)
+        self.fake.as_ref()?;
+        self.fake_pools.pools.lock().ok()?.domain_for_ip(address)
     }
 
-    /// Effective network that VPN routes must capture when fake-IP is active.
+    /// The original IPv4-only API for existing consumers.
     pub fn fake_ip_range(&self) -> Result<Option<IpNet>, DnsError> {
-        self.fake
-            .as_ref()
-            .map(|fake| fake.lock_allocator().map(|pool| pool.network()))
-            .transpose()
+        Ok(self.fake_ip_ranges()[0])
     }
 
-    /// Whether `address` lies in the configured fake-IP range.
-    pub fn is_fake_ip(&self, address: IpAddr) -> bool {
-        self.fake
+    /// Complete active networks in IPv4, IPv6 order, fixed for this generation.
+    pub fn fake_ip_ranges(&self) -> [Option<IpNet>; 2] {
+        self.fake.as_ref().map_or([None, None], |fake| fake.ranges)
+    }
+
+    /// Check the live namespace before startup or publication. Offline config
+    /// validation must not depend on addresses assigned to the current host.
+    pub fn validate_live_fake_ip(&self) -> Result<(), DnsError> {
+        if self
+            .fake
             .as_ref()
-            .and_then(|fake| {
-                fake.allocator
-                    .lock()
-                    .ok()
-                    .map(|allocator| allocator.contains(address))
-            })
-            .unwrap_or(false)
+            .is_some_and(|fake| fake.missing_interface)
+        {
+            return Err(DnsError::Config(
+                "IPv6-only fake-IP requires an assigned IPv6 unicast address".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Membership stays fail-closed independently of the mutable reverse index.
+    pub fn is_fake_ip(&self, address: IpAddr) -> bool {
+        let address = address.to_canonical();
+        self.fake.as_ref().is_some_and(|fake| {
+            fake.ranges[usize::from(address.is_ipv6())]
+                .is_some_and(|range| range.contains(&address))
+        }) || self
+            .fake_pools
+            .retired
+            .get()
+            .is_some_and(|held| !held.is_empty())
+            && self
+                .retired_fake_ip_ranges(Instant::now())
+                .any(|range| range.contains(&address))
     }
 
     /// Cache only addresses that are not in the configured fake-IP range.
@@ -1329,15 +1452,7 @@ impl Resolver {
     /// allocator's IPv4 range check would otherwise miss. This changes only
     /// whether an answer is cached, never the answer returned to the caller.
     fn cache_addresses_are_real(&self, addresses: &[IpAddr]) -> bool {
-        let Some(fake) = &self.fake else {
-            return true;
-        };
-        match fake.allocator.lock() {
-            Ok(allocator) => addresses
-                .iter()
-                .all(|address| !allocator.contains(address.to_canonical())),
-            Err(_) => false,
-        }
+        addresses.iter().all(|&address| !self.is_fake_ip(address))
     }
 
     fn fake_eligible(&self, domain: &str) -> bool {
@@ -1388,30 +1503,41 @@ impl Resolver {
 
     fn fake_response(&self, request: &Message, name: &str) -> Option<Message> {
         let query = request.queries.first()?;
+        let fake = self.fake.as_ref()?;
+        // An explicit DNS family switch suppresses even filtered wire lookups.
+        // A missing local interface suppresses only synthetic addresses.
+        if fake.range6_configured && !self.ipv6 && query.query_type == RecordType::AAAA {
+            return Some(synth_response(request, None));
+        }
+        if name.is_empty() || !self.fake_eligible(name) {
+            return None;
+        }
         match query.query_type {
-            RecordType::A => {
-                let address = match self.try_fake_ip_for(name) {
-                    Ok(address) => address?,
+            RecordType::A | RecordType::AAAA => {
+                if fake.capture_pending.load(Ordering::Acquire) {
+                    let mut response = synth_response(request, None);
+                    response.metadata.response_code = ResponseCode::ServFail;
+                    return Some(response);
+                }
+                let ipv6 = query.query_type == RecordType::AAAA;
+                let data = match self
+                    .lock_allocator()
+                    .and_then(|mut pools| pools.allocate(name, ipv6))
+                {
+                    Ok(Some(IpAddr::V4(address))) => RData::A(A(address)),
+                    Ok(Some(IpAddr::V6(address))) => RData::AAAA(AAAA(address)),
+                    Ok(None) => return Some(synth_response(request, None)),
                     Err(_) => {
                         let mut response = synth_response(request, None);
                         response.metadata.response_code = ResponseCode::ServFail;
                         return Some(response);
                     }
                 };
-                let record = Record::from_rdata(
-                    query.name().clone(),
-                    self.fake_answer_ttl(),
-                    RData::A(A(address)),
-                );
+                let record = Record::from_rdata(query.name().clone(), self.fake_answer_ttl(), data);
                 Some(synth_response(request, Some(record)))
             }
-            // Fake-IP mode returns an empty NOERROR answer for AAAA so clients
-            // fall back to the synthesized A record. HTTPS/SVCB carry ipv4hint
-            // and ipv6hint addresses, so forwarding them would leak real
-            // addresses outside the fake map; suppress them too (mihomo parity).
-            RecordType::AAAA | RecordType::HTTPS | RecordType::SVCB if self.fake_eligible(name) => {
-                Some(synth_response(request, None))
-            }
+            // Never expose real ipv4hint or ipv6hint addresses for synthetic names.
+            RecordType::HTTPS | RecordType::SVCB => Some(synth_response(request, None)),
             _ => None,
         }
     }
@@ -1441,6 +1567,14 @@ impl Resolver {
                 Some(HostMatch::Addresses(addresses)) => {
                     if let Some(response) = self.hosts_response(request, &name, addresses) {
                         return Ok(QueryAnswer::local(response));
+                    }
+                    // A configured hosts entry is authoritative across both
+                    // families. Do not invent the missing family or leak it.
+                    if allow_fake
+                        && single_in
+                        && self.fake.as_ref().is_some_and(|f| f.range6_configured)
+                    {
+                        return Ok(QueryAnswer::local(synth_response(request, None)));
                     }
                 }
                 Some(HostMatch::Alias(target)) if single_in => {

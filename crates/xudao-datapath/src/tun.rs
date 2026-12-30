@@ -198,6 +198,24 @@ impl HybridServer {
         self.tasks.tcp.is_some()
     }
 
+    /// Synchronize synthetic destination capture with the resolver generation.
+    pub fn set_fake_ip_ranges(
+        &mut self,
+        active: &[IpNet],
+        retired: &[(IpNet, Instant)],
+    ) -> Result<(), DataPathError> {
+        if let Some(kernel) = &mut self.kernel {
+            return kernel.set_fake_ip_ranges(active, retired);
+        }
+        let now = Instant::now();
+        if active.is_empty() && retired.iter().all(|(_, until)| *until <= now) {
+            return Ok(());
+        }
+        Err(DataPathError::NftCapture(
+            "Fake-IP ranges require an active capture guard",
+        ))
+    }
+
     /// Blocking check of installed rules, policy routing and socket delivery.
     pub fn check_capture(&self) -> Result<(), DataPathError> {
         if let Some(kernel) = &self.kernel {
