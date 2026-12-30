@@ -93,6 +93,7 @@ impl Listener {
         }
         // The kernel sends the SYN-ACK before userspace can mark an accepted stream.
         socket.set_mark(OUTBOUND_MARK)?;
+        super::syn::save(&socket);
         socket.bind(&bind.into())?;
         socket.listen(1024)?;
         let socket = TcpListener::from_std(socket.into())?;

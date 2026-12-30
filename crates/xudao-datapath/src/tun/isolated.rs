@@ -15,7 +15,8 @@ use xudao_netstack::{
     FlowId, NetStack, PacketDisposition, SmoltcpNetStack, TcpFlow, TcpLimits, TcpStream,
 };
 use xudao_proxy::{
-    ConnectionMeta, InboundType, PeekableStream, Target, TargetHost, TcpAdmission, TrafficHandler,
+    ConnectionMeta, InboundType, IngressMetadata, PeekableStream, Target, TargetHost, TcpAdmission,
+    TrafficHandler,
 };
 
 use super::{DEFAULT_MTU, MAX_IP_PACKET, UdpRelay, WriterReplies, parse_udp};
@@ -167,11 +168,14 @@ impl TcpHandlers {
             client_remote: Some(dst),
             process: None,
         };
+        let ingress = IngressMetadata {
+            dscp: Some(flow.dscp()),
+            ..InboundType::Tun.into()
+        };
         self.tasks.spawn(async move {
             let _permit = permit;
             let stream = Box::new(PeekableTcp(flow.stream));
-            let service =
-                handler.handle_tcp_with_inbound_type(target, stream, meta, InboundType::Tun);
+            let service = handler.handle_tcp_with_ingress(target, stream, meta, ingress);
             let success = tokio::select! {
                 biased;
                 _ = flow.cancelled => false,
