@@ -563,6 +563,103 @@ impl GroupKind {
     }
 }
 
+/// Member selection policy for `load-balance` groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LoadBalanceStrategy {
+    /// Hash each flow onto a stable member and only that bucket changes when
+    /// the membership does; the mihomo YAML default.
+    ConsistentHashing,
+    /// Advance one shared cursor per selected flow; the native default.
+    #[default]
+    RoundRobin,
+    /// Pin a flow key to a member for a bounded, expiring window.
+    StickySessions,
+}
+
+impl LoadBalanceStrategy {
+    /// The reference names are case-sensitive, matching mihomo.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "consistent-hashing" => Some(Self::ConsistentHashing),
+            "round-robin" => Some(Self::RoundRobin),
+            "sticky-sessions" => Some(Self::StickySessions),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ConsistentHashing => "consistent-hashing",
+            Self::RoundRobin => "round-robin",
+            Self::StickySessions => "sticky-sessions",
+        }
+    }
+
+    pub fn hashes(self) -> bool {
+        self != Self::RoundRobin
+    }
+}
+
+/// Flow identity a hashing strategy pins on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LoadBalanceHashKey {
+    /// The destination site: the registrable domain, or the destination IP.
+    #[default]
+    Destination,
+    /// The authenticated inbound user. A flow without an identity keeps the
+    /// strategy's destination key instead of collapsing onto one member.
+    InUser,
+}
+
+impl LoadBalanceHashKey {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "" => Some(Self::Destination),
+            "in-user" => Some(Self::InUser),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Destination => "",
+            Self::InUser => "in-user",
+        }
+    }
+}
+
+/// Resolve the `strategy` and `hash-key` options of a load-balance group.
+///
+/// `default_strategy` lets each frontend keep its own default: mihomo YAML
+/// defaults to consistent hashing, while native TOML keeps round-robin.
+pub(crate) fn load_balance_options(
+    context: &str,
+    strategy: Option<&str>,
+    hash_key: Option<&str>,
+    default_strategy: LoadBalanceStrategy,
+) -> Result<(LoadBalanceStrategy, LoadBalanceHashKey), String> {
+    let strategy = match strategy {
+        // The reference accepts an explicit empty value as "unspecified".
+        Some("") => default_strategy,
+        Some(value) => LoadBalanceStrategy::parse(value)
+            .ok_or_else(|| format!("{context} uses unsupported load-balance strategy `{value}`"))?,
+        None => default_strategy,
+    };
+    let hash_key = match hash_key {
+        Some(value) => LoadBalanceHashKey::parse(value)
+            .ok_or_else(|| format!("{context} uses unsupported hash-key `{value}`"))?,
+        None => LoadBalanceHashKey::Destination,
+    };
+    // Round-robin hashes nothing, so a hash-key here asks for stickiness the
+    // strategy cannot provide. Reject it instead of ignoring the option.
+    if !strategy.hashes() && hash_key != LoadBalanceHashKey::Destination {
+        return Err(format!(
+            "{context} round-robin load balancing does not hash, so `hash-key` is invalid"
+        ));
+    }
+    Ok((strategy, hash_key))
+}
+
 /// Health checking as configured for a provider or a group.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HealthCheckConfig {
@@ -610,6 +707,10 @@ pub struct ProxyGroup {
     pub icon: Option<String>,
     /// Dashboard presentation flag. It never changes routing or membership.
     pub hidden: bool,
+    /// Member selection policy. Only `load-balance` groups use it.
+    pub strategy: LoadBalanceStrategy,
+    /// Flow identity the hashing strategies pin on.
+    pub hash_key: LoadBalanceHashKey,
 }
 
 impl ProxyGroup {
@@ -633,6 +734,8 @@ impl ProxyGroup {
             lazy: None,
             icon: None,
             hidden: false,
+            strategy: LoadBalanceStrategy::RoundRobin,
+            hash_key: LoadBalanceHashKey::Destination,
         }
     }
 

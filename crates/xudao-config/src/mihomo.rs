@@ -19,10 +19,10 @@ use crate::hysteria2::{Hysteria2PortHopping, Hysteria2Scalar};
 use crate::model::{
     ApiConfig, CacheAlgorithm, Config, DIRECT, DnsConfig, DnsMode, EBPF_MAX_RULES_DEFAULT,
     EbpfConfig, ExternalControllerCors, FindProcessMode, GroupKind, HealthCheckConfig,
-    HttpOutbound, Hysteria2Outbound, Inbound, InboundProtocols, LogLevel, Mode, Outbound,
-    ProfileInput, ProxyGroup, ProxyProvider, ProxyProviderKind, REJECT, ShadowsocksOutbound,
-    Socks5Outbound, StreamTransport, TrojanOutbound, TunConfig, VlessOutbound, VmessOutbound,
-    WsOptions,
+    HttpOutbound, Hysteria2Outbound, Inbound, InboundProtocols, LoadBalanceHashKey,
+    LoadBalanceStrategy, LogLevel, Mode, Outbound, ProfileInput, ProxyGroup, ProxyProvider,
+    ProxyProviderKind, REJECT, ShadowsocksOutbound, Socks5Outbound, StreamTransport,
+    TrojanOutbound, TunConfig, VlessOutbound, VmessOutbound, WsOptions,
 };
 use crate::native;
 use crate::provider_files::ProviderFiles;
@@ -207,6 +207,10 @@ pub(crate) struct MihomoGroup {
     hidden: bool,
     #[serde(default, alias = "disable_udp")]
     disable_udp: bool,
+    #[serde(default)]
+    strategy: Option<String>,
+    #[serde(default)]
+    hash_key: Option<String>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -4115,6 +4119,31 @@ fn expand_group(
         ))
     })?;
     let context = format!("proxy group `{name}`");
+    let (strategy, hash_key) = if kind == GroupKind::LoadBalance {
+        // mihomo defaults an unspecified strategy to consistent hashing.
+        crate::model::load_balance_options(
+            &context,
+            group.strategy.as_deref(),
+            group.hash_key.as_deref(),
+            LoadBalanceStrategy::ConsistentHashing,
+        )
+        .map_err(ConfigError::Unsupported)?
+    } else {
+        if group.strategy.is_some() {
+            warnings.push(format!(
+                "proxy group `{name}` strategy only applies to load-balance groups; ignored"
+            ));
+        }
+        if group.hash_key.is_some() {
+            warnings.push(format!(
+                "proxy group `{name}` hash-key only applies to load-balance groups; ignored"
+            ));
+        }
+        (
+            LoadBalanceStrategy::RoundRobin,
+            LoadBalanceHashKey::Destination,
+        )
+    };
     let filters = GroupFilters::new(group, &context)?;
     if group.include_all || group.include_all_providers {
         budget.begin_group(&name);
@@ -4216,6 +4245,8 @@ fn expand_group(
     parsed.icon = group.icon.clone();
     parsed.hidden = group.hidden;
     parsed.disable_udp = group.disable_udp;
+    parsed.strategy = strategy;
+    parsed.hash_key = hash_key;
     Ok(parsed)
 }
 
