@@ -526,14 +526,27 @@ impl EngineState {
         self.walk_udp_keyed(name, port, purpose, None, on_group)
     }
 
-    pub(super) fn walk_udp_keyed(
-        &self,
+    pub(super) fn walk_udp_keyed<'a>(
+        &'a self,
         name: &str,
         port: u16,
         purpose: RoutePurpose,
         keys: Option<balance::Keys>,
-        mut on_group: impl FnMut(&str),
-    ) -> Option<(&str, &ProxyOutbound, Option<Feedback<'_>>)> {
+        on_group: impl FnMut(&'a str),
+    ) -> Option<(&'a str, &'a ProxyOutbound, Option<Feedback<'a>>)> {
+        self.admit_route(keys, on_group, |observe| {
+            self.walk_udp_inner(name, port, purpose, keys, observe)
+        })
+    }
+
+    fn walk_udp_inner<'a>(
+        &'a self,
+        name: &str,
+        port: u16,
+        purpose: RoutePurpose,
+        keys: Option<balance::Keys>,
+        on_group: &mut dyn FnMut(&'a str),
+    ) -> Option<(&'a str, &'a ProxyOutbound, Option<Feedback<'a>>)> {
         let selected = self.group_selection.load();
         let enforce_udp_disabled = self.has_udp_disabled && purpose == RoutePurpose::Application;
         let global = self.implicit_global_member(name, &selected);
@@ -690,7 +703,7 @@ impl<'a, 's> Planner<'a, 's> {
         mut candidate: Candidate<'a>,
         mut depth: usize,
         commits: &mut Vec<balance::StickyCommit>,
-        mut on_group: impl FnMut(&str),
+        mut on_group: impl FnMut(&'a str),
     ) -> Option<()> {
         while let Some(group) = candidate.via {
             let choice = self.choices.get(&(group, depth))?.as_ref()?;

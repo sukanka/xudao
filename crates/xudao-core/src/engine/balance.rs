@@ -12,12 +12,13 @@ use std::collections::VecDeque;
 use std::collections::hash_map::HashMap;
 use std::fmt::{self, Write as _};
 use std::net::IpAddr;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use xudao_common::net::IpFamily;
 use xudao_config::{LoadBalanceHashKey, LoadBalanceStrategy, ProxyGroup};
 
-use super::SharedState;
+use super::{EngineState, SharedState};
 
 /// Buckets tried before a consistent-hash selection falls back to a scan.
 pub(super) const HASH_ATTEMPTS: usize = 5;
@@ -139,6 +140,50 @@ pub(super) fn jump_hash(mut key: u64, buckets: usize) -> usize {
         next = (((bucket + 1) as f64) * (unit / divisor)) as i64;
     }
     bucket as usize
+}
+
+/// Serialize elections for the same flow key across TCP and UDP. A fixed
+/// number of shards permits concurrent admissions without retaining flow IDs.
+#[derive(Default)]
+pub(super) struct Admissions {
+    shards: [Mutex<()>; 32],
+}
+
+impl EngineState {
+    /// The chosen path can contain nested groups using either sticky key.
+    /// Take the corresponding locks in order before the first pin lookup and
+    /// hold them through publication. No retries can consume extra rotations
+    /// or activate a branch that lost the election.
+    pub(super) fn admit_route<'a, T>(
+        &'a self,
+        keys: Option<Keys>,
+        mut on_group: impl FnMut(&'a str),
+        choose: impl FnOnce(&mut dyn FnMut(&'a str)) -> Option<T>,
+    ) -> Option<T> {
+        let (Some(locks), Some(keys)) = (&self.sticky_admissions, keys) else {
+            return choose(&mut on_group);
+        };
+        let mut slots = [keys.source_destination, keys.user]
+            .map(|key| key.map(|hash| hash as usize % locks.shards.len()));
+        slots.sort_unstable();
+        let lock = |slot: usize| {
+            locks.shards[slot]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let mut path = Vec::new();
+        let route = {
+            let _first = slots[0].map(lock);
+            let _second = slots[1].filter(|slot| Some(*slot) != slots[0]).map(lock);
+            choose(&mut |group| path.push(group))?
+        };
+        // Observers can start another route. Only expose a committed path,
+        // after releasing the admission locks.
+        for group in path {
+            on_group(group);
+        }
+        Some(route)
+    }
 }
 
 /// One committed sticky decision. Walks collect these and publish them only
