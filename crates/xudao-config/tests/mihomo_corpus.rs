@@ -395,7 +395,7 @@ fn tun_fixture() {
     assert_eq!(tun.device.as_deref(), Some("xudao-test"));
     assert_eq!(tun.stack.as_deref(), Some("system"));
     assert_eq!(tun.auto_route, Some(true));
-    assert_eq!(tun.auto_redirect, Some(true));
+    assert_eq!(tun.auto_redirect, Some(false));
     assert_eq!(tun.auto_detect_interface, Some(false));
     assert_eq!(tun.strict_route, Some(true));
     assert_eq!(tun.dns_hijack, ["any:53", "tcp://any:53"]);

@@ -12,7 +12,7 @@ tun:
   device: xudao-test
   stack: system
   auto-route: true
-  auto-redirect: true
+  auto-redirect: false
   auto-detect-interface: false
   strict-route: true
   dns-hijack:

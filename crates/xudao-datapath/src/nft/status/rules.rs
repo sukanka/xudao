@@ -572,10 +572,21 @@ pub(super) fn parse(bytes: &[u8]) -> Option<CaptureStatus> {
             },
         ),
     };
+    let routing = table.routing();
     let capture = if table.dormant() {
         "dormant"
+    } else if !routing.auto_route() {
+        let local = core.output_nat == "present";
+        let forward = chain("strict_egress").hook("filter", "forward", 0) == "present";
+        if (routing.redirect_local() && !local) || (!routing.redirect_local() && !forward) {
+            "incomplete"
+        } else {
+            "active-looking"
+        }
     } else if core.prerouting != "present"
         || core.output_nat != "present"
+        || (routing == super::Routing::Tun
+            && chain("strict_egress").hook("filter", "postrouting", 0) != "present")
         || ((!tun.is_empty() || udp_visible) && core.output_udp != "present")
     {
         "incomplete"
@@ -600,6 +611,7 @@ pub(super) fn parse(bytes: &[u8]) -> Option<CaptureStatus> {
         && postrouting(chain("postrouting_tcp"), "tcp", TCP_REQUEST);
     Some(CaptureStatus {
         capture,
+        routing,
         pid: Some(pid),
         tun: (!tun.is_empty()).then(|| tun.to_owned()),
         local_tcp: local_tcp(nat, chain(LOCAL), core.output_nat == "present", references),

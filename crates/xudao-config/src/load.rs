@@ -924,6 +924,32 @@ impl ProviderConfigSource {
             result.config.provider_source = Some(Arc::new(source));
         }
         validate(&result.config, &mut result.warnings, format, embedded)?;
+        if let Some(tun) = &result.config.tun
+            && tun.enable
+            && (tun.auto_route == Some(false) || tun.auto_redirect == Some(false))
+        {
+            let ebpf = &mut result.config.ebpf;
+            // Socket delivery and LAN classification require the hybrid hooks.
+            // An independent local TCP hook is still possible in manual mode.
+            if ebpf.attachment_requested()
+                || ebpf.tcp_socket_requested()
+                || ebpf.udp_socket_requested()
+                || (tun.auto_route != Some(false) && ebpf.local_tcp_requested())
+            {
+                if ebpf.require {
+                    return Err(ConfigError::Invalid(
+                        "required eBPF capture conflicts with TCP-over-TUN routing [ebpf-tun-routing]".into(),
+                    ));
+                }
+                ebpf.interfaces.clear();
+                ebpf.tcp_socket = false;
+                ebpf.udp_socket = false;
+                if tun.auto_route != Some(false) {
+                    ebpf.local_tcp = false;
+                }
+                result.warnings.push("incompatible eBPF capture paths disabled for TCP-over-TUN routing [ebpf-tun-routing]".into());
+            }
+        }
         // The LAN classifier dispatches before the forwarded scope checks.
         // Socket delivery and local TCP selection already follow their gates.
         if result.config.ebpf.attachment_requested()
@@ -1221,20 +1247,15 @@ pub(crate) fn validate(
                 "tun.stack `{stack}` is ignored; the Linux hybrid datapath uses a raw L3 TUN device"
             ));
         }
-        // xudao captures with nftables marks and TPROXY, not with routes into
-        // the TUN. Without the TUN stack that carries TCP (XUD-922), turning
-        // these switches off would silently move traffic outside the proxy.
-        if tun.auto_route == Some(false) {
+        if (tun.auto_route == Some(false) || tun.auto_redirect == Some(false))
+            && tun.mtu.is_some_and(|mtu| mtu < 1280)
+        {
             return Err(ConfigError::Invalid(
-                "tun.auto-route=false disables the capture routes and nftables rules xudao needs; the TUN stack does not proxy TCP yet, so keep auto-route unset [tun-auto-route-unsupported]"
-                    .to_string(),
+                "TCP-over-TUN requires tun.mtu of at least 1280".into(),
             ));
         }
-        if tun.auto_redirect == Some(false) {
-            return Err(ConfigError::Invalid(
-                "tun.auto-redirect=false would leave transparent TCP outside capture; routing TCP through the TUN stack is not implemented yet, so keep auto-redirect unset [tun-auto-redirect-unsupported]"
-                    .to_string(),
-            ));
+        if tun.auto_route == Some(false) {
+            warnings.push("tun.auto-route=false requires operator-managed routes into the TUN and a bypass for outbound mark 0x4 [tun-manual-routing]".into());
         }
         let mut requests_dns = false;
         for entry in &tun.dns_hijack {

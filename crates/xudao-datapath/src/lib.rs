@@ -29,7 +29,7 @@ use thiserror::Error;
 /// mark and policy table 2023 routes marked traffic to loopback so the
 /// transparent socket can accept it.
 pub const MARK: u32 = 0x1;
-/// Mark used to policy-route captured UDP datagrams into the TUN device.
+/// Mark for the TUN policy route, shared by UDP and non-redirected TCP.
 pub const UDP_MARK: u32 = 0x2;
 /// Mark applied to proxy-originated outbound sockets. It only bypasses the
 /// capture rules; it must not have a policy-routing rule, so marked sockets

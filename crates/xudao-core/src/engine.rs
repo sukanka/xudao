@@ -1838,9 +1838,10 @@ fn reject_unsupported_fast_path(state: &EngineState) -> Result<(), CoreError> {
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
 fn strict_local_tcp_conflict(config: &Config) -> bool {
     config.ebpf.local_tcp_requested()
-        && config.tun.as_ref().is_some_and(|tun| {
-            tun.enable && tun.auto_route.unwrap_or(true) && tun.strict_route.unwrap_or(false)
-        })
+        && config
+            .tun
+            .as_ref()
+            .is_some_and(|tun| tun.enable && tun.strict_route.unwrap_or(false))
 }
 
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
@@ -2236,20 +2237,30 @@ impl Engine {
                 handler,
             };
             let ipv6_only = dns.as_ref().map(DnsService::ipv6_only).unwrap_or_default();
-            #[cfg(feature = "ebpf")]
-            let server = {
-                let ebpf = &state.config.ebpf;
-                let udp_socket = ebpf.udp_socket_requested();
-                if ebpf.tcp_socket_requested() {
-                    tun::start_with_tcp_socket(options, ipv6_only, udp_socket, ebpf.require).await
-                } else if udp_socket {
-                    tun::start_with_udp_socket(options, ipv6_only, ebpf.require).await
-                } else {
-                    tun::start_with_dns_socket_modes(options, ipv6_only).await
+            let auto_route = tun.auto_route.unwrap_or(true);
+            let server = if !auto_route || tun.auto_redirect == Some(false) {
+                let local_tcp = !auto_route
+                    && cfg!(feature = "ebpf")
+                    && state.config.ebpf.local_tcp_requested()
+                    && !options.strict_route;
+                tun::start_routed(options, ipv6_only, auto_route, local_tcp).await
+            } else {
+                #[cfg(feature = "ebpf")]
+                {
+                    let ebpf = &state.config.ebpf;
+                    let udp_socket = ebpf.udp_socket_requested();
+                    if ebpf.tcp_socket_requested() {
+                        tun::start_with_tcp_socket(options, ipv6_only, udp_socket, ebpf.require)
+                            .await
+                    } else if udp_socket {
+                        tun::start_with_udp_socket(options, ipv6_only, ebpf.require).await
+                    } else {
+                        tun::start_with_dns_socket_modes(options, ipv6_only).await
+                    }
                 }
+                #[cfg(not(feature = "ebpf"))]
+                tun::start_with_dns_socket_modes(options, ipv6_only).await
             };
-            #[cfg(not(feature = "ebpf"))]
-            let server = tun::start_with_dns_socket_modes(options, ipv6_only).await;
             let server = server.map_err(|source| CoreError::DataPath {
                 name: name.clone(),
                 source,
@@ -2261,7 +2272,9 @@ impl Engine {
                 );
             }
             egress = pending_egress.map(|pending| pending.start(server.device()));
-            addresses.push((name, server.local_addr()));
+            if server.has_tcp_listener() {
+                addresses.push((name, server.local_addr()));
+            }
             hybrid = Some(server);
         } else {
             egress = pending_egress.map(|pending| pending.start(""));

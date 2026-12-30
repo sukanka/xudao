@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use super::{Capture, DataPathError, NFT_PROGRAM, TABLE_NAME, TABLE_OWNER, is_missing_object};
+use super::{
+    Capture, DataPathError, NFT_PROGRAM, Routing, TABLE_NAME, TABLE_OWNER, is_missing_object,
+};
 
 pub(super) const TABLE_ARGS: &[&str] = &["-j", "-a", "-t", "list", "table", "inet", TABLE_NAME];
 pub(super) const MAX_LISTING: usize = 16 * 1024 * 1024;
@@ -32,6 +34,19 @@ impl Table {
         self.flags.iter().any(|flag| flag == "dormant")
     }
 
+    pub fn routing(&self) -> Routing {
+        match self
+            .comment
+            .as_deref()
+            .and_then(|text| text.split_once(" routes="))
+        {
+            Some((_, "tun")) => Routing::Tun,
+            Some((_, "manual")) => Routing::Manual { local_tcp: false },
+            Some((_, "manual-local")) => Routing::Manual { local_tcp: true },
+            _ => Routing::Hybrid,
+        }
+    }
+
     pub fn owner(&self) -> Option<(u32, &str)> {
         let record = self
             .comment
@@ -39,6 +54,11 @@ impl Table {
             .strip_prefix(TABLE_OWNER)?
             .strip_prefix(" pid=")?;
         let (pid, tun) = record.split_once(" tun=")?;
+        let tun = match tun.split_once(" routes=") {
+            Some((name, "tun" | "manual" | "manual-local")) if !name.is_empty() => name,
+            Some(_) => return None,
+            None => tun,
+        };
         if pid.starts_with(['+', '0'])
             || (!tun.is_empty() && crate::tun::validate_device_name(tun).is_err())
         {
@@ -131,15 +151,22 @@ impl Listing {
             Capture::Socket(_) => true,
             Capture::Tcp | Capture::Tun(_) => false,
         };
+        let routing = self.table.routing();
         for (chain, required) in [
-            ("prerouting", true),
-            ("output_nat", true),
-            ("output_udp", !matches!(capture, Capture::Tcp)),
+            ("prerouting", routing.auto_route()),
+            (
+                "output_nat",
+                routing.auto_route() || routing.redirect_local(),
+            ),
+            (
+                "output_udp",
+                routing.auto_route() && !matches!(capture, Capture::Tcp),
+            ),
             ("input_udp", socket),
             ("postrouting_udp", socket),
             ("output_filter", output_filter),
             ("strict_output", strict_output),
-            ("strict_egress", strict_output),
+            ("strict_egress", strict_output || routing == Routing::Tun),
             ("output_tcp", tcp_socket),
             ("input_tcp", tcp_socket),
             ("postrouting_tcp", tcp_socket),

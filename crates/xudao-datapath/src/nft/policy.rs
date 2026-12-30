@@ -24,7 +24,13 @@ pub(super) fn check(routes: &[PolicyRoute], deadline: Instant) -> Result<(), Dat
                 continue;
             };
             let family = if ipv6 { "IPv6" } else { "IPv4" };
-            let transport = if entry.policy.udp { "UDP" } else { "TCP" };
+            let transport = if !entry.policy.udp {
+                "TCP"
+            } else if routes.iter().all(|route| route.udp) {
+                "TCP/UDP TUN"
+            } else {
+                "UDP"
+            };
             return Err(DataPathError::RouteCapture(format!(
                 "{family} {transport} capture {missing} missing or changed (priority {priority}, table {table}, protocol {ROUTE_PROTOCOL})"
             )));
