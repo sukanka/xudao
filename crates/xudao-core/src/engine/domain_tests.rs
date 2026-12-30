@@ -1091,23 +1091,36 @@ async fn lazy_asn_domain_resolves_once_and_earlier_no_resolve_never_matches() {
 }
 
 #[tokio::test]
-async fn domain_only_profiles_without_asn_rules_do_not_resolve() {
+async fn plain_cidr_rules_resolve_a_name_once_and_earlier_no_resolve_never_matches() {
     let (nameserver, queries) = dns_responder("1.0.0.9".parse().unwrap()).await;
     let mut config = dns_config(nameserver);
     config.rules = vec![
         Rule::IpCidr {
             value: "1.0.0.9/32".parse().unwrap(),
             target: "REJECT".into(),
+            no_resolve: true,
+        },
+        Rule::IpCidr {
+            value: "1.0.0.0/8".parse().unwrap(),
+            target: "DIRECT".into(),
+            no_resolve: false,
+        },
+        Rule::IpCidr {
+            value: "1.0.0.9/32".parse().unwrap(),
+            target: "REJECT".into(),
             no_resolve: false,
         },
         Rule::Match {
-            target: "DIRECT".into(),
+            target: "REJECT".into(),
         },
     ];
     let state = Engine::new(config).unwrap().current();
     let record = record(&state, "unrelated.test:443", Network::Tcp, None).await;
-    assert_eq!(record.rule.as_deref(), Some("Match"));
-    assert_eq!(queries.load(Ordering::Relaxed), 0);
+    // The plain rule resolves the name once; the earlier no-resolve rule must
+    // not turn its missed evaluation into a match after the lookup.
+    assert_eq!(record.rule.as_deref(), Some("IPCIDR,1.0.0.0/8"));
+    assert_eq!(record.outbound, DIRECT);
+    assert_eq!(queries.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]

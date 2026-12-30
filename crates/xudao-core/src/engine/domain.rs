@@ -14,7 +14,7 @@ use crate::tracker::{DomainMetadata, DomainSource, DomainStatus};
 /// Why rule policy evaluation paused before a decision.
 enum PolicyBreak {
     Process,
-    Resolve(usize),
+    Resolve { index: usize, fail_closed: bool },
 }
 
 struct PolicyState<'a> {
@@ -300,6 +300,10 @@ impl EngineState {
                 process_ready: !defer,
                 ..xudao_rules::OrderedMatch::default()
             };
+            // At most one destination lookup happens for a flow. A failed
+            // attempt is remembered so a reached IP-ASN demand keeps its
+            // fail-closed outcome instead of falling through to a later rule.
+            let mut attempted = false;
             loop {
                 #[cfg(target_os = "linux")]
                 let result = self.domain_policy(
@@ -327,19 +331,61 @@ impl EngineState {
                         ordered.process_ready = true;
                         ordered.start = 0;
                     }
-                    Break(PolicyBreak::Resolve(index)) => {
-                        let host = lookup.flow.host.clone();
-                        let Some(address) =
-                            self.resolve_rule_ip(host.as_deref().unwrap_or("")).await?
-                        else {
-                            return Err(ProxyError::Protocol(
-                                "destination resolution failed for IP-ASN rule [ip-asn-resolve]"
-                                    .into(),
-                            ));
+                    Break(PolicyBreak::Resolve { index, fail_closed }) => {
+                        if attempted {
+                            if fail_closed {
+                                return Err(ip_asn_resolution_failed());
+                            }
+                            ordered.allow_ip = false;
+                            ordered.start = index;
+                            continue;
+                        }
+                        attempted = true;
+                        let host = lookup
+                            .flow
+                            .host
+                            .clone()
+                            .or_else(|| lookup.flow.target.domain().map(str::to_owned));
+                        let address = match host.as_deref() {
+                            None => None,
+                            Some(host) => match self.resolve_rule_ip(host).await {
+                                Ok(address) => address,
+                                Err(_) if fail_closed => {
+                                    return Err(ip_asn_resolution_failed());
+                                }
+                                // A protected socket failure must never degrade
+                                // into a silent miss; strict DNS fails closed.
+                                Err(error)
+                                    if self.config.dns.strict
+                                        || matches!(
+                                            error,
+                                            ProxyError::Protect(_) | ProxyError::SocketMark(_)
+                                        ) =>
+                                {
+                                    return Err(error);
+                                }
+                                // An ordinary failure follows mihomo's single
+                                // attempt and becomes a miss.
+                                Err(_) => None,
+                            },
                         };
-                        // The flow already entered IP-ASN DNS. A second protected
-                        // lookup could pick a different address, so keep the
-                        // admitted remote domain for the wire on this flow.
+                        let Some(address) = address else {
+                            if fail_closed {
+                                return Err(ip_asn_resolution_failed());
+                            }
+                            if self.config.dns.strict {
+                                return Err(strict_resolution_miss());
+                            }
+                            // One attempt per flow: later predicates reuse the
+                            // failed state instead of issuing another query.
+                            ordered.ip_failed = true;
+                            ordered.allow_ip = false;
+                            ordered.start = index;
+                            continue;
+                        };
+                        // The flow already entered destination DNS. A second
+                        // protected lookup could pick a different address, so keep
+                        // the admitted remote domain for the wire on this flow.
                         lookup.flow.wire_target = false;
                         ordered.memo = Some(address);
                         ordered.start = index;
@@ -398,21 +444,22 @@ impl EngineState {
     }
 
     /// Resolve one application destination through the normal target policy.
+    ///
+    /// The configured target resolver is reused, so nameserver policy, strict
+    /// DNS and socket protection apply exactly as they do for a proxied dial.
+    /// The endpoint-routing path is not involved and cannot recurse.
     async fn resolve_rule_ip(&self, host: &str) -> Result<Option<IpAddr>, ProxyError> {
-        let addresses = self
-            .resolver
-            .resolve_proxy_target(host)
-            .await
-            .map_err(|_| {
-                ProxyError::Protocol(
-                    "destination resolution failed for IP-ASN rule [ip-asn-resolve]".into(),
-                )
-            })?;
-        Ok(addresses
-            .iter()
-            .copied()
-            .find(IpAddr::is_ipv4)
-            .or_else(|| addresses.first().copied()))
+        match self.resolver.resolve_proxy_target(host).await {
+            Ok(addresses) => Ok(addresses
+                .iter()
+                .copied()
+                .find(IpAddr::is_ipv4)
+                .or_else(|| addresses.first().copied())),
+            Err(error) => Err(proxy_dns_error(
+                error,
+                format_args!("destination rule match DNS lookup failed"),
+            )),
+        }
     }
 
     fn ordinary_policy<'a>(
@@ -454,8 +501,8 @@ impl EngineState {
                 xudao_rules::RouteStep::NeedsProcess { .. } => {
                     return Break(PolicyBreak::Process);
                 }
-                xudao_rules::RouteStep::NeedsIp { index } => {
-                    return Break(PolicyBreak::Resolve(index));
+                xudao_rules::RouteStep::NeedsIp { index, fail_closed } => {
+                    return Break(PolicyBreak::Resolve { index, fail_closed });
                 }
             }
         } else if defer {
@@ -603,6 +650,21 @@ fn known(source: DomainSource) -> DomainMetadata {
         source,
         status: DomainStatus::Known,
     }
+}
+
+/// An `IP-ASN` demand keeps its original fail-closed routing error.
+fn ip_asn_resolution_failed() -> ProxyError {
+    ProxyError::Protocol("destination resolution failed for IP-ASN rule [ip-asn-resolve]".into())
+}
+
+/// A plain destination predicate in strict DNS fails closed when the protected
+/// target policy yields no address. The message stays free of the destination
+/// name, matching the DNS redaction policy.
+fn strict_resolution_miss() -> ProxyError {
+    proxy_dns_error(
+        xudao_dns::DnsError::Policy("strict rule match lookup returned no address"),
+        format_args!("destination rule match DNS lookup failed"),
+    )
 }
 
 #[cfg(target_os = "linux")]

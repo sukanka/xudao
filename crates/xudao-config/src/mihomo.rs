@@ -5142,7 +5142,7 @@ rules:
         match &result.config.rules[0] {
             Rule::RuleSet {
                 name,
-                behavior: RuleSetBehavior::IpCidr,
+                behavior: RuleSetBehavior::IpCidrNoResolve,
                 matcher: RuleSetMatcher::Ip(matcher),
                 target,
             } => {
