@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use hickory_proto::op::ResponseCode;
 use rustls::pki_types::ServerName;
-use url::Url;
+use url::{Host, Url};
 
 use crate::error::DnsError;
 
@@ -152,7 +152,7 @@ impl Nameserver {
                 parse_quic(rest, value)?
             } else {
                 return Err(DnsError::Unsupported(format!(
-                    "unsupported DNS upstream scheme `{scheme}` in `{value}`"
+                    "unsupported DNS upstream scheme `{scheme}`"
                 )));
             }
         } else if let Ok(address) = value.parse::<SocketAddr>() {
@@ -211,11 +211,17 @@ impl fmt::Display for Nameserver {
                 h3,
             } => {
                 let path = path.split('?').next().unwrap_or("/");
+                // A bare IPv6 literal needs brackets in a URL authority.
+                let authority = if host.contains(':') && !host.starts_with('[') {
+                    format!("[{host}]")
+                } else {
+                    host.clone()
+                };
                 if *h3 {
                     // The transport hint is part of the configured upstream.
-                    write!(formatter, "https://{host}:{port}{path}#h3=true")
+                    write!(formatter, "https://{authority}:{port}{path}#h3=true")
                 } else {
-                    write!(formatter, "https://{host}:{port}{path}")
+                    write!(formatter, "https://{authority}:{port}{path}")
                 }
             }
             NameserverKind::Quic { host, port } => match host.parse::<IpAddr>() {
@@ -551,50 +557,49 @@ fn parse_quic(rest: &str, original: &str) -> Result<NameserverKind, DnsError> {
 }
 
 fn parse_https(value: &str, h3: bool) -> Result<NameserverKind, DnsError> {
-    let url = Url::parse(value)
-        .map_err(|error| DnsError::Config(format!("invalid DoH URL `{value}`: {error}")))?;
+    let url =
+        Url::parse(value).map_err(|error| DnsError::Config(format!("invalid DoH URL: {error}")))?;
     if url.scheme() != "https" {
-        return Err(DnsError::Config(format!(
-            "DNS server `{value}` must use the https scheme"
-        )));
+        return Err(DnsError::Config(
+            "DNS server must use the https scheme".to_string(),
+        ));
     }
-    doh_kind(value, &url, h3, "/")
+    doh_kind(&url, h3, "/")
 }
 
 /// Parse an explicit `h3://` or `http3://` DoH3 URL. The scheme always forces
 /// HTTP/3, unlike the `#h3=true` hint on an `https://` URL.
 fn parse_doh3(value: &str) -> Result<NameserverKind, DnsError> {
     let url = Url::parse(value)
-        .map_err(|error| DnsError::Config(format!("invalid DoH3 URL `{value}`: {error}")))?;
+        .map_err(|error| DnsError::Config(format!("invalid DoH3 URL: {error}")))?;
     if !url.scheme().eq_ignore_ascii_case("h3") && !url.scheme().eq_ignore_ascii_case("http3") {
-        return Err(DnsError::Config(format!(
-            "DNS server `{value}` must use the h3 or http3 scheme"
-        )));
+        return Err(DnsError::Config(
+            "DNS server must use the h3 or http3 scheme".to_string(),
+        ));
     }
-    doh_kind(value, &url, true, "/dns-query")
+    doh_kind(&url, true, "/dns-query")
 }
 
 /// Shared DoH authority, path, and credential validation.
-fn doh_kind(
-    value: &str,
-    url: &Url,
-    h3: bool,
-    default_path: &str,
-) -> Result<NameserverKind, DnsError> {
+fn doh_kind(url: &Url, h3: bool, default_path: &str) -> Result<NameserverKind, DnsError> {
     if !url.username().is_empty() || url.password().is_some() {
-        return Err(DnsError::Config(format!(
-            "DNS server `{value}` must not contain credentials"
-        )));
+        return Err(DnsError::Config(
+            "DNS server must not contain credentials".to_string(),
+        ));
     }
-    let host = url
-        .host_str()
-        .ok_or_else(|| DnsError::Config(format!("DNS server `{value}` is missing a host")))?
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+    // `host_str` keeps IPv6 brackets, but selection, bootstrap checks and TLS
+    // verification all need the bare literal; `host_header` re-brackets only
+    // the HTTP authority.
+    let host = match url.host() {
+        Some(Host::Domain(domain)) => domain.trim_end_matches('.').to_ascii_lowercase(),
+        Some(Host::Ipv4(address)) => address.to_string(),
+        Some(Host::Ipv6(address)) => address.to_string(),
+        None => {
+            return Err(DnsError::Config("DNS server is missing a host".to_string()));
+        }
+    };
     if host.is_empty() {
-        return Err(DnsError::Config(format!(
-            "DNS server `{value}` is missing a host"
-        )));
+        return Err(DnsError::Config("DNS server is missing a host".to_string()));
     }
     let port = url.port_or_known_default().unwrap_or(443);
     let path = if url.path().is_empty() {

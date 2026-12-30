@@ -832,6 +832,14 @@ impl Resolver {
                         NameserverKind::Quic { host, .. } => {
                             host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok()
                         }
+                        // HTTP/3 DoH resolves its peer locally like DoQ, so it
+                        // is only safe without a local bootstrap query when the
+                        // configured host is already an address literal. A
+                        // plain DoH hostname can instead be resolved by the
+                        // selected outbound through the ordinary TLS path.
+                        NameserverKind::Https { host, h3, .. } if *h3 || self.prefer_h3 => {
+                            host.parse::<IpAddr>().is_ok()
+                        }
                         _ => true,
                     }
             })
@@ -1428,15 +1436,8 @@ impl Resolver {
         if (self.strict || protected) && !direct_only && !pinned {
             return Err(DnsError::Policy("a proxied upstream is required"));
         }
-        let mut kind = endpoint.clone();
+        let kind = endpoint.clone();
         let proxy = if pinned {
-            // URL authorities retain IPv6 brackets. Selection and dialing must
-            // both see the literal IP, not a hostname that needs bootstrap.
-            if let NameserverKind::Https { host, .. } = &mut kind
-                && host.starts_with('[')
-            {
-                *host = host.trim_matches(['[', ']']).to_owned();
-            }
             let (host, port, udp) = kind
                 .endpoint(self.prefer_h3)
                 .ok_or(DnsError::Policy("unexpanded system resolver"))?;
@@ -1751,19 +1752,30 @@ impl Resolver {
                 // HTTP/3. The global preference only tries HTTP/3 first and
                 // keeps the ordinary HTTPS transport as the fallback.
                 if *h3 {
-                    return self.query_doh3(host, *port, path, route, request).await;
+                    let mut leaf = None;
+                    return self
+                        .query_doh3(host, *port, path, route, request, &mut leaf)
+                        .await;
                 }
-                if self.prefer_h3 {
-                    match self.query_doh3(host, *port, path, route, request).await {
+                let mut leaf = None;
+                // A TLS configuration that cannot build a QUIC client is a
+                // local capability limit, so skip the H3 attempt entirely.
+                if self.prefer_h3 && self.quic_doh3.is_ok() {
+                    match self
+                        .query_doh3(host, *port, path, route, request, &mut leaf)
+                        .await
+                    {
                         Ok(response) => return Ok(response),
                         Err(error) if !may_fall_back_from_h3(&error) => return Err(error),
                         // A transport failure falls through to HTTP/1.1.
                         Err(_) => {}
                     }
                 }
-                let stream = self
-                    .connect_host(host, *port, nameserver.proxy.as_deref(), nameserver)
-                    .await?;
+                // Reuse the leaf the failed UDP attempt actually selected, so a
+                // non-strict group or rule route cannot resolve to another
+                // member, or to DIRECT, on the fallback.
+                let proxy = leaf.as_deref().or(nameserver.proxy.as_deref());
+                let stream = self.connect_host(host, *port, proxy, nameserver).await?;
                 let mut tls = self
                     .tls_connect(host, stream, Arc::clone(&self.tls_doh), nameserver)
                     .await?;
@@ -1935,6 +1947,7 @@ impl Resolver {
         path: &str,
         route: &UpstreamRoute,
         request: &[u8],
+        leaf: &mut Option<String>,
     ) -> Result<Vec<u8>, DnsError> {
         let label = &route.server;
         let config = self.quic_doh3.as_ref().map_err(|error| {
@@ -1965,6 +1978,7 @@ impl Resolver {
         } else {
             None
         };
+        *leaf = pinned_proxy.clone();
         for ip in addresses {
             let address = SocketAddr::new(ip, port);
             let started = tokio::time::Instant::now();
@@ -1979,6 +1993,7 @@ impl Resolver {
                     route.check_session(session.as_ref())?;
                     if pinned_proxy.is_none() {
                         pinned_proxy = session.tcp_proxy().map(str::to_owned);
+                        *leaf = pinned_proxy.clone();
                     }
                     let (endpoint, relay) = Relay::endpoint(address, session)?;
                     return Ok((endpoint, Some(relay)));
@@ -2004,6 +2019,8 @@ impl Resolver {
             let (endpoint, relay) = match opened {
                 Ok(opened) => opened,
                 Err(error) if error.is_socket_policy_error() => return Err(error),
+                Err(error) if matches!(error, DnsError::Policy(_)) => return Err(error),
+                Err(error) if !retryable_h3_transport(&error) => return Err(error),
                 Err(error) if !can_retry => return Err(error),
                 Err(error) => {
                     remember_dns_error(&mut last_error, error);
@@ -2026,7 +2043,7 @@ impl Resolver {
                         let temporary = matches!(
                             error,
                             quinn::ConnectionError::TimedOut | quinn::ConnectionError::Reset
-                        );
+                        ) || is_h3_alpn_mismatch(&error);
                         DnsError::Upstream {
                             context: format!("QUIC handshake with {label} at {address} failed"),
                             source: Box::new(error),
@@ -2072,6 +2089,9 @@ impl Resolver {
                     return result;
                 }
                 Err(error) if !can_retry => return Err(error),
+                Err(error) if error.is_socket_policy_error() => return Err(error),
+                Err(error) if matches!(error, DnsError::Policy(_)) => return Err(error),
+                Err(error) if !retryable_h3_transport(&error) => return Err(error),
                 Err(error) => remember_dns_error(&mut last_error, error),
             }
         }
@@ -2876,11 +2896,37 @@ fn lookup_alias(original: &str, host: &str) -> Result<Option<Name>, DnsError> {
         .map_err(|error| DnsError::Invalid(format!("invalid hosts alias: {error}")))
 }
 
+/// Failures that may be retried on another bootstrap address or over
+/// HTTP/1.1: only transport-level errors are retryable. Certificate, routing
+/// policy, malformed-body and HTTP-status failures stay terminal.
+fn retryable_h3_transport(error: &DnsError) -> bool {
+    match error {
+        DnsError::Unavailable(_) => true,
+        DnsError::Io(error) => is_transient_connection_error(error.kind()),
+        DnsError::Upstream { temporary, .. } => *temporary,
+        _ => false,
+    }
+}
+
+/// Whether a QUIC handshake failed because the peer refused the `h3` ALPN.
+/// TLS alerts are encoded as `0x100 | alert`, and 120 is
+/// `no_application_protocol`.
+fn is_h3_alpn_mismatch(error: &quinn::ConnectionError) -> bool {
+    let alert = quinn::TransportErrorCode::crypto(120);
+    match error {
+        quinn::ConnectionError::TransportError(transport) => transport.code == alert,
+        // Some peers report the TLS alert through a CONNECTION_CLOSE frame.
+        quinn::ConnectionError::ConnectionClosed(close) => close.error_code == alert,
+        _ => false,
+    }
+}
+
 /// Whether a failed preferred H3 attempt may retry the same upstream over
-/// HTTP/1.1. Socket policy failures and pinned-route violations must not be
-/// retried over another transport.
+/// HTTP/1.1. The allowlist excludes certificate, credential, routing-policy,
+/// malformed-body and HTTP-status failures; an outbound that cannot carry UDP
+/// is a transport-capability failure that the TLS path can still serve.
 fn may_fall_back_from_h3(error: &DnsError) -> bool {
-    !error.is_socket_policy_error() && !matches!(error, DnsError::Policy(_))
+    retryable_h3_transport(error) || matches!(error, DnsError::Unsupported(_))
 }
 
 fn remember_dns_error(last: &mut Option<DnsError>, error: DnsError) {

@@ -62,7 +62,13 @@ pub(crate) async fn exchange(
         .build(h3_quinn::Connection::new(connection.clone()))
         .await
         .map_err(|error| {
-            DnsError::Resolve(format!("opening the HTTP/3 connection failed: {error}"))
+            // Negotiated `h3` but failed the HTTP/3 settings exchange: a
+            // transport failure the HTTP/1.1 path may still serve.
+            DnsError::Upstream {
+                context: "opening the HTTP/3 connection failed".to_string(),
+                source: Box::new(error),
+                temporary: true,
+            }
         })?;
     let exchange = async {
         let request = http::Request::builder()
@@ -74,21 +80,36 @@ pub(crate) async fn exchange(
             .map_err(|error| {
                 DnsError::Invalid(format!("building the DoH3 request failed: {error}"))
             })?;
-        let mut stream = send_request.send_request(request).await.map_err(|error| {
-            DnsError::Resolve(format!("sending the DoH3 request failed: {error}"))
-        })?;
+        let mut stream =
+            send_request
+                .send_request(request)
+                .await
+                .map_err(|error| DnsError::Upstream {
+                    context: "sending the DoH3 request failed".to_string(),
+                    source: Box::new(error),
+                    temporary: true,
+                })?;
         stream
             .send_data(Bytes::copy_from_slice(wire))
             .await
-            .map_err(|error| {
-                DnsError::Resolve(format!("writing the DoH3 query failed: {error}"))
+            .map_err(|error| DnsError::Upstream {
+                context: "writing the DoH3 query failed".to_string(),
+                source: Box::new(error),
+                temporary: true,
             })?;
-        stream.finish().await.map_err(|error| {
-            DnsError::Resolve(format!("finishing the DoH3 query failed: {error}"))
+        stream.finish().await.map_err(|error| DnsError::Upstream {
+            context: "finishing the DoH3 query failed".to_string(),
+            source: Box::new(error),
+            temporary: true,
         })?;
-        let response = stream.recv_response().await.map_err(|error| {
-            DnsError::Resolve(format!("reading DoH3 response headers failed: {error}"))
-        })?;
+        let response = stream
+            .recv_response()
+            .await
+            .map_err(|error| DnsError::Upstream {
+                context: "reading DoH3 response headers failed".to_string(),
+                source: Box::new(error),
+                temporary: true,
+            })?;
         let status = response.status();
         if !status.is_success() {
             return Err(DnsError::Resolve(format!(
@@ -96,9 +117,16 @@ pub(crate) async fn exchange(
             )));
         }
         let mut body = Vec::new();
-        while let Some(mut chunk) = stream.recv_data().await.map_err(|error| {
-            DnsError::Resolve(format!("reading the DoH3 response failed: {error}"))
-        })? {
+        while let Some(mut chunk) =
+            stream
+                .recv_data()
+                .await
+                .map_err(|error| DnsError::Upstream {
+                    context: "reading the DoH3 response failed".to_string(),
+                    source: Box::new(error),
+                    temporary: true,
+                })?
+        {
             while chunk.has_remaining() {
                 let bytes = chunk.chunk();
                 if body.len() + bytes.len() > MAX_DOH_BODY_BYTES {
@@ -121,7 +149,7 @@ pub(crate) async fn exchange(
     tokio::select! {
         biased;
         result = &mut exchange => result,
-        _ = &mut drive => Err(DnsError::Resolve(
+        _ = &mut drive => Err(DnsError::Unavailable(
             "the HTTP/3 connection closed before the DoH3 response completed".to_string(),
         )),
     }
