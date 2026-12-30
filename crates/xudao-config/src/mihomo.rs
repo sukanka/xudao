@@ -3399,6 +3399,11 @@ fn convert_proxy_providers(
             ProxyProviderKind::Inline => String::new(),
         };
 
+        // A URI or Base64 subscription states nodes the operator expects to use,
+        // so a carrier that yields no usable node is rejected rather than
+        // published as an empty provider. Literal YAML documents and inline
+        // payloads keep their own semantics, including a deliberate empty list.
+        let mut wrapped_body = false;
         let document: MihomoProviderDocument = if kind == ProxyProviderKind::Inline {
             MihomoProviderDocument {
                 proxies: provider.payload.ok_or_else(|| {
@@ -3407,15 +3412,28 @@ fn convert_proxy_providers(
             }
         } else {
             match subscription::convert_provider_body(&name, &text)? {
-                Some(body) => {
-                    for (reason, count) in body.skipped {
+                Some(subscription::ProviderBody::Subscription {
+                    proxies,
+                    skipped,
+                    ignored,
+                }) => {
+                    wrapped_body = true;
+                    for (reason, count) in skipped {
                         warnings.push(format!(
                             "proxy provider `{name}` skipped {count} subscription line(s): {reason}"
                         ));
                     }
-                    MihomoProviderDocument {
-                        proxies: body.proxies,
+                    for (option, count) in ignored {
+                        warnings.push(format!(
+                            "proxy provider `{name}` ignored {count} unsupported subscription \
+                             option(s): {option}"
+                        ));
                     }
+                    MihomoProviderDocument { proxies }
+                }
+                Some(subscription::ProviderBody::WrappedDocument(proxies)) => {
+                    wrapped_body = true;
+                    MihomoProviderDocument { proxies }
                 }
                 None => crate::yaml::load(&text).map_err(|error| {
                     ConfigError::Invalid(format!(
@@ -3451,6 +3469,9 @@ fn convert_proxy_providers(
             .unwrap_or_default();
         let mut nodes = Vec::new();
         let mut name_bytes = 0usize;
+        // Entries removed by the operator's own filters. Operator intent is the
+        // only reason a wrapped subscription body may publish no nodes.
+        let mut filtered = 0usize;
         for mut proxy in document.proxies {
             // Provider `exclude-type` matches the declared type token, and it
             // applies before name validation so excluded nodes stay inert.
@@ -3458,6 +3479,7 @@ fn convert_proxy_providers(
                 if decorated_is_global(&proxy.name, prefix, suffix) {
                     return Err(skipped_global());
                 }
+                filtered += 1;
                 continue;
             }
             let source_name = proxy.name.clone();
@@ -3468,6 +3490,7 @@ fn convert_proxy_providers(
                 if decorated_is_global(&source_name, prefix, suffix) {
                     return Err(skipped_global());
                 }
+                filtered += 1;
                 continue;
             }
             if let Some(filter) = &exclude
@@ -3476,6 +3499,7 @@ fn convert_proxy_providers(
                 if decorated_is_global(&source_name, prefix, suffix) {
                     return Err(skipped_global());
                 }
+                filtered += 1;
                 continue;
             }
             let final_name = if prefix.is_empty() && suffix.is_empty() {
@@ -3524,6 +3548,12 @@ fn convert_proxy_providers(
             } else if final_name.eq_ignore_ascii_case("GLOBAL") {
                 return Err(skipped_global());
             }
+        }
+        if wrapped_body && nodes.is_empty() && filtered == 0 {
+            return Err(ConfigError::Invalid(format!(
+                "proxy provider `{name}` subscription body contains no usable proxy node \
+                 [provider-subscription-unusable]"
+            )));
         }
 
         let (url, interval_secs, headers, proxy) = match kind {

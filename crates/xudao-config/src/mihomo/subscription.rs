@@ -14,8 +14,11 @@
 //! must not panic, and no error echoes a credential.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use base64::Engine as _;
+use serde::Deserialize;
+use serde::de::{self, MapAccess, Visitor};
 use serde_json::Value as Json;
 use serde_yaml_ng::{Mapping, Value};
 
@@ -38,10 +41,20 @@ const MAX_REPORTED_REASONS: usize = 8;
 /// A whole-body Base64 layer never decodes to more bytes than the body limit.
 const MAX_DECODED_BYTES: usize = crate::MAX_PROVIDER_BYTES as usize;
 
-/// A converted subscription body plus aggregated per-reason skip counts.
-pub(super) struct SubscriptionBody {
-    pub(super) proxies: Vec<MihomoProxy>,
-    pub(super) skipped: Vec<(String, usize)>,
+/// A converted provider body.
+pub(super) enum ProviderBody {
+    /// A newline-separated URI list, plain or wrapped in one whole-body Base64
+    /// layer. Every entry is a node the operator expects to use, so the caller
+    /// must reject the provider when conversion leaves none of them usable.
+    Subscription {
+        proxies: Vec<MihomoProxy>,
+        skipped: Vec<(String, usize)>,
+        ignored: Vec<(String, usize)>,
+    },
+    /// One whole-body Base64 layer wrapping a YAML provider document. Ordinary
+    /// node filtering applies, but the wrapper itself declares a subscription, so
+    /// the caller still requires at least one usable node from it.
+    WrappedDocument(Vec<MihomoProxy>),
 }
 
 /// Convert a provider body written as a URI list or as whole-body Base64.
@@ -53,7 +66,7 @@ pub(super) struct SubscriptionBody {
 pub(super) fn convert_provider_body(
     name: &str,
     text: &str,
-) -> Result<Option<SubscriptionBody>, ConfigError> {
+) -> Result<Option<ProviderBody>, ConfigError> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     if text.trim().is_empty() {
         return Err(ConfigError::Invalid(format!(
@@ -76,10 +89,7 @@ pub(super) fn convert_provider_body(
     // One whole-body Base64 layer may also wrap a mihomo provider document.
     let document: MihomoProviderDocument =
         crate::yaml::load(&decoded).map_err(|_| invalid_body(name))?;
-    Ok(Some(SubscriptionBody {
-        proxies: document.proxies,
-        skipped: Vec::new(),
-    }))
+    Ok(Some(ProviderBody::WrappedDocument(document.proxies)))
 }
 
 fn invalid_body(name: &str) -> ConfigError {
@@ -148,9 +158,10 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
         .ok()
 }
 
-fn parse_uri_body(name: &str, text: &str) -> Result<SubscriptionBody, ConfigError> {
+fn parse_uri_body(name: &str, text: &str) -> Result<ProviderBody, ConfigError> {
     let mut proxies = Vec::new();
     let mut skipped: BTreeMap<String, usize> = BTreeMap::new();
+    let mut ignored: BTreeMap<String, usize> = BTreeMap::new();
     let mut names = NameBook::default();
     for (index, raw) in text.lines().enumerate() {
         let line = raw.trim();
@@ -165,7 +176,7 @@ fn parse_uri_body(name: &str, text: &str) -> Result<SubscriptionBody, ConfigErro
             count_skip(&mut skipped, "line is not a proxy URI");
             continue;
         };
-        let node = match build_node(&scheme.to_ascii_lowercase(), rest) {
+        let mut node = match build_node(&scheme.to_ascii_lowercase(), rest) {
             Ok(node) => node,
             Err(reason) => {
                 count_skip(&mut skipped, &reason);
@@ -183,6 +194,9 @@ fn parse_uri_body(name: &str, text: &str) -> Result<SubscriptionBody, ConfigErro
             count_skip(&mut skipped, "unresolvable duplicate node name");
             continue;
         };
+        for key in std::mem::take(&mut node.ignored) {
+            count_skip(&mut ignored, &key);
+        }
         let proxy: MihomoProxy =
             serde_yaml_ng::from_value(node.finish(&node_name)).map_err(|_| {
                 ConfigError::Invalid(format!(
@@ -199,9 +213,10 @@ fn parse_uri_body(name: &str, text: &str) -> Result<SubscriptionBody, ConfigErro
              [provider-subscription-empty]"
         )));
     }
-    Ok(SubscriptionBody {
+    Ok(ProviderBody::Subscription {
         proxies,
         skipped: bounded_reasons(skipped),
+        ignored: bounded_reasons(ignored),
     })
 }
 
@@ -279,6 +294,9 @@ struct Node {
     port: u16,
     name: Option<String>,
     fields: Mapping,
+    /// Options the URI declared that have no engine equivalent and no security
+    /// or egress effect. They are reported instead of being applied silently.
+    ignored: Vec<String>,
 }
 
 impl Node {
@@ -289,6 +307,7 @@ impl Node {
             port,
             name: None,
             fields: Mapping::new(),
+            ignored: Vec::new(),
         }
     }
 
@@ -302,6 +321,15 @@ impl Node {
 
     fn flag(&mut self, key: &str, value: bool) {
         self.set(key, Value::Bool(value));
+    }
+
+    fn ignore_option(&mut self, name: &str) {
+        if name.len() > MAX_QUERY_KEY_BYTES || !name.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return;
+        }
+        if !self.ignored.iter().any(|existing| existing == name) {
+            self.ignored.push(name.to_owned());
+        }
     }
 
     fn fallback_name(&self) -> String {
@@ -438,6 +466,12 @@ impl Query {
             }
             node.set(&key, Value::from(value));
         }
+    }
+
+    /// Consume every remaining parameter. Schemes whose typed converter rejects
+    /// unknown active options classify them here instead of forwarding them.
+    fn remaining(self) -> impl Iterator<Item = (String, String)> {
+        self.values.into_iter()
     }
 }
 
@@ -638,40 +672,75 @@ fn node_vmess(rest: &str) -> Result<Node, String> {
     let (body, _) = split_fragment(rest)?;
     let decoded = decode_base64(body.trim()).ok_or("vmess payload is not Base64")?;
     let text = String::from_utf8(decoded).map_err(|_| "vmess payload is not UTF-8")?;
-    let json: Json = serde_json::from_str(&text).map_err(|_| "vmess payload is not JSON")?;
-    let fields = json
-        .as_object()
-        .ok_or("vmess payload is not a JSON object")?;
-    let field = |key: &str| fields.get(key).and_then(json_scalar);
+    // Repeated keys cannot be resolved by guessing which occurrence wins.
+    let VmessFields(fields) = match serde_json::from_str::<VmessFields>(&text) {
+        Ok(fields) => fields,
+        Err(_) => {
+            // A payload that a plain JSON parse accepts but the duplicate-aware
+            // parse does not states one setting twice.
+            return Err(match serde_json::from_str::<Json>(&text) {
+                Ok(Json::Object(_)) => "vmess payload repeats a field",
+                _ => "vmess payload is not a JSON object",
+            }
+            .to_owned());
+        }
+    };
 
-    let server = field("add").ok_or("vmess entry is missing the server")?;
+    let server = scalar_field(&fields, "add")?.ok_or("vmess entry is missing the server")?;
     validate_host(&server)?;
-    let port = field("port")
+    let port = scalar_field(&fields, "port")?
         .and_then(|port| port.trim().parse::<u16>().ok())
         .filter(|port| *port != 0)
         .ok_or("vmess entry has an invalid port")?;
-    let uuid = field("id").ok_or("vmess entry is missing the uuid")?;
+    let uuid = scalar_field(&fields, "id")?.ok_or("vmess entry is missing the uuid")?;
     if uuid.is_empty() {
         return Err("vmess entry has an empty uuid".to_owned());
     }
 
     let mut node = Node::new("vmess", &server, port);
-    node.name = field("ps")
+    node.name = scalar_field(&fields, "ps")?
         .map(|name| sanitize_name(name.trim()))
         .filter(|name| !name.is_empty());
     node.text("uuid", &uuid);
-    if let Some(cipher) = field("scy").or_else(|| field("security"))
+    if let Some(cipher) = scalar_alias(&fields, &["scy", "security"])?
         && !cipher.trim().is_empty()
     {
         node.text("cipher", cipher.trim());
     }
-    if let Some(alter_id) = field("aid").and_then(|aid| aid.trim().parse::<u32>().ok())
+    if let Some(alter_id) =
+        scalar_field(&fields, "aid")?.and_then(|aid| aid.trim().parse::<u32>().ok())
         && alter_id != 0
     {
         // The typed converter reports and skips a non-zero alterId.
         node.set("alterId", Value::from(alter_id));
     }
-    let tls = match field("tls").map(|value| value.trim().to_ascii_lowercase()) {
+
+    // Trust material and security extensions the engine cannot enforce make the
+    // connection silently weaker, so the entry is rejected instead.
+    for key in [
+        "pinnedPeerCertificateChainSha256",
+        "pinned-peer-cert-sha256",
+        "pinned_peer_cert_sha256",
+        "certificate",
+        "ca",
+        "ca-str",
+        "client-cert",
+        "client-key",
+        "private-key",
+        "public-key",
+        "ech",
+        "ech-opts",
+        "reality-opts",
+    ] {
+        if fields.get(key).is_some_and(json_active) {
+            return Err(
+                "vmess entry requests a security option the engine cannot enforce".to_owned(),
+            );
+        }
+    }
+
+    // A non-null non-scalar TLS field is a declared setting, never an omission.
+    let tls = match scalar_field(&fields, "tls")?.map(|value| value.trim().to_ascii_lowercase()) {
         None => false,
         Some(value) if value.is_empty() || matches!(value.as_str(), "none" | "false" | "0") => {
             false
@@ -682,40 +751,74 @@ fn node_vmess(rest: &str) -> Result<Node, String> {
     if tls {
         node.flag("tls", true);
     }
-    if let Some(insecure) = field("allowInsecure").or_else(|| field("insecure")) {
+    if let Some(insecure) = scalar_alias(
+        &fields,
+        &[
+            "allowInsecure",
+            "allowinsecure",
+            "insecure",
+            "skip-cert-verify",
+        ],
+    )? {
         node.flag("skip-cert-verify", parse_flag(&insecure)?);
     }
-    if let Some(fingerprint) = field("fp").filter(|fp| !fp.trim().is_empty()) {
-        node.text("client-fingerprint", fingerprint.trim());
+    if let Some(fingerprint) = scalar_field(&fields, "fp")?
+        .map(|fp| fp.trim().to_owned())
+        .filter(|fp| !fp.is_empty() && !fp.eq_ignore_ascii_case("none"))
+    {
+        node.text("client-fingerprint", &fingerprint);
     }
-    if let Some(alpn) = field("alpn").filter(|alpn| !alpn.trim().is_empty()) {
-        set_alpn(&mut node, alpn.trim());
+    if let Some(fingerprint) = scalar_field(&fields, "fingerprint")?
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("none"))
+    {
+        if is_hex_pin(&fingerprint) {
+            return Err(
+                "vmess entry requests a certificate pin the engine cannot enforce".to_owned(),
+            );
+        }
+        // A profile name only shapes the ClientHello and has no pinning effect.
+        node.text("client-fingerprint", &fingerprint);
+    }
+    if let Some(alpn) = text_field(&fields, "alpn")? {
+        set_alpn(&mut node, &alpn);
     }
 
-    let host = field("host").filter(|host| !host.trim().is_empty());
-    let path = field("path").filter(|path| !path.trim().is_empty());
-    let sni = field("sni").filter(|sni| !sni.trim().is_empty());
+    let host = scalar_field(&fields, "host")?
+        .map(|host| host.trim().to_owned())
+        .filter(|host| !host.is_empty());
+    let path = scalar_field(&fields, "path")?
+        .map(|path| path.trim().to_owned())
+        .filter(|path| !path.is_empty());
+    let sni = scalar_field(&fields, "sni")?
+        .map(|sni| sni.trim().to_owned())
+        .filter(|sni| !sni.is_empty());
     let sni = match sni {
         Some(sni) => Some(sni),
         None if !tls => None,
         None => host.as_deref().and_then(host_to_sni),
     };
     if let Some(sni) = sni {
-        node.text("sni", sni.trim());
+        node.text("sni", &sni);
     }
 
-    let network = field("net")
+    let network = scalar_field(&fields, "net")?
         .map(|net| net.trim().to_ascii_lowercase())
         .unwrap_or_default();
+    let header_type = scalar_alias(
+        &fields,
+        &["type", "headerType", "headertype", "header-type"],
+    )?;
     match network.as_str() {
         "" | "tcp" => {
-            // A non-empty legacy obfuscation header type is not implemented and
-            // is reported as an ignored field instead of being dropped.
-            if let Some(header) = field("type").filter(|header| {
-                let header = header.trim().to_ascii_lowercase();
-                !header.is_empty() && header != "none"
+            // A TCP header obfuscation mode changes the wire format. The engine
+            // has no such mode, so the node is rejected instead of being
+            // downgraded to plain VMess over TCP.
+            if header_type.as_deref().is_some_and(|header| {
+                let header = header.trim();
+                !header.is_empty() && !header.eq_ignore_ascii_case("none")
             }) {
-                node.text("header-type", header.trim());
+                return Err("vmess entry requires unsupported TCP header obfuscation".to_owned());
             }
             node.text("network", "tcp");
         }
@@ -753,7 +856,154 @@ fn node_vmess(rest: &str) -> Result<Node, String> {
         // converter reports and skips the node rather than silently changing it.
         other => node.text("network", other),
     }
+
+    for key in fields.keys() {
+        if !VMESS_CONSUMED_KEYS.contains(&key.to_ascii_lowercase().as_str()) {
+            node.ignore_option(key);
+        }
+    }
     Ok(node)
+}
+
+/// VMess payload fields. A plain JSON value map would silently collapse repeated
+/// keys, so the payload is parsed through a visitor that rejects them.
+struct VmessFields(BTreeMap<String, Json>);
+
+impl<'de> Deserialize<'de> for VmessFields {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct FieldsVisitor;
+
+        impl<'de> Visitor<'de> for FieldsVisitor {
+            type Value = VmessFields;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a VMess JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut fields = BTreeMap::new();
+                while let Some((key, value)) = map.next_entry::<String, Json>()? {
+                    if fields.insert(key, value).is_some() {
+                        return Err(de::Error::custom("repeated VMess field"));
+                    }
+                }
+                Ok(VmessFields(fields))
+            }
+        }
+
+        deserializer.deserialize_map(FieldsVisitor)
+    }
+}
+
+const VMESS_CONSUMED_KEYS: &[&str] = &[
+    "v",
+    "ps",
+    "add",
+    "port",
+    "id",
+    "aid",
+    "scy",
+    "security",
+    "net",
+    "type",
+    "headertype",
+    "header-type",
+    "host",
+    "path",
+    "tls",
+    "sni",
+    "alpn",
+    "fp",
+    "allowinsecure",
+    "insecure",
+    "skip-cert-verify",
+    "fingerprint",
+];
+
+/// A scalar field. A present non-scalar value is a declared setting, so it is an
+/// error instead of being silently treated as absent.
+fn scalar_field(fields: &BTreeMap<String, Json>, key: &str) -> Result<Option<String>, String> {
+    match fields.get(key) {
+        None | Some(Json::Null) => Ok(None),
+        Some(value) => json_scalar(value)
+            .map(Some)
+            .ok_or_else(|| "vmess entry uses a non-scalar field".to_owned()),
+    }
+}
+
+/// Several spellings may carry one setting, but they must not disagree.
+fn scalar_alias(fields: &BTreeMap<String, Json>, keys: &[&str]) -> Result<Option<String>, String> {
+    let mut found: Option<String> = None;
+    for key in keys {
+        let Some(value) = scalar_field(fields, key)? else {
+            continue;
+        };
+        match &found {
+            Some(existing) if *existing != value => {
+                return Err("vmess entry has conflicting fields".to_owned());
+            }
+            Some(_) => {}
+            None => found = Some(value),
+        }
+    }
+    Ok(found)
+}
+
+/// A comma-separated list field that also accepts a JSON array.
+fn text_field(fields: &BTreeMap<String, Json>, key: &str) -> Result<Option<String>, String> {
+    let Some(value) = fields.get(key) else {
+        return Ok(None);
+    };
+    let values = match value {
+        Json::Null => return Ok(None),
+        Json::Array(items) => items
+            .iter()
+            .map(|item| {
+                json_scalar(item).ok_or_else(|| "vmess entry uses a non-scalar field".to_owned())
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        other => vec![
+            json_scalar(other).ok_or_else(|| "vmess entry uses a non-scalar field".to_owned())?,
+        ],
+    };
+    let values: Vec<&str> = values
+        .iter()
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .collect();
+    Ok((!values.is_empty()).then(|| values.join(",")))
+}
+
+fn json_active(value: &Json) -> bool {
+    match value {
+        Json::Null => false,
+        Json::Bool(flag) => *flag,
+        Json::Number(number) => number.as_f64().is_some_and(|value| value != 0.0),
+        Json::String(text) => is_active(text),
+        Json::Array(items) => !items.is_empty(),
+        Json::Object(fields) => !fields.is_empty(),
+    }
+}
+
+fn is_hex_pin(value: &str) -> bool {
+    let mut digits = 0;
+    for byte in value.bytes() {
+        if byte == b':' {
+            continue;
+        }
+        if !byte.is_ascii_hexdigit() {
+            return false;
+        }
+        digits += 1;
+    }
+    digits == 64
 }
 
 fn node_vless(rest: &str) -> Result<Node, String> {
@@ -771,7 +1021,8 @@ fn node_vless(rest: &str) -> Result<Node, String> {
     let public_key = query.take(&["pbk", "public-key"])?;
     let mut tls = false;
     let mut reality = public_key.is_some();
-    if let Some(security) = query.take(&["security"])? {
+    let security = query.take(&["security"])?;
+    if let Some(security) = security.as_deref() {
         match security.trim().to_ascii_lowercase().as_str() {
             "" | "none" => {}
             "tls" | "xtls" => tls = true,
@@ -784,6 +1035,15 @@ fn node_vless(rest: &str) -> Result<Node, String> {
     }
     if reality {
         tls = true;
+    }
+    // A raw `tls` parameter may add TLS only when the URI declared no security
+    // mode at all; it can never contradict the selected mode.
+    if let Some(explicit) = query.flag(&["tls"])? {
+        match (explicit, tls) {
+            (true, false) if security.is_none() => tls = true,
+            (explicit, tls) if explicit == tls => {}
+            _ => return Err("VLESS entry has conflicting TLS parameters".to_owned()),
+        }
     }
     node.flag("tls", tls);
     if reality {
@@ -927,6 +1187,11 @@ fn node_trojan(rest: &str) -> Result<Node, String> {
         "reality" => reality = true,
         _ => return Err("trojan entry uses an unsupported security mode".to_owned()),
     }
+    // Trojan is always carried over TLS; a URI that asks for plaintext can only
+    // be honoured by a different protocol, so it is rejected.
+    if matches!(query.flag(&["tls"])?, Some(false)) {
+        return Err("trojan entry disables its mandatory TLS transport".to_owned());
+    }
     if reality {
         let public_key = public_key
             .map(|key| key.trim().to_owned())
@@ -1011,6 +1276,21 @@ fn node_hysteria2(rest: &str) -> Result<Node, String> {
     node.text("password", &credential);
     let mut query = parts.query;
 
+    // Hysteria2 is QUIC over TLS only; a URI that selects another security mode
+    // or disables TLS cannot be honoured by the engine.
+    if let Some(security) = query
+        .take(&["security"])?
+        .map(|security| security.trim().to_ascii_lowercase())
+        .filter(|security| !security.is_empty())
+    {
+        match security.as_str() {
+            "tls" | "xtls" => {}
+            _ => return Err("hysteria2 entry declares a non-TLS security mode".to_owned()),
+        }
+    }
+    if matches!(query.flag(&["tls"])?, Some(false)) {
+        return Err("hysteria2 entry disables its mandatory TLS transport".to_owned());
+    }
     if let Some(sni) = query
         .take(&["sni", "peer", "servername", "server-name"])?
         .map(|sni| sni.trim().to_owned())
@@ -1026,16 +1306,23 @@ fn node_hysteria2(rest: &str) -> Result<Node, String> {
     ])? {
         node.flag("skip-cert-verify", insecure);
     }
-    let obfs_credential = query.take(&["obfs-password", "obfspassword"])?;
     let obfs = query
         .take(&["obfs"])?
         .map(|obfs| obfs.trim().to_owned())
-        .filter(|obfs| !obfs.is_empty());
+        .filter(|obfs| is_active(obfs));
+    let obfs_credential = query
+        .take(&["obfs-password", "obfspassword"])?
+        .filter(|password| !password.is_empty());
     match obfs {
         Some(obfs) => {
-            node.text("obfs", &obfs);
-            if let Some(obfs_credential) = obfs_credential.filter(|pass| !pass.is_empty()) {
-                node.text("obfs-password", &obfs_credential);
+            // Obfuscation without its credential would silently send
+            // unobfuscated QUIC frames, so the entry is rejected instead.
+            match obfs_credential {
+                Some(secret) => {
+                    node.text("obfs", &obfs);
+                    node.text("obfs-password", &secret);
+                }
+                None => return Err("hysteria2 entry requires an obfs credential".to_owned()),
             }
         }
         None => {
@@ -1069,8 +1356,11 @@ fn node_hysteria2(rest: &str) -> Result<Node, String> {
         node.text("hop-interval", &interval);
     }
     // Bandwidth hints are accepted for compatibility and have no xudao effect.
-    let _ = query.take(&["up"])?;
-    let _ = query.take(&["down"])?;
+    for name in ["up", "down"] {
+        if query.take(&[name])?.is_some() {
+            node.ignore_option(name);
+        }
+    }
     query.drain_into(&mut node);
     Ok(node)
 }
@@ -1110,6 +1400,21 @@ fn node_tuic(rest: &str) -> Result<Node, String> {
     node.flag("udp", true);
     let mut query = parts.query;
 
+    // TUIC is QUIC over TLS only; a URI that selects another security mode or
+    // disables TLS cannot be honoured by the engine.
+    if let Some(security) = query
+        .take(&["security"])?
+        .map(|security| security.trim().to_ascii_lowercase())
+        .filter(|security| !security.is_empty())
+    {
+        match security.as_str() {
+            "tls" | "xtls" => {}
+            _ => return Err("TUIC entry declares a non-TLS security mode".to_owned()),
+        }
+    }
+    if matches!(query.flag(&["tls"])?, Some(false)) {
+        return Err("TUIC entry disables its mandatory TLS transport".to_owned());
+    }
     if let Some(sni) = query
         .take(&["sni", "peer", "servername", "server-name"])?
         .map(|sni| sni.trim().to_owned())
@@ -1203,6 +1508,25 @@ fn node_tuic(rest: &str) -> Result<Node, String> {
             "interface-name",
             "routing-mark",
             "ip-version",
+            "dialer-proxy",
+            "ip",
+        ][..],
+        &[
+            "network",
+            "transport",
+            "ws",
+            "ws-opts",
+            "ws-path",
+            "ws-headers",
+        ][..],
+        &[
+            "http",
+            "http-opts",
+            "h2",
+            "h2-opts",
+            "http2",
+            "grpc",
+            "grpc-opts",
         ][..],
     ] {
         if let Some(value) = query.take(names)?
@@ -1211,20 +1535,87 @@ fn node_tuic(rest: &str) -> Result<Node, String> {
             return Err("TUIC entry requests an option the engine cannot enforce".to_owned());
         }
     }
+    // The TUIC converter rejects every option it cannot apply, so the remaining
+    // names are classified here instead of being dropped: known tuning hints are
+    // reported, and anything else is rejected because its effect is unknown.
+    for (name, value) in query.remaining() {
+        if !TUIC_TUNING_OPTIONS.contains(&name.as_str()) {
+            return Err("TUIC entry declares an option the engine cannot enforce".to_owned());
+        }
+        if is_active(&value) {
+            node.ignore_option(&name);
+        }
+    }
     Ok(node)
 }
 
-fn node_http(rest: &str, tls: bool) -> Result<Node, String> {
+/// TUIC query names that only tune pacing or session limits. The engine keeps
+/// its own values, so these are reported instead of being applied.
+const TUIC_TUNING_OPTIONS: &[&str] = &[
+    "congestion-control",
+    "congestion-controller",
+    "congestion",
+    "heartbeat-interval",
+    "request-timeout",
+    "max-open-streams",
+    "max-udp-relay-packet-size",
+    "initial-packet-size",
+    "max-idle-time",
+    "receive-window",
+    "receive-window-conn",
+    "recv-window",
+    "recv-window-conn",
+    "cwnd",
+    "bbr-profile",
+    "up",
+    "down",
+    "version",
+    "flow",
+    "packet-encoding",
+    "ports",
+    "mport",
+    "hop-interval",
+    "port-hopping",
+    "max-datagram-frame-size",
+    "udp-fragment",
+    "authenticated-length",
+    "global-padding",
+    "udp-over-stream-version",
+];
+
+fn node_http(rest: &str, scheme_tls: bool) -> Result<Node, String> {
     let parts = parse_parts(rest)?;
     let mut node = Node::new("http", parts.host, parts.port);
     node.name = parts.fragment;
+    let mut query = parts.query;
+    let security = query
+        .take(&["security"])?
+        .map(|security| security.trim().to_ascii_lowercase());
+    let security_tls = match security.as_deref() {
+        None => None,
+        Some("") | Some("tls" | "xtls") => Some(true),
+        Some("none" | "plain" | "plaintext") => Some(false),
+        Some(_) => return Err("HTTP entry uses an unsupported security mode".to_owned()),
+    };
+    let explicit = query.flag(&["tls"])?;
+    let tls = match (security_tls, explicit) {
+        (Some(requested), Some(flag)) if requested != flag => {
+            return Err("HTTP entry has conflicting TLS parameters".to_owned());
+        }
+        (Some(requested), _) => requested,
+        (None, explicit) => explicit.unwrap_or(scheme_tls),
+    };
+    if scheme_tls && !tls {
+        // An https proxy URL is TLS by definition; serving it as plaintext would
+        // relax the transport the URI selected.
+        return Err("HTTP entry selects plaintext for a TLS-only scheme".to_owned());
+    }
     if tls {
         // The engine has no HTTP CONNECT over TLS outbound. The typed converter
         // reports and skips it instead of silently downgrading to plaintext.
         node.flag("tls", true);
     }
     basic_credentials(&mut node, parts.userinfo)?;
-    let query = parts.query;
     query.drain_into(&mut node);
     Ok(node)
 }
@@ -1233,8 +1624,29 @@ fn node_socks(rest: &str) -> Result<Node, String> {
     let parts = parse_parts(rest)?;
     let mut node = Node::new("socks5", parts.host, parts.port);
     node.name = parts.fragment;
+    let mut query = parts.query;
+    let security = query
+        .take(&["security"])?
+        .map(|security| security.trim().to_ascii_lowercase());
+    let security_tls = match security.as_deref() {
+        None => None,
+        Some("") | Some("tls" | "xtls") => Some(true),
+        Some("none" | "plain" | "plaintext") => Some(false),
+        Some(_) => return Err("SOCKS5 entry uses an unsupported security mode".to_owned()),
+    };
+    let tls = match (security_tls, query.flag(&["tls"])?) {
+        (Some(requested), Some(flag)) if requested != flag => {
+            return Err("SOCKS5 entry has conflicting TLS parameters".to_owned());
+        }
+        (Some(requested), _) => requested,
+        (None, explicit) => explicit.unwrap_or(false),
+    };
+    if tls {
+        // The engine has no SOCKS5-over-TLS outbound. The typed converter reports
+        // and skips it instead of borrowing the plaintext transport.
+        node.flag("tls", true);
+    }
     basic_credentials(&mut node, parts.userinfo)?;
-    let query = parts.query;
     query.drain_into(&mut node);
     Ok(node)
 }
