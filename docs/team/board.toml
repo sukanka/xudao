@@ -2542,3 +2542,63 @@ depends_on = ["XUD-814"]
 write_scopes = []
 acceptance = "Verify the package, daemon and rollback guard, observe at least five minutes of passive health and recheck routing and local listeners."
 result = "All 11 samples from 04:04:54 to 04:09:54 UTC+8 passed over 300.129 seconds with zero automatic restarts. At 04:10:15 the integrator confirmed the accepted package and daemon, successful guard removal and unchanged LAN settings, local listener ownership, selections, gateway, dual-stack capture and domain block. No external LAN client was tested."
+
+[[tasks]]
+id = "XUD-885"
+title = "Prepare the first v0.2.21 candidate"
+owner = "dev"
+status = "done"
+depends_on = []
+write_scopes = ["Cargo.toml", "Cargo.lock", "android/app/build.gradle.kts", "packaging/arch/PKGBUILD"]
+acceptance = "Apply consistent release metadata after the bilingual highlights and verify stable release detection without changing dependencies."
+result = "XUD-880 confirmed the product base at 1e6e5ad. XUD-881 added both highlights in ad207be. After XUD-882, c73bd70 updated all 13 Rust packages, Arch and Android to 0.2.21, retained Arch pkgrel 1 and raised Android versionCode to 20. Dependencies stayed unchanged and all 14 release helper tests passed."
+
+[[tasks]]
+id = "XUD-899"
+title = "Review the corrected v0.2.21 candidate and start fresh CI checks"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-885"]
+write_scopes = []
+acceptance = "Verify the UDP observer test correction, unchanged release metadata and product-only history before starting checks on a separate branch."
+result = "After the XUD-887 candidate failed CI, XUD-893/894 investigated socket inheritance. XUD-895 isolated the test in b7d89fc. XUD-896 reapplied the original metadata at 1684eef. Only test code differs between the two candidate trees. The revised history excludes c73bd70 and contains one v0.2.21 release marker."
+
+[[tasks]]
+id = "XUD-897"
+title = "Recheck the corrected UDP observer test under concurrency"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-885"]
+write_scopes = []
+acceptance = "Repeat the same delayed-exec control and verify socket replacement and attribution checks under concurrent workloads."
+result = "The original fixture failed 10/10 paired runs. On 1684eef all 20 paired runs, 100 full library runs with 16 threads and 200 focused runs passed. XUD-898 verified 2,118 workspace tests and 21 compatibility cases on that revision."
+
+[[tasks]]
+id = "XUD-889"
+title = "Advance public master to the verified v0.2.21 revision"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-897", "XUD-899"]
+write_scopes = []
+acceptance = "Verify the candidate workflows and fast-forward only the reviewed product history, keeping private team records local."
+result = "CI, Android and Linux cross-builds passed on the first attempt at 1684eef. At 09:57:59 UTC+8 public master advanced 52 commits from a1d95c5 to that revision. GitHub published v0.2.21 as Latest at 10:04:45 with eight Linux packages and a checksum manifest."
+
+[[tasks]]
+id = "XUD-890"
+title = "Verify all nine v0.2.21 downloads"
+owner = "qa"
+status = "done"
+depends_on = ["XUD-889"]
+write_scopes = []
+acceptance = "Compare the published notes, file sizes, digests, package metadata and architectures. Exercise the extracted Arch executable in isolation."
+result = "Both languages matched the generated notes. All nine downloads (87,405,840 bytes) matched GitHub digests. All eight package checksums, ELF architectures and distribution metadata passed. The Arch x86_64 binary reported 0.2.21, accepted a valid configuration and rejected an invalid one."
+
+[[tasks]]
+id = "XUD-891"
+title = "Integrate the verified v0.2.21 release locally"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-890"]
+write_scopes = []
+acceptance = "Confirm the published revision, workflows and assets, remove only the two temporary candidate branches and preserve the private records."
+result = "The integrator removed both remote candidate branches atomically with exact revision leases. The other 41 public branches and tags were unchanged. Local merge a7cdf6c joined d7b240c and 1684eef, preserving all seven private files and the published product tree."

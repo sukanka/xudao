@@ -1,6 +1,36 @@
 # xudao project handoff
 
-## Current checkpoint · Hysteria2 and architecture review · 2026-12-30 (UTC+8)
+## Current checkpoint · v0.2.21 publication · 2026-12-30 (UTC+8)
+
+GitHub published [v0.2.21](https://github.com/sukanka/xudao/releases/tag/v0.2.21)
+as Latest at 10:04:45. The tag and public `master` point to
+`1684eef485441d8d6e26402c2473335c0d9f05ae`. XUD-889 advanced `master` at
+09:57:59 by 52 commits from `v0.2.20` (`a1d95c5`). The published history
+excludes the first candidate and private team records.
+
+The first CI run on `c73bd70` failed when the Linux process observer test
+tried to rebind a UDP socket (errno 98). A rerun limited to failed jobs passed.
+Local reproduction showed a concurrent child could retain the socket until
+`exec`. Commit `b7d89fc` isolated the test. See the [board](board.toml) for
+the independent stress tests on the replacement candidate.
+
+All six workflows on `1684eef` passed on the first attempt. The candidate
+ran CI and `master` ran Release. Both ran Linux cross-builds and Android
+checks, including APK builds and emulator tests. XUD-890 verified all nine
+downloads. XUD-891 independently confirmed these SHA-256 digests.
+
+- `SHA256SUMS` — `4d8ce881bb350891a454ef5a9b7eca230da95d6054052036f1b309fe004f352a`
+- Arch x86_64 package — `ec9d91d65544934181b5508eb14047aecf4c039aa1e44c861f2596daa2f7a918`
+
+XUD-891 removed both temporary remote branches and merged the release into
+local `master` at `a7cdf6c`. Keep the private history and team records local.
+IDs through XUD-899 are reserved. XUD-892 covers final review and cleanup of
+this release's temporary work.
+
+Publication left the installed service unchanged. The previous checkpoint's
+installation checks apply to the private Arch `0.2.20-3` build from `e7fd963`.
+
+## Hysteria2 and architecture review · 2026-12-30 (UTC+8)
 
 XUD-868 accepted the combined product on local `master` at `514d44d` and the
 private Arch package `0.2.20-3` built from `e7fd963`. Its successor `1e6e5ad`
