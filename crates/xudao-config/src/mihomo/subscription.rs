@@ -717,6 +717,9 @@ fn requires_enforcement(key: &str) -> bool {
 /// Check both URI leftovers and Base64-wrapped YAML after provider filtering.
 /// Only the typed schema can activate a setting that disables verification.
 pub(super) fn unsupported_constraint(proxy: &MihomoProxy) -> bool {
+    if unsupported_typed_options(proxy) {
+        return true;
+    }
     if let (Some(sni), Some(servername)) = (&proxy.sni, &proxy.servername)
         && !sni.eq_ignore_ascii_case(servername)
     {
@@ -732,6 +735,147 @@ pub(super) fn unsupported_constraint(proxy: &MihomoProxy) -> bool {
             _ => requires_enforcement(&key) && super::option_is_active(value),
         }
     })
+}
+
+// Deserialization removes known fields from `extra` even when the selected
+// adapter does not use them. Validate the effective node after overrides.
+// The regular adapter still validates the settings it implements, including
+// HTTP/SOCKS TLS, Shadowsocks plugins and VLESS REALITY.
+fn unsupported_typed_options(proxy: &MihomoProxy) -> bool {
+    let kind = proxy.kind.to_ascii_lowercase();
+    let kind = kind.as_str();
+    let basic = matches!(kind, "socks5" | "http");
+    let ss = matches!(kind, "ss" | "shadowsocks");
+    let stream = matches!(kind, "vless" | "vmess" | "trojan");
+    let hy2 = kind == "hysteria2";
+    if !basic && !ss && !stream && !hy2 && !matches!(kind, "direct" | "reject") {
+        // TUIC and SSH have their own strict field decoders.
+        return false;
+    }
+    let text = |value: &Option<String>| value.as_deref().is_some_and(|v| !v.trim().is_empty());
+    let active = |value: &Option<Value>| value.as_ref().is_some_and(super::option_is_active);
+    let mandatory_tls = hy2 || kind == "trojan";
+    let tls = proxy.tls.unwrap_or(mandatory_tls);
+    if (tls && !basic && !stream && !hy2)
+        || (!tls && mandatory_tls)
+        || (kind != "vless" && active(&proxy.reality_opts))
+        || (!tls
+            && (text(&proxy.sni)
+                || text(&proxy.servername)
+                || active(&proxy.fingerprint)
+                || proxy.skip_cert_verify == Some(true)))
+        || (kind != "vless"
+            && [proxy.flow.as_deref(), proxy.client_fingerprint.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("none")))
+    {
+        return true;
+    }
+
+    if (!basic && text(&proxy.username))
+        || (!basic && !ss && !mandatory_tls && text(&proxy.password))
+        || text(&proxy.auth)
+        || text(&proxy.auth_str)
+        || text(&proxy.protocol)
+        || text(&proxy.protocol_param)
+        || proxy.alter_id.is_some_and(|id| id != 0)
+        || (!ss && text(&proxy.method))
+        || (!ss && kind != "vmess" && text(&proxy.cipher))
+        || (ss
+            && proxy
+                .method
+                .as_ref()
+                .zip(proxy.cipher.as_ref())
+                .is_some_and(|(a, b)| a != b))
+    {
+        return true;
+    }
+    if matches!(kind, "vmess" | "vless") {
+        if proxy
+            .uuid
+            .as_deref()
+            .is_none_or(|id| uuid::Uuid::parse_str(id).is_err())
+        {
+            return true;
+        }
+    } else if text(&proxy.uuid) {
+        return true;
+    }
+    if kind == "vmess"
+        && proxy
+            .cipher
+            .as_deref()
+            .is_some_and(|cipher| !super::is_supported_vmess_cipher(cipher))
+    {
+        return true;
+    }
+
+    let network = proxy
+        .network
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let valid_network = match kind {
+        "socks5" | "http" | "ss" | "shadowsocks" => matches!(network.as_str(), "" | "tcp"),
+        "trojan" => matches!(network.as_str(), "" | "tcp" | "ws" | "grpc"),
+        "vmess" => matches!(network.as_str(), "" | "tcp" | "ws" | "http" | "h2" | "grpc"),
+        "hysteria2" => matches!(network.as_str(), "" | "quic" | "udp"),
+        "direct" | "reject" => network.is_empty() && !text(&proxy.server) && proxy.port.is_none(),
+        _ => true, // VLESS performs its own network and flow validation.
+    };
+    if !valid_network
+        || (!stream
+            && (proxy.http_opts.is_some()
+                || proxy.h2_opts.is_some()
+                || proxy.grpc_opts.is_some()
+                || proxy.ws_opts.is_some()
+                || text(&proxy.ws_path)
+                || proxy.ws_headers.as_ref().is_some_and(|v| !v.is_empty())))
+        || (text(&proxy.plugin) && !ss)
+        || (active(&proxy.plugin_opts) && (!ss || !text(&proxy.plugin)))
+        || (!hy2
+            && (active(&proxy.ports)
+                || active(&proxy.mport)
+                || active(&proxy.hop_interval)
+                || text(&proxy.obfs)
+                || text(&proxy.obfs_password)))
+        || (hy2 && text(&proxy.obfs) != text(&proxy.obfs_password))
+        || (hy2
+            && proxy
+                .obfs
+                .as_deref()
+                .is_some_and(|mode| !mode.eq_ignore_ascii_case("salamander")))
+        || (kind != "vless" && text(&proxy.packet_encoding))
+        || proxy.global_padding == Some(true)
+        || proxy.authenticated_length == Some(true)
+        || proxy.disable_mtu_discovery == Some(true)
+    {
+        return true;
+    }
+
+    // These transports have a fixed ALPN. Other VLESS combinations go
+    // through its own profile checks, including its explicit ALPN policy.
+    if kind != "vless"
+        && let Some(alpn) = proxy.alpn.as_ref().filter(|v| super::option_is_active(v))
+    {
+        let expected = if hy2 {
+            "h3"
+        } else if stream && tls && matches!(network.as_str(), "grpc" | "h2") {
+            "h2"
+        } else {
+            return true;
+        };
+        return match alpn {
+            Value::String(s) => s != expected,
+            Value::Sequence(items) => {
+                !matches!(items.as_slice(), [Value::String(s)] if s == expected)
+            }
+            _ => true,
+        };
+    }
+    false
 }
 
 fn node_vmess(rest: &str) -> Result<Node, String> {
