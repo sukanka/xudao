@@ -64,6 +64,7 @@ fn packet(port: u16, payload: &[u8]) -> UdpPacket<'_> {
     UdpPacket {
         src: v4_client(),
         dst: SocketAddr::from(([203, 0, 113, 5], port)),
+        dscp: None,
         payload,
     }
 }
@@ -410,6 +411,7 @@ fn hijacked_dns_uses_the_shared_budget_even_for_plain_handlers() {
         let other = relay.admit(UdpPacket {
             src: v6_client(),
             dst: SocketAddr::from((Ipv6Addr::LOCALHOST, 53)),
+            dscp: None,
             payload: b"uncaptured family",
         });
         assert!(

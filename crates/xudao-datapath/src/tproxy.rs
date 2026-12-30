@@ -17,6 +17,7 @@ use crate::nft;
 
 #[cfg(any(feature = "ebpf", test))]
 pub(crate) mod socket;
+mod syn;
 
 /// Maximum concurrent TCP sessions allowed by the process's soft `RLIMIT_NOFILE`.
 /// Reserve three quarters of the descriptors for outbounds and other services.
@@ -270,6 +271,7 @@ fn create_listener_with(listen: SocketAddr, ipv6_only: bool) -> Result<TcpListen
         socket.set_only_v6(true)?;
     }
     set_transparent(&socket, listen.is_ipv6())?;
+    syn::save(&socket);
     // The listening socket is intentionally left unmarked. Accepted sockets
     // are marked with OUTBOUND_MARK in `handle_connection`, so replies bypass
     // capture without being policy-routed to loopback.
@@ -454,8 +456,9 @@ async fn handle_connection(
     meta.client_remote = Some(original);
     let target = Target::new(TargetHost::Ip(original.ip()), original.port())
         .map_err(|error| DataPathError::OriginalDestination(error.to_string()))?;
+    let ingress = syn::ingress(&stream, meta.source, inbound_type);
     handler
-        .handle_tcp_with_inbound_type(target, Box::new(stream), meta, inbound_type)
+        .handle_tcp_with_ingress(target, Box::new(stream), meta, ingress)
         .await
         .map_err(DataPathError::TcpHandler)
 }

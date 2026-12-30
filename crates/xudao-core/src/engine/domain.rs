@@ -264,12 +264,25 @@ impl EngineState {
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn select_flow<'a>(
+        &'a self,
+        lookup: Lookup,
+        sniffed: Option<Sniffed>,
+        meta: &mut ConnectionMeta,
+        network: Network,
+    ) -> Result<(FlowTarget, Route<'a>), ProxyError> {
+        self.select_flow_with_ingress(lookup, sniffed, meta, network, &IngressMetadata::default())
+            .await
+    }
+
+    pub(super) async fn select_flow_with_ingress<'a>(
         &'a self,
         mut lookup: Lookup,
         sniffed: Option<Sniffed>,
         meta: &mut ConnectionMeta,
         network: Network,
+        ingress: &IngressMetadata,
     ) -> Result<(FlowTarget, Route<'a>), ProxyError> {
         #[cfg(target_os = "linux")]
         if self.blocks_udp_443(&lookup, network) {
@@ -428,7 +441,7 @@ impl EngineState {
             }
             None => None,
         };
-        let keys = self.balance_keys(flow.host.as_deref(), flow.target.ip(), meta);
+        let keys = self.balance_keys(flow.host.as_deref(), flow.target.ip(), meta, ingress);
         let route = self
             .resolve_policy_keyed(mode, &flow.target, network, policy, Some(keys))
             .inspect_err(|error| {

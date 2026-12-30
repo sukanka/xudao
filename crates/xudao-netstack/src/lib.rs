@@ -123,6 +123,7 @@ struct Tuple {
 pub struct FlowId {
     tuple: Tuple,
     generation: u64,
+    dscp: u8,
 }
 
 /// A flow is handed to the dispatcher after the final handshake ACK.
@@ -133,6 +134,13 @@ pub struct TcpFlow {
     pub original_dst: SocketAddr,
     pub stream: TcpStream,
     pub cancelled: oneshot::Receiver<()>,
+}
+
+impl TcpFlow {
+    /// DSCP from the first validated SYN of this flow incarnation, excluding ECN.
+    pub fn dscp(&self) -> u8 {
+        self.id.dscp
+    }
 }
 
 /// Packet pump interface. Drive with a monotonic clock, and call `poll` after
@@ -263,7 +271,7 @@ impl SmoltcpNetStack {
         StackInstant::from_millis(elapsed.min(i64::MAX as u128 / 1000) as i64)
     }
 
-    fn admit(&mut self, tuple: Tuple, now: Instant) {
+    fn admit(&mut self, tuple: Tuple, now: Instant, dscp: u8) {
         if self.flows.len() == self.limits.max_flows {
             self.stats.flow_limit += 1;
             return;
@@ -294,6 +302,7 @@ impl SmoltcpNetStack {
                 id: FlowId {
                     tuple,
                     generation: self.generation,
+                    dscp,
                 },
                 handshake_deadline: now + self.limits.handshake_timeout,
                 clean_deadline: None,
@@ -334,7 +343,13 @@ impl NetStack for SmoltcpNetStack {
         let time = self.time(now);
         if !self.flows.contains_key(&tuple) {
             if tcp.control == TcpControl::Syn && tcp.ack_number.is_none() {
-                self.admit(tuple, now);
+                // parse() validated the IP and TCP headers before admission.
+                let dscp = if tuple.client.is_ipv4() {
+                    packet[1] >> 2
+                } else {
+                    ((packet[0] & 0x0f) << 2) | (packet[1] >> 6)
+                };
+                self.admit(tuple, now, dscp);
             } else {
                 self.stats.unknown_tuple += 1;
             }

@@ -23,7 +23,7 @@ use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use crate::address::{decode_socks_addr, encode_socks_addr};
 use crate::error::{ProxyError, Result};
-use crate::inbound::{ConnectionMeta, InboundType, TrafficHandler};
+use crate::inbound::{ConnectionMeta, IngressMetadata, TrafficHandler};
 use crate::target::Target;
 use crate::udp::{MAX_UDP_DATAGRAM, UDP_CHANNEL_CAPACITY, UdpFlow};
 
@@ -460,13 +460,23 @@ impl Registration {
         meta: ConnectionMeta,
         handler: Arc<dyn TrafficHandler>,
         idle: Duration,
+        ingress: IngressMetadata,
     ) -> Result<()> {
         let id = self.id;
         let relay = self.relay.clone();
         let pin_endpoint = self.pin_endpoint;
-        Association::new(relay, control, meta, handler, idle, id, pin_endpoint)
-            .run(&mut self.datagrams)
-            .await
+        Association::new(
+            relay,
+            control,
+            meta,
+            handler,
+            idle,
+            id,
+            pin_endpoint,
+            ingress,
+        )
+        .run(&mut self.datagrams)
+        .await
     }
 }
 
@@ -534,6 +544,7 @@ struct Association {
     handler: Arc<dyn TrafficHandler>,
     socket: Arc<UdpSocket>,
     meta: ConnectionMeta,
+    ingress: IngressMetadata,
     events_tx: mpsc::Sender<AssociationEvent>,
     events_rx: mpsc::Receiver<AssociationEvent>,
     flows: FlowTable,
@@ -548,6 +559,7 @@ struct Association {
 }
 
 impl Association {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         relay: RelayHandle,
         control: TcpStream,
@@ -556,6 +568,7 @@ impl Association {
         idle: Duration,
         id: u64,
         pin_endpoint: bool,
+        ingress: IngressMetadata,
     ) -> Self {
         let socket = relay.socket();
         let (events_tx, events_rx) = mpsc::channel(ASSOCIATION_EVENT_CAPACITY);
@@ -566,6 +579,7 @@ impl Association {
             handler,
             socket,
             meta,
+            ingress,
             events_tx,
             events_rx,
             flows: FlowTable::default(),
@@ -739,6 +753,7 @@ impl Association {
             },
         };
         let handler = Arc::clone(&self.handler);
+        let ingress = self.ingress.clone();
         let socket = Arc::clone(&self.socket);
         let events = self.events_tx.clone();
         let reply_target = target.clone();
@@ -767,12 +782,7 @@ impl Association {
                     let _ = events.try_send(AssociationEvent::Activity);
                 }
             };
-            let handled = handler.handle_udp_with_inbound_type(
-                flow,
-                packets_rx,
-                replies,
-                InboundType::Socks5,
-            );
+            let handled = handler.handle_udp_with_ingress(flow, packets_rx, replies, ingress);
             let (handled, ()) = tokio::join!(handled, forward);
             if let Err(error) = handled {
                 tracing::debug!(
