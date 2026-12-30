@@ -924,6 +924,18 @@ impl ProviderConfigSource {
             result.config.provider_source = Some(Arc::new(source));
         }
         validate(&result.config, &mut result.warnings, format, embedded)?;
+        // The LAN classifier dispatches before the forwarded scope checks.
+        // Socket delivery and local TCP selection already follow their gates.
+        if result.config.ebpf.attachment_requested()
+            && let Some(tun) = &result.config.tun
+            && tun.enable
+            && forwarded_scope(tun)
+        {
+            result.config.ebpf.interfaces.clear();
+            result.warnings.push(
+                "forwarded eBPF classification disabled to enforce TUN capture scopes [ebpf-tun-scope]".into(),
+            );
+        }
         Ok(LoadedConfig {
             config: result.config,
             warnings: result.warnings,
@@ -1194,16 +1206,9 @@ pub(crate) fn validate(
                 )));
             }
         }
-        let scoped = !tun.route_address.is_empty()
-            || !tun.include_interface.is_empty()
-            || !tun.exclude_interface.is_empty()
-            || !tun.include_uid.is_empty()
-            || !tun.exclude_uid.is_empty()
-            || !tun.include_mac_address.is_empty()
-            || !tun.exclude_mac_address.is_empty();
-        if scoped && config.ebpf.any_attachment_requested() {
+        if config.ebpf.require && config.ebpf.attachment_requested() && forwarded_scope(tun) {
             return Err(ConfigError::Invalid(
-                "tun route, interface, UID and MAC scopes cannot be combined with eBPF capture paths; remove the scopes or the eBPF paths [ebpf-tun-scope]"
+                "required forwarded eBPF classification cannot enforce TUN route, interface or MAC scopes [ebpf-tun-scope]"
                     .to_string(),
             ));
         }
@@ -1302,6 +1307,14 @@ pub(crate) fn vpn_route_key(key: &str) -> bool {
     )
 }
 
+fn forwarded_scope(tun: &crate::TunConfig) -> bool {
+    !tun.route_address.is_empty()
+        || !tun.include_interface.is_empty()
+        || !tun.exclude_interface.is_empty()
+        || !tun.include_mac_address.is_empty()
+        || !tun.exclude_mac_address.is_empty()
+}
+
 fn validate_ebpf(config: &Config, warnings: &mut Vec<String>) -> Result<(), ConfigError> {
     let ebpf = &config.ebpf;
     if ebpf.max_rules == 0 {
@@ -1337,7 +1350,7 @@ fn validate_ebpf(config: &Config, warnings: &mut Vec<String>) -> Result<(), Conf
     let tun_device = config.tun.as_ref().and_then(|tun| tun.device.as_deref());
     let mut seen = BTreeSet::new();
     for interface in &ebpf.interfaces {
-        if !is_valid_linux_interface_name(interface) || matches!(interface.as_str(), "." | "..") {
+        if !is_valid_linux_interface_name(interface) {
             return Err(ConfigError::Invalid(format!(
                 "ebpf.interfaces entry `{interface}` is not a valid Linux interface name (1-15 characters: letters, digits, `_`, `-`, `.`)"
             )));
@@ -1396,7 +1409,7 @@ fn validate_ebpf(config: &Config, warnings: &mut Vec<String>) -> Result<(), Conf
 }
 
 fn is_valid_linux_interface_name(name: &str) -> bool {
-    !name.is_empty()
+    !matches!(name, "" | "." | "..")
         && name.len() <= 15
         && name
             .bytes()

@@ -441,6 +441,24 @@ fn start_inner(
     ipv6_only: (bool, bool),
     mode: CaptureMode,
 ) -> Result<HybridServer, DataPathError> {
+    if !options.include_interface.is_empty() && !options.exclude_interface.is_empty() {
+        return Err(DataPathError::NftCapture("conflicting interface scopes"));
+    }
+    for name in options
+        .include_interface
+        .iter()
+        .chain(&options.exclude_interface)
+    {
+        validate_device_name(name)?;
+    }
+    if options
+        .include_uid
+        .iter()
+        .chain(&options.exclude_uid)
+        .any(|(start, end)| start > end)
+    {
+        return Err(DataPathError::NftCapture("reversed UID range"));
+    }
     // A new TUN can inherit IPv6 settings different from all existing links.
     let ipv6_udp = ipv6_enabled()?;
     let (listener, listener_v6) =
@@ -1577,7 +1595,7 @@ impl TunDevice {
 }
 
 pub(crate) fn validate_device_name(name: &str) -> Result<(), DataPathError> {
-    if name.is_empty()
+    if matches!(name, "" | "." | "..")
         || name.len() >= libc::IFNAMSIZ
         || !name
             .bytes()
