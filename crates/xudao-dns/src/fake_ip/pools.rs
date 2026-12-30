@@ -137,7 +137,14 @@ impl FakeIpPools {
         // The IPv4-only contract resets ownership on a prefix change. Guard
         // transitions involving a second family, including a temporary disable.
         if self.v6.is_some() || next.v6.is_some() || !held.is_empty() {
-            hold_replaced(&self.v4, &next.v4, &mut held, now);
+            // Disabling the IPv6 pool retires the IPv4 LAN override too.
+            // Preserve answers issued under it even if the allocator survives.
+            let next_v4 = if self.v6.is_some() && next.v6.is_none() {
+                &None
+            } else {
+                &next.v4
+            };
+            hold_replaced(&self.v4, next_v4, &mut held, now);
             hold_replaced(&self.v6, &next.v6, &mut held, now);
         }
         check_range_limit(held.len())?;
@@ -188,6 +195,7 @@ fn handoff_family<A: PoolAddress>(
     now: Instant,
     eligible: &impl Fn(&str) -> bool,
 ) {
+    let retained = previous.as_ref().map(Pool::network);
     if let Some(old) = previous {
         old.handoff(next.as_mut(), now, eligible);
     }
@@ -195,7 +203,10 @@ fn handoff_family<A: PoolAddress>(
     if let Some(until) = held
         .iter()
         .filter(|(range, _)| {
-            range.contains(&pool.range.network()) || pool.range.contains(&range.network())
+            // A continuing allocator already carries its per-address holds.
+            // Its own timed LAN override is not a conflicting allocator.
+            !(retained == Some(*range) && pool.network() == *range)
+                && (range.contains(&pool.range.network()) || pool.range.contains(&range.network()))
         })
         .map(|(_, until)| *until)
         .max()

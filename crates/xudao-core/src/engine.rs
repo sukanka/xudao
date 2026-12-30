@@ -1109,8 +1109,12 @@ impl RunningGeneration {
             KernelStage::default()
         };
         #[cfg(target_os = "linux")]
-        if let Err(error) = set_fake_capture(self._hybrid.as_mut(), &mut self._tproxy, _state, true)
-        {
+        if let Err(error) = set_fake_capture(
+            self._hybrid.as_mut(),
+            &mut self._tproxy,
+            _state,
+            Some(_previous),
+        ) {
             self.restore_kernel(_previous, staged);
             return Err(error);
         }
@@ -1120,7 +1124,7 @@ impl RunningGeneration {
     fn restore_kernel(&mut self, _previous: &EngineState, _staged: KernelStage) {
         #[cfg(target_os = "linux")]
         if let Err(error) =
-            set_fake_capture(self._hybrid.as_mut(), &mut self._tproxy, _previous, false)
+            set_fake_capture(self._hybrid.as_mut(), &mut self._tproxy, _previous, None)
         {
             tracing::error!(%error, "cannot restore the previous Fake-IP capture ranges");
         }
@@ -1331,7 +1335,7 @@ impl RunningGeneration {
         // All active and potentially held networks were staged before publication.
         // Failure to refine them to exact deadlines leaves conservative capture.
         #[cfg(target_os = "linux")]
-        if let Err(error) = set_fake_capture(self._hybrid.as_mut(), &mut self._tproxy, state, false)
+        if let Err(error) = set_fake_capture(self._hybrid.as_mut(), &mut self._tproxy, state, None)
         {
             tracing::warn!(%error, "retaining staged Fake-IP capture ranges");
         }
@@ -2023,38 +2027,45 @@ fn set_fake_capture(
     hybrid: Option<&mut xudao_datapath::tun::HybridServer>,
     tproxy: &mut [xudao_datapath::tproxy::TproxyServer],
     state: &EngineState,
-    staging: bool,
+    previous: Option<&EngineState>,
 ) -> Result<(), CoreError> {
-    // Keep the existing IPv4-only capture contract. A dual-stack generation
-    // must override implicit LAN bypass for its private synthetic pools.
-    let active: Vec<_> = state
+    // Only an active IPv6 pool changes the implicit LAN bypass for new
+    // allocations. Existing DNS answers keep their own deadlines even when
+    // the last remaining reservation is IPv4 and Fake-IP has been disabled.
+    let active = state.resolver.fake_ip_ranges();
+    let mut ranges = Vec::new();
+    if active[1].is_some() {
+        ranges.extend(active.into_iter().flatten());
+    }
+    let held = previous
+        .unwrap_or(state)
         .resolver
-        .fake_ip_ranges()
-        .into_iter()
-        .flatten()
-        .collect();
-    let (ranges, held) = if !state
-        .fake_capture
-        .iter()
-        .any(|net| matches!(net, ipnet::IpNet::V6(_)))
-    {
-        (&[][..], &[][..])
-    } else if staging {
-        (state.fake_capture.as_slice(), &[][..])
-    } else {
-        (
-            active.as_slice(),
-            state.resolver.retired_fake_ip_deadlines(),
-        )
-    };
+        .retired_fake_ip_deadlines();
+    if let Some(previous) = previous {
+        let prior = previous.resolver.fake_ip_ranges();
+        // The old resolver can still issue answers until handoff. Already
+        // retired ranges must remain timed during staging and rollback.
+        if prior[1].is_some()
+            || active[1].is_some()
+            || held
+                .iter()
+                .any(|(_, until)| *until > std::time::Instant::now())
+        {
+            for net in prior.into_iter().flatten() {
+                if prior[1].is_some() || !active.contains(&Some(net)) {
+                    ranges.push(net);
+                }
+            }
+        }
+    }
     if let Some(server) = hybrid {
         server
-            .set_fake_ip_ranges(ranges, held)
+            .set_fake_ip_ranges(&ranges, held)
             .map_err(CoreError::Capture)?;
     }
     for server in tproxy {
         server
-            .set_fake_ip_ranges(ranges, held)
+            .set_fake_ip_ranges(&ranges, held)
             .map_err(CoreError::Capture)?;
     }
     Ok(())
@@ -2429,7 +2440,7 @@ impl Engine {
                 .inbounds
                 .iter()
                 .any(|inbound| inbound.transparent);
-        if transparent && state.resolver.fake_ip_ranges()[1].is_some() {
+        if transparent && !state.fake_capture.is_empty() {
             state.resolver.set_fake_ip_capture_pending(true);
         }
         let dns = start_dns(&state, dns_listen_addr(&state.config.dns)).await?;
@@ -2580,7 +2591,7 @@ impl Engine {
             }
         }
 
-        set_fake_capture(hybrid.as_mut(), &mut tproxy, &state, false)?;
+        set_fake_capture(hybrid.as_mut(), &mut tproxy, &state, None)?;
         // The hybrid relay and capture state must be ready before rule-based admission.
         // On a required failure the hybrid owner takes care of teardown.
         #[cfg(all(target_os = "linux", feature = "ebpf"))]
@@ -2738,11 +2749,7 @@ impl EngineState {
             .validate_live_fake_ip()
             .map_err(|source| CoreError::Dns { source })?;
         #[cfg(target_os = "linux")]
-        if self
-            .fake_capture
-            .iter()
-            .any(|net| matches!(net, ipnet::IpNet::V6(_)))
-        {
+        if !self.fake_capture.is_empty() {
             let tun = self.config.tun.as_ref().filter(|tun| tun.enable);
             if tun.is_some()
                 || self
@@ -2865,6 +2872,24 @@ impl EngineState {
             compile_fast_path_plan(&rules, &config, &fake_capture)
         } else {
             None
+        };
+        // The fast path excludes all active pools. The nft LAN override is
+        // narrower: a new legacy IPv4 pool alone does not activate it.
+        #[cfg(target_os = "linux")]
+        let fake_capture = {
+            let active = resolver.fake_ip_ranges();
+            let prior = previous_dns.unwrap_or(&resolver);
+            let retained = prior.retired_fake_ip_deadlines();
+            fake_capture
+                .into_iter()
+                .filter(|net| {
+                    active[1].is_some()
+                        || active[0] != Some(*net)
+                        || prior.fake_ip_ranges()[1].is_some()
+                            && prior.fake_ip_ranges()[0] == Some(*net)
+                        || retained.iter().any(|(old, _)| old == net)
+                })
+                .collect()
         };
         let dialer = Dialer::new(
             outbound_mark,

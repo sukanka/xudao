@@ -1321,7 +1321,11 @@ impl Resolver {
         let prior = old.fake_ip_ranges();
         if active[1].is_some() || prior[1].is_some() || !ranges.is_empty() {
             for net in prior.into_iter().flatten() {
-                if !active.contains(&Some(net)) && !ranges.contains(&net) {
+                // Removing IPv6 also retires the IPv4 LAN override, even
+                // if the IPv4 allocator itself continues on the same prefix.
+                let retiring =
+                    !active.contains(&Some(net)) || (prior[1].is_some() && active[1].is_none());
+                if retiring && !ranges.contains(&net) {
                     ranges.push(net);
                 }
             }
