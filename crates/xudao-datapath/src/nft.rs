@@ -1100,11 +1100,6 @@ fn capture_script(
         interface_scope_rules(scope),
         mac_scope_rules(scope)
     );
-    // The reply to a bypassed flow arrives on a different interface and has
-    // the opposite destination. Do not capture it as a new inbound flow.
-    if !forwarded_scope.is_empty() || !capture.route_exclude().is_empty() {
-        forwarded_scope.push_str("        ct state established ct direction reply return\n");
-    }
     if let (Routing::Manual { local_tcp }, Capture::Tun(tun)) = (switches.routing, capture) {
         return manual_script(
             &owner,
@@ -1119,6 +1114,9 @@ fn capture_script(
             &tcp_redirect,
         );
     }
+    // Built-in LAN bypasses also have replies to non-LAN clients. Keep the
+    // original direction eligible for capture, even on established UDP tuples.
+    forwarded_scope.push_str("        ct state established ct direction reply return\n");
     let strict_output = if switches.strict_route {
         // With the DNS service absent, plain DNS must keep working or the host
         // loses name resolution entirely. With it present, both output NAT and
