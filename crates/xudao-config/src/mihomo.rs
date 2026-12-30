@@ -3542,6 +3542,27 @@ fn convert_proxy_providers(
                 stats.skip("unsupported subscription transport, trust or routing option [proxy-unsupported-option]");
                 None
             } else {
+                if wrapped_body {
+                    // Compatibility hints have no effect on this adapter. Report
+                    // only fixed field names, never the subscription values.
+                    for (key, active) in [
+                        ("up", proxy.up.as_ref().is_some_and(option_is_active)),
+                        ("down", proxy.down.as_ref().is_some_and(option_is_active)),
+                        ("tfo", proxy.tfo == Some(true)),
+                        ("mptcp", proxy.mptcp == Some(true)),
+                        (
+                            "ip-version",
+                            proxy.ip_version.as_deref().is_some_and(|v| {
+                                v.eq_ignore_ascii_case("ipv4-prefer")
+                                    || v.eq_ignore_ascii_case("ipv6-prefer")
+                            }),
+                        ),
+                    ] {
+                        if active {
+                            stats.ignore(key);
+                        }
+                    }
+                }
                 convert_proxy(proxy, None, global_client_fingerprint, stats, warnings)?
             };
             if let Some(outbound) = outbound {

@@ -452,20 +452,50 @@ impl Query {
             .transpose()
     }
 
-    /// Move the remaining parameters into the typed proxy mapping, where the
-    /// existing converter reports them as ignored unsupported fields. A
-    /// parameter never replaces a resolved field, so one URI cannot override the
-    /// TLS and REALITY settings its own scheme parameters selected.
-    fn drain_into(self, node: &mut Node) {
+    /// Carry remaining options into the typed schema without overwriting the
+    /// URI authority, credentials or security settings already resolved.
+    fn drain_into(mut self, node: &mut Node) -> Result<(), String> {
+        if let Some(network) = self.take(&["type", "network"])? {
+            node.text("network", &network);
+        }
+        if let Some(skip) = self.flag(&[
+            "allowinsecure",
+            "allow-insecure",
+            "insecure",
+            "skip-cert-verify",
+        ])? {
+            node.flag("skip-cert-verify", skip);
+        }
         for (key, value) in self.values {
             if key.len() > MAX_QUERY_KEY_BYTES || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
-                continue;
+                return Err("invalid query parameter name".to_owned());
             }
-            if node.fields.contains_key(Value::from(key.as_str())) {
-                continue;
+            if matches!(key.as_str(), "server" | "port")
+                || node.fields.contains_key(Value::from(key.as_str()))
+            {
+                return Err("query parameter conflicts with a resolved URI field".to_owned());
             }
-            node.set(&key, Value::from(value));
+            match key.as_str() {
+                "mux" | "udp-over-tcp" => {
+                    if parse_flag(&value)? {
+                        node.flag(&key, true);
+                    }
+                }
+                "udp"
+                | "tls"
+                | "tfo"
+                | "mptcp"
+                | "global-padding"
+                | "authenticated-length"
+                | "disable-mtu-discovery"
+                | "packet-addr"
+                | "xudp" => {
+                    node.flag(&key, parse_flag(&value)?);
+                }
+                _ => node.text(&key, &value),
+            }
         }
+        Ok(())
     }
 
     /// Consume every remaining parameter. Schemes whose typed converter rejects
@@ -651,7 +681,7 @@ fn node_ss(rest: &str) -> Result<Node, String> {
     {
         node.text("plugin-opts", plugin_opts.trim());
     }
-    query.drain_into(&mut node);
+    query.drain_into(&mut node)?;
     Ok(node)
 }
 
@@ -680,11 +710,12 @@ fn requires_enforcement(key: &str) -> bool {
     key.starts_with("cert")
         || key.starts_with("clientcert")
         || key.starts_with("pinned")
+        || key.starts_with("tls")
+        || key.starts_with("reality")
         || matches!(
             key,
-            "tls"
-                | "tlsopts"
-                | "security"
+            "security"
+                | "encryption"
                 | "sni"
                 | "servername"
                 | "disablesni"
@@ -693,6 +724,8 @@ fn requires_enforcement(key: &str) -> bool {
                 | "skipcertverify"
                 | "namecertverify"
                 | "fingerprint"
+                | "clientfingerprint"
+                | "fp"
                 | "pin"
                 | "pinsha256"
                 | "ca"
@@ -701,16 +734,69 @@ fn requires_enforcement(key: &str) -> bool {
                 | "cafile"
                 | "capath"
                 | "clientkey"
+                | "key"
                 | "privatekey"
                 | "publickey"
+                | "pbk"
+                | "sid"
+                | "shortid"
                 | "ech"
                 | "echopts"
-                | "reality"
-                | "realityopts"
                 | "dialerproxy"
                 | "interfacename"
                 | "routingmark"
                 | "ipversion"
+                | "server"
+                | "address"
+                | "port"
+                | "ports"
+                | "mport"
+                | "hopinterval"
+                | "porthopping"
+                | "auth"
+                | "authstr"
+                | "user"
+                | "username"
+                | "password"
+                | "token"
+                | "id"
+                | "uuid"
+                | "alterid"
+                | "aid"
+                | "method"
+                | "cipher"
+                | "protocol"
+                | "protocolparam"
+                | "flow"
+                | "network"
+                | "net"
+                | "transport"
+                | "alpn"
+                | "obfs"
+                | "obfspassword"
+                | "plugin"
+                | "pluginopts"
+                | "pluginoptions"
+                | "mux"
+                | "smux"
+                | "packetencoding"
+                | "udpovertcp"
+                | "udpoverstream"
+                | "udprelaymode"
+                | "authenticatedlength"
+                | "globalpadding"
+                | "headers"
+                | "ws"
+                | "wsopts"
+                | "wsoptions"
+                | "wsheaders"
+                | "wspath"
+                | "http"
+                | "httpopts"
+                | "h2"
+                | "h2opts"
+                | "grpc"
+                | "grpcopts"
         )
 }
 
@@ -725,16 +811,65 @@ pub(super) fn unsupported_constraint(proxy: &MihomoProxy) -> bool {
     {
         return true;
     }
+    if let Some(ws) = &proxy.ws_opts
+        && let (Some(path), Some(legacy)) = (&ws.path, &proxy.ws_path)
+        && path != legacy
+    {
+        return true;
+    }
+    if let Some(smux) = &proxy.smux {
+        let Some(fields) = smux.as_mapping() else {
+            return true;
+        };
+        // SmuxInput consumes `enabled` and `protocol` exactly. Do not let an
+        // alternate spelling disable a requested mux or conceal a TLS option.
+        for (key, value) in fields {
+            let Some(key) = key.as_str() else { return true };
+            let folded = folded_key(key);
+            if !matches!(key, "enabled" | "protocol")
+                && (matches!(folded.as_str(), "enable" | "enabled")
+                    || requires_enforcement(&folded))
+                && super::option_is_active(value)
+            {
+                return true;
+            }
+        }
+    }
+    if proxy
+        .ws_opts
+        .as_ref()
+        .is_some_and(|o| unsupported_nested(&o.extra))
+        || proxy
+            .http_opts
+            .as_ref()
+            .is_some_and(|o| unsupported_nested(&o.extra))
+        || proxy
+            .h2_opts
+            .as_ref()
+            .is_some_and(|o| unsupported_nested(&o.extra))
+        || proxy
+            .grpc_opts
+            .as_ref()
+            .is_some_and(|o| unsupported_nested(&o.extra))
+    {
+        return true;
+    }
     proxy.extra.iter().any(|(key, value)| {
         let key = folded_key(key);
         match key.as_str() {
-            "headertype" => value.as_str().is_none_or(|header| {
-                !header.trim().is_empty() && !header.trim().eq_ignore_ascii_case("none")
+            "headertype" | "encryption" => value.as_str().is_none_or(|option| {
+                !option.trim().is_empty() && !option.trim().eq_ignore_ascii_case("none")
             }),
             "tls" | "allowinsecure" | "insecure" | "skipcertverify" => true,
             _ => requires_enforcement(&key) && super::option_is_active(value),
         }
     })
+}
+
+fn unsupported_nested<T>(fields: &BTreeMap<String, T>) -> bool {
+    fields
+        .keys()
+        .any(|key| requires_enforcement(&folded_key(key)))
 }
 
 // Deserialization removes known fields from `extra` even when the selected
@@ -896,13 +1031,14 @@ fn node_vmess(rest: &str) -> Result<Node, String> {
         }
     };
 
-    let server = scalar_field(&fields, "add")?.ok_or("vmess entry is missing the server")?;
+    let server = scalar_alias(&fields, &["add", "server", "address"])?
+        .ok_or("vmess entry is missing the server")?;
     validate_host(&server)?;
     let port = scalar_field(&fields, "port")?
         .and_then(|port| port.trim().parse::<u16>().ok())
         .filter(|port| *port != 0)
         .ok_or("vmess entry has an invalid port")?;
-    let uuid = scalar_field(&fields, "id")?.ok_or("vmess entry is missing the uuid")?;
+    let uuid = scalar_alias(&fields, &["id", "uuid"])?.ok_or("vmess entry is missing the uuid")?;
     if uuid.is_empty() {
         return Err("vmess entry has an empty uuid".to_owned());
     }
@@ -959,7 +1095,7 @@ fn node_vmess(rest: &str) -> Result<Node, String> {
         node.text("client-fingerprint", &fingerprint);
     }
     if let Some(alpn) = text_field(&fields, "alpn")? {
-        set_alpn(&mut node, &alpn);
+        set_alpn(&mut node, &alpn)?;
     }
 
     let host = scalar_field(&fields, "host")?
@@ -1085,8 +1221,11 @@ const VMESS_CONSUMED_KEYS: &[&str] = &[
     "v",
     "ps",
     "add",
+    "server",
+    "address",
     "port",
     "id",
+    "uuid",
     "aid",
     "alterid",
     "scy",
@@ -1302,18 +1441,7 @@ fn node_vless(rest: &str) -> Result<Node, String> {
         .take(&["alpn"])?
         .filter(|alpn| !alpn.trim().is_empty())
     {
-        set_alpn(&mut node, alpn.trim());
-    }
-    if let Some(insecure) = query.flag(&[
-        "allowinsecure",
-        "allow-insecure",
-        "insecure",
-        "skip-cert-verify",
-    ])? {
-        node.flag("skip-cert-verify", insecure);
-    }
-    if let Some(udp) = query.flag(&["udp"])? {
-        node.flag("udp", udp);
+        set_alpn(&mut node, alpn.trim())?;
     }
     let network = query
         .take(&["type", "network"])?
@@ -1326,7 +1454,7 @@ fn node_vless(rest: &str) -> Result<Node, String> {
         path.as_deref(),
         service_name.as_deref(),
     )?;
-    query.drain_into(&mut node);
+    query.drain_into(&mut node)?;
     Ok(node)
 }
 
@@ -1386,14 +1514,6 @@ fn node_trojan(rest: &str) -> Result<Node, String> {
     {
         node.text("sni", &sni);
     }
-    if let Some(insecure) = query.flag(&[
-        "allowinsecure",
-        "allow-insecure",
-        "insecure",
-        "skip-cert-verify",
-    ])? {
-        node.flag("skip-cert-verify", insecure);
-    }
     if let Some(fingerprint) = query
         .take(&["fp", "client-fingerprint"])?
         .map(|fingerprint| fingerprint.trim().to_owned())
@@ -1405,7 +1525,7 @@ fn node_trojan(rest: &str) -> Result<Node, String> {
         .take(&["alpn"])?
         .filter(|alpn| !alpn.trim().is_empty())
     {
-        set_alpn(&mut node, alpn.trim());
+        set_alpn(&mut node, alpn.trim())?;
     }
     let host = query
         .take(&["host"])?
@@ -1427,7 +1547,7 @@ fn node_trojan(rest: &str) -> Result<Node, String> {
         path.as_deref(),
         service_name.as_deref(),
     )?;
-    query.drain_into(&mut node);
+    query.drain_into(&mut node)?;
     Ok(node)
 }
 
@@ -1467,14 +1587,6 @@ fn node_hysteria2(rest: &str) -> Result<Node, String> {
         .filter(|sni| !sni.is_empty())
     {
         node.text("sni", &sni);
-    }
-    if let Some(insecure) = query.flag(&[
-        "allowinsecure",
-        "allow-insecure",
-        "insecure",
-        "skip-cert-verify",
-    ])? {
-        node.flag("skip-cert-verify", insecure);
     }
     let obfs = query
         .take(&["obfs"])?
@@ -1531,7 +1643,7 @@ fn node_hysteria2(rest: &str) -> Result<Node, String> {
             node.ignore_option(name);
         }
     }
-    query.drain_into(&mut node);
+    query.drain_into(&mut node)?;
     Ok(node)
 }
 
@@ -1709,6 +1821,9 @@ fn node_tuic(rest: &str) -> Result<Node, String> {
     // names are classified here instead of being dropped: known tuning hints are
     // reported, and anything else is rejected because its effect is unknown.
     for (name, value) in query.remaining() {
+        if name == "version" && value.trim() == "5" {
+            continue;
+        }
         if !TUIC_TUNING_OPTIONS.contains(&name.as_str()) {
             return Err("TUIC entry declares an option the engine cannot enforce".to_owned());
         }
@@ -1739,18 +1854,8 @@ const TUIC_TUNING_OPTIONS: &[&str] = &[
     "bbr-profile",
     "up",
     "down",
-    "version",
-    "flow",
-    "packet-encoding",
-    "ports",
-    "mport",
-    "hop-interval",
-    "port-hopping",
     "max-datagram-frame-size",
     "udp-fragment",
-    "authenticated-length",
-    "global-padding",
-    "udp-over-stream-version",
 ];
 
 fn node_http(rest: &str, scheme_tls: bool) -> Result<Node, String> {
@@ -1781,12 +1886,10 @@ fn node_http(rest: &str, scheme_tls: bool) -> Result<Node, String> {
         return Err("HTTP entry selects plaintext for a TLS-only scheme".to_owned());
     }
     if tls {
-        // The engine has no HTTP CONNECT over TLS outbound. The typed converter
-        // reports and skips it instead of silently downgrading to plaintext.
         node.flag("tls", true);
     }
     basic_credentials(&mut node, parts.userinfo)?;
-    query.drain_into(&mut node);
+    query.drain_into(&mut node)?;
     Ok(node)
 }
 
@@ -1812,12 +1915,10 @@ fn node_socks(rest: &str) -> Result<Node, String> {
         (None, explicit) => explicit.unwrap_or(false),
     };
     if tls {
-        // The engine has no SOCKS5-over-TLS outbound. The typed converter reports
-        // and skips it instead of borrowing the plaintext transport.
         node.flag("tls", true);
     }
     basic_credentials(&mut node, parts.userinfo)?;
-    query.drain_into(&mut node);
+    query.drain_into(&mut node)?;
     Ok(node)
 }
 
@@ -1841,20 +1942,22 @@ fn basic_credentials(node: &mut Node, userinfo: Option<&str>) -> Result<(), Stri
     Ok(())
 }
 
-fn set_alpn(node: &mut Node, raw: &str) {
+fn set_alpn(node: &mut Node, raw: &str) -> Result<(), String> {
     let mut values = Vec::new();
     for entry in raw
         .split(',')
         .map(str::trim)
         .filter(|entry| !entry.is_empty())
     {
-        if entry.len() <= 64 {
-            values.push(Value::from(entry));
+        if entry.len() > 64 {
+            return Err("ALPN identifier exceeds the length limit".to_owned());
         }
+        values.push(Value::from(entry));
     }
     if !values.is_empty() {
         node.set("alpn", Value::Sequence(values));
     }
+    Ok(())
 }
 
 fn apply_network(
