@@ -4,7 +4,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use aya::programs::tc::{SchedClassifier, TcAttachType};
 use serde_json::Value;
-use xudao_common::{FastPathPlan, FastPathRule, FastPathTcp};
+use xudao_common::{FastPathAction, FastPathPlan, FastPathRule, FastPathTcp};
 use xudao_ebpf::abi::PROXY_UDP4_MARK;
 
 use super::*;
@@ -268,8 +268,12 @@ fn admission_rules(plan: &FastPathPlan, ingress: &[u32], allow_udp: bool) -> Str
         if !rules.iter().any(|rule| rule.action.is_direct()) {
             continue;
         }
-        // Only the DIRECT default can overlap a more-specific exception in
-        // compiler output. Stop on those exceptions before testing DIRECT.
+        // A mark can outlive the generation that produced it: TC samples one
+        // plan and nftables evaluates the admission set of a later one. Return
+        // on every non-DIRECT prefix first, so a stale DIRECT mark can never be
+        // admitted where the current plan is a punt. Compiler output keeps the
+        // explicit prefixes disjoint; the exception set therefore only removes
+        // the synthesized /0 shadow and cannot hide an eligible destination.
         let default = rules
             .iter()
             .any(|rule| rule.action.is_direct() && rule.prefix.is_default());
@@ -281,14 +285,21 @@ fn admission_rules(plan: &FastPathPlan, ingress: &[u32], allow_udp: bool) -> Str
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        if default {
-            let exceptions = set(false);
-            if !exceptions.is_empty() {
-                let _ = writeln!(
-                    script,
-                    "add rule inet {TABLE_NAME} {ADMISSION_CHAIN} {family} daddr {{ {exceptions} }} return comment \"{ADMIT_RULE}\""
-                );
-            }
+        // The conditional TCP action is not a punt: its own admission below
+        // checks the transport and port predicate, so it must not return here.
+        let exceptions = rules
+            .iter()
+            .filter(|rule| {
+                !rule.action.is_direct() && !matches!(rule.action, FastPathAction::DirectTcp4(_))
+            })
+            .map(prefix_text)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !exceptions.is_empty() {
+            let _ = writeln!(
+                script,
+                "add rule inet {TABLE_NAME} {ADMISSION_CHAIN} {family} daddr {{ {exceptions} }} return comment \"{ADMIT_RULE}\""
+            );
         }
         let prefixes = if default {
             format!(
@@ -817,7 +828,13 @@ mod tests {
         .with_tcp_excluded_v4(vec![Ipv4Addr::new(192, 0, 2, 6)]);
         let at_startup = admission_rules(&plan, &[3], true);
         let after_reload = admission_rules(&plan, &[3], false);
-        let [legacy, tcp]: [&str; 2] = at_startup.lines().collect::<Vec<_>>().try_into().unwrap();
+        let [exceptions, legacy, tcp]: [&str; 3] =
+            at_startup.lines().collect::<Vec<_>>().try_into().unwrap();
+        assert!(
+            exceptions.contains("ip daddr { 21.0.0.0/8, 22.0.0.0/8 } return"),
+            "the current plan must never admit a stale mark on a punt prefix: {exceptions}"
+        );
+        assert!(!exceptions.contains("0.0.0.0/0"));
         assert!(legacy.contains("ip daddr { 20.0.0.0/8 } meta l4proto { tcp, udp }"));
         for check in [
             "iif { 3 } meta nfproto ipv4 meta pkttype host ct state new",
@@ -837,14 +854,14 @@ mod tests {
         ] {
             assert!(tcp.contains(check), "missing {check}");
         }
+        assert_eq!(after_reload.lines().next(), Some(exceptions));
         assert!(
             after_reload
                 .lines()
-                .next()
-                .unwrap()
-                .contains("tcp flags & (syn | ack) == syn")
+                .nth(1)
+                .is_some_and(|line| line.contains("tcp flags & (syn | ack) == syn"))
         );
-        assert_eq!(after_reload.lines().nth(1), Some(tcp));
+        assert_eq!(after_reload.lines().nth(2), Some(tcp));
     }
 
     #[test]

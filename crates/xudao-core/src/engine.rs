@@ -17,7 +17,7 @@ use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{Notify, OwnedMutexGuard, Semaphore, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, timeout_at};
-use xudao_common::fast_path::FastPathPlan;
+use xudao_common::fast_path::{FastPathPlan, FastPathPrefix};
 use xudao_common::net::{IpFamily, OutboundSockets, ProtectError, SocketPath};
 use xudao_common::subscription::ProviderDownload;
 use xudao_common::vless::VlessUdpMode;
@@ -27,7 +27,8 @@ use xudao_config::{
     FakeIpFilterMode as ConfigFakeIpFilterMode, FindProcessMode, GroupKind, Inbound,
     LoadBalanceStrategy, Mode, Outbound as ConfigOutbound, PreparedConfig, PreparedProviderUpdate,
     ProviderCachePublication, ProviderCacheStatus, ProviderRefreshError, ProviderSource,
-    ProxyGroup, ProxyProviderKind, REJECT, StreamTransport as ConfigTransport,
+    ProxyGroup, ProxyProviderKind, REJECT, SnifferProtocol as ConfigSnifferProtocol,
+    StreamTransport as ConfigTransport,
 };
 #[cfg(target_os = "linux")]
 use xudao_config::{GeoDatabase, GeoFetcher, InboundProtocols, PreparedGeoUpdate};
@@ -53,7 +54,7 @@ use xudao_proxy::{
     TuicOutbound, UdpCounters, UdpFlow, UdpSession, WsOptions as ProxyWsOptions, udp,
 };
 use xudao_rules::{
-    DomainMatcher, Engine as RuleEngine, Flow, Network, Rule, compile_fast_path_with_endpoints,
+    DomainMatcher, Engine as RuleEngine, Flow, Network, Rule, compile_fast_path_with_exclusions,
 };
 
 #[cfg(target_os = "linux")]
@@ -1790,9 +1791,48 @@ fn needs_fast_path_plan(config: &Config) -> bool {
     config.ebpf.attachment_requested() || config.ebpf.local_tcp_requested()
 }
 
-/// Compile the subset whose decisions depend only on the forwarded tuple.
-fn compile_fast_path_plan(rules: &RuleEngine, config: &Config) -> Option<FastPathPlan> {
-    if config.sniffer.enable || (config.dns.enable && config.dns.mode == ConfigDnsMode::FakeIp) {
+/// Compile the subset whose kernel decisions are invariant under sniffing and
+/// Fake-IP.
+///
+/// A DIRECT decision is only provable when userspace cannot change the first
+/// match or the egress after classification:
+///
+/// - An explicit outbound interface pin binds proxy and resolver sockets with
+///   `SO_BINDTODEVICE`, never forwarded or local kernel traffic, so a kernel
+///   bypass could leave through another uplink (ADR 0053). No plan.
+/// - An `override-destination` HTTP/TLS sniff rewrites the dial destination
+///   after rule matching, so a DIRECT first match can still leave for a
+///   different address. No plan while pure-IP destinations can be sniffed.
+/// - A Fake-IP destination is mapped to its domain before userspace matching,
+///   so IP predicates never see the fake address and the fake address itself is
+///   not routable. The active pool (either family) is excluded, so those
+///   packets punt to userspace where domain policy, per-domain blocks and the
+///   real dial target still apply.
+fn compile_fast_path_plan(
+    rules: &RuleEngine,
+    config: &Config,
+    resolver: &Resolver,
+) -> Option<FastPathPlan> {
+    if config.interface_name.is_some() {
+        tracing::debug!(
+            code = "ebpf.plan.pinned-egress",
+            "eBPF fast path unavailable: an outbound interface pin cannot bind kernel traffic"
+        );
+        return None;
+    }
+    if config.sniffer.enable
+        && config.sniffer.parse_pure_ip
+        && (config
+            .sniffer
+            .override_destination_for(ConfigSnifferProtocol::Http)
+            || config
+                .sniffer
+                .override_destination_for(ConfigSnifferProtocol::Tls))
+    {
+        tracing::debug!(
+            code = "ebpf.plan.rewritten-destination",
+            "eBPF fast path unavailable: sniffing may rewrite the matched destination"
+        );
         return None;
     }
     let linux_ebpf = cfg!(all(feature = "ebpf", target_os = "linux"));
@@ -1864,7 +1904,14 @@ fn compile_fast_path_plan(rules: &RuleEngine, config: &Config) -> Option<FastPat
         && endpoints_known
         && config.proxy_providers.is_empty())
     .then_some(&endpoints);
-    match compile_fast_path_with_endpoints(rules.rules(), max_rules, eligible, tcp_endpoints) {
+    let excluded = fast_path_exclusions(resolver)?;
+    match compile_fast_path_with_exclusions(
+        rules.rules(),
+        max_rules,
+        eligible,
+        tcp_endpoints,
+        &excluded,
+    ) {
         Ok(outcome) if outcome.should_attach() => Some(outcome.into_plan()),
         Ok(outcome) => {
             tracing::debug!(
@@ -1883,6 +1930,46 @@ fn compile_fast_path_plan(rules: &RuleEngine, config: &Config) -> Option<FastPat
             );
             None
         }
+    }
+}
+
+/// Destination prefixes the kernel must never treat directly.
+///
+/// A prefix list, not a single IPv4 network: an active Fake-IP pool may be IPv4
+/// or IPv6, and the boundary keeps room for more than one range without
+/// changing the compiler or its proof. The list is empty when Fake-IP is
+/// inactive.
+fn fast_path_exclusions(resolver: &Resolver) -> Option<Vec<FastPathPrefix>> {
+    let range = match resolver.fake_ip_range() {
+        Ok(range) => range,
+        Err(error) => {
+            tracing::warn!(
+                code = "ebpf.plan.fake-ip-range",
+                %error,
+                "eBPF fast path unavailable: the active Fake-IP pool is unknown"
+            );
+            return None;
+        }
+    };
+    let mut excluded = Vec::new();
+    if let Some(range) = range {
+        let Some(prefix) = fast_path_prefix(range) else {
+            tracing::warn!(
+                code = "ebpf.plan.fake-ip-range",
+                network = %range,
+                "eBPF fast path unavailable: the active Fake-IP pool is invalid"
+            );
+            return None;
+        };
+        excluded.push(prefix);
+    }
+    Some(excluded)
+}
+
+fn fast_path_prefix(value: ipnet::IpNet) -> Option<FastPathPrefix> {
+    match value.trunc() {
+        ipnet::IpNet::V4(net) => FastPathPrefix::v4(net.addr().octets(), net.prefix_len()),
+        ipnet::IpNet::V6(net) => FastPathPrefix::v6(net.addr().octets(), net.prefix_len()),
     }
 }
 
@@ -2495,14 +2582,6 @@ impl EngineState {
             outbounds.insert(name.clone(), RuntimeOutbound { proxy, udp });
         }
         let (rules, suspended_rules) = geo_rules::take_rules(&mut config)?;
-        // Compile the kernel plan before any listener or reload state is
-        // touched. A compiler limit is a fast-path-only failure: log it and
-        // keep the userspace configuration authoritative.
-        let fast_path_plan = if needs_fast_path_plan(&config) {
-            compile_fast_path_plan(&rules, &config)
-        } else {
-            None
-        };
         let mut process_resolution = config.find_process_mode.unwrap_or_default();
         // The VPN adapter supplies its own attribution for the original tuple.
         if shared.sockets.requires_protection()
@@ -2536,6 +2615,15 @@ impl EngineState {
             sockets.clone(),
             previous.map(|state| state.resolver.as_ref()),
         )?);
+        // Compile the kernel plan after the resolver publishes the active
+        // Fake-IP pool, and before any listener or reload state is touched. A
+        // compiler limit is a fast-path-only failure: log it and keep the
+        // userspace configuration authoritative.
+        let fast_path_plan = if needs_fast_path_plan(&config) {
+            compile_fast_path_plan(&rules, &config, &resolver)
+        } else {
+            None
+        };
         let dialer = Dialer::new(
             outbound_mark,
             Some(Arc::new(EngineHostResolver {
@@ -7221,6 +7309,21 @@ mod tests {
         }
         config.mode = Mode::Rule;
         config.sniffer.enable = true;
+        // A sniffer that cannot rewrite the destination leaves the IP
+        // first-match proof intact.
+        assert!(
+            Engine::new(config.clone())
+                .expect("engine")
+                .current()
+                .fast_path_plan
+                .as_ref()
+                .is_some_and(FastPathPlan::has_proxy_udp4)
+        );
+        // An overriding HTTP or TLS sniff rewrites the dial target after
+        // classification, so a DIRECT first match can leave for another
+        // address.
+        config.sniffer.parse_pure_ip = true;
+        config.sniffer.override_destination = true;
         assert!(
             Engine::new(config.clone())
                 .expect("engine")
@@ -7228,6 +7331,31 @@ mod tests {
                 .fast_path_plan
                 .is_none()
         );
+        config.sniffer.override_destination = false;
+        config
+            .sniffer
+            .protocol_overrides
+            .insert(ConfigSnifferProtocol::Tls, true);
+        assert!(
+            Engine::new(config.clone())
+                .expect("engine")
+                .current()
+                .fast_path_plan
+                .is_none()
+        );
+        config.sniffer.protocol_overrides.clear();
+        config.sniffer.parse_pure_ip = false;
+        // A pinned uplink binds sockets only; kernel forwarding and local SYNs
+        // would still use the default route (ADR 0053).
+        config.interface_name = Some("eth0".into());
+        assert!(
+            Engine::new(config.clone())
+                .expect("engine")
+                .current()
+                .fast_path_plan
+                .is_none()
+        );
+        config.interface_name = None;
 
         #[cfg(all(feature = "ebpf", target_os = "linux"))]
         {
@@ -7364,11 +7492,43 @@ mod tests {
             .expect("switch before startup");
         assert!(engine.current().effective_plan().is_none());
 
-        let mut fake_ip = config.clone();
-        fake_ip.dns.enable = true;
-        fake_ip.dns.mode = ConfigDnsMode::FakeIp;
-        let mut sniff = config.clone();
-        sniff.sniffer.enable = true;
+        // Fake-IP keeps the terminal fallback but excludes the active pool:
+        // userspace maps a fake address to its domain, so the kernel must punt
+        // it instead of forwarding an unroutable address.
+        if cfg!(all(feature = "ebpf", target_os = "linux")) {
+            let mut fake_ip = config.clone();
+            fake_ip.dns.enable = true;
+            fake_ip.dns.mode = ConfigDnsMode::FakeIp;
+            let engine = Engine::new(fake_ip).expect("engine");
+            let state = engine.current();
+            let plan = state.effective_plan().expect("fake-IP plan");
+            assert_eq!(plan.tcp_direct(), Some(FastPathTcp::DstPort(9000)));
+            assert!(
+                plan.v4_rules().iter().any(|rule| {
+                    rule.action == xudao_common::fast_path::FastPathAction::Punt
+                        && rule.prefix
+                            == xudao_common::fast_path::FastPathPrefix::v4([198, 18, 0, 0], 15)
+                                .expect("prefix")
+                }),
+                "the active Fake-IP pool must be excluded"
+            );
+        }
+        // Without an overriding sniff, a sniffer adds a routing name only, so
+        // neither IP nor terminal DIRECT decisions change.
+        if cfg!(all(feature = "ebpf", target_os = "linux")) {
+            let mut sniff = config.clone();
+            sniff.sniffer.enable = true;
+            let sniff_engine = Engine::new(sniff).expect("engine");
+            let sniff_state = sniff_engine.current();
+            assert!(
+                sniff_state
+                    .effective_plan()
+                    .is_some_and(|plan| plan.tcp_direct() == Some(FastPathTcp::DstPort(9000))),
+                "unexpected sniffer plan: {:?} mode {:?}",
+                sniff_state.fast_path_plan,
+                sniff_state.mode()
+            );
+        }
         let mut global = config.clone();
         global.mode = Mode::Global;
         let mut shadowed = config.clone();
@@ -7377,7 +7537,7 @@ mod tests {
             .insert(DIRECT.into(), ConfigOutbound::Reject);
         let mut missing_capture = config;
         missing_capture.tun = None;
-        for disabled in [fake_ip, sniff, global, shadowed, missing_capture] {
+        for disabled in [global, shadowed, missing_capture] {
             assert!(
                 Engine::new(disabled)
                     .expect("engine")
