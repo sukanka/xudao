@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -289,9 +289,17 @@ struct FakeIpState {
     ranges: [Option<IpNet>; 2],
     range6_configured: bool,
     missing_interface: bool,
+    capture_pending: AtomicBool,
     filter: DomainSet,
     filter_mode: FakeIpFilterMode,
     answer_ttl: u32,
+}
+
+struct FakeIpStorage {
+    pools: Mutex<FakeIpPools>,
+    // Published once at restoration or handoff. Ordinary destinations never
+    // need the allocator lock to check retired address space.
+    retired: OnceLock<Vec<(IpNet, Instant)>>,
 }
 
 fn fake_ipv6_available(options: &ResolverOptions) -> bool {
@@ -486,7 +494,7 @@ pub struct Resolver {
     policy: PolicySet,
     fake: Option<FakeIpState>,
     // A generation without active pools still carries pending reuse deadlines.
-    fake_pools: Arc<Mutex<FakeIpPools>>,
+    fake_pools: Arc<FakeIpStorage>,
     cache: ResponseCache,
     proxy_cache: ProxyCache,
     domain_map: Arc<DomainMap>,
@@ -632,6 +640,7 @@ impl Resolver {
                     ranges: pools.ranges(),
                     range6_configured: options.fake_ip_range6.is_some(),
                     missing_interface: range.is_none() && !ipv6_available,
+                    capture_pending: AtomicBool::new(false),
                     filter,
                     filter_mode: options.fake_ip_filter_mode,
                     answer_ttl,
@@ -641,7 +650,10 @@ impl Resolver {
 
         let fake_pools = match previous {
             Some(old) if old.lock_allocator()?.same_settings(&pools) => Arc::clone(&old.fake_pools),
-            _ => Arc::new(Mutex::new(pools)),
+            _ => Arc::new(FakeIpStorage {
+                pools: Mutex::new(pools),
+                retired: OnceLock::new(),
+            }),
         };
         let base_tls = options.tls_config.unwrap_or_else(default_tls_config);
         let tls_dot = with_alpn(&base_tls, b"dot");
@@ -1227,6 +1239,7 @@ impl Resolver {
 
     fn lock_allocator(&self) -> Result<MutexGuard<'_, FakeIpPools>, DnsError> {
         self.fake_pools
+            .pools
             .lock()
             .map_err(|_| DnsError::Resolve("fake-IP allocator lock is poisoned".to_string()))
     }
@@ -1251,18 +1264,66 @@ impl Resolver {
     /// Restore into a new resolver before publication, using its own filter and hosts policy.
     pub fn restore_fake_ip(&self, snapshot: FakeIpSnapshot) -> Result<(), DnsError> {
         if self.fake.is_some() {
-            self.lock_allocator()?.restore(
+            let mut pools = self.lock_allocator()?;
+            pools.restore(
                 snapshot,
                 Instant::now(),
                 FakeIpSnapshot::wall_clock_ms()?,
                 |name| self.restorable_domain(name),
             )?;
+            self.fake_pools.retired.get_or_init(|| pools.held.clone());
         }
         Ok(())
     }
 
     fn restorable_domain(&self, name: &str) -> bool {
         self.fake_eligible(name) && self.hosts.lookup(name).is_none()
+    }
+
+    /// Prepare kernel exclusions without retiring the predecessor. A final
+    /// query can still allocate until publication, so include its entire old
+    /// network here. Userspace uses the exact deadlines sampled at handoff.
+    pub fn fake_ip_capture_ranges(&self, previous: Option<&Self>) -> Result<Vec<IpNet>, DnsError> {
+        let now = Instant::now();
+        let old = previous.unwrap_or(self);
+        let active = self.fake_ip_ranges();
+        let mut ranges: Vec<_> = old.retired_fake_ip_ranges(now).collect();
+        let prior = old.fake_ip_ranges();
+        if active[1].is_some() || prior[1].is_some() || !ranges.is_empty() {
+            for net in prior.into_iter().flatten() {
+                if !active.contains(&Some(net)) && !ranges.contains(&net) {
+                    ranges.push(net);
+                }
+            }
+        }
+        crate::fake_ip::check_range_limit(ranges.len())?;
+        for net in active.into_iter().flatten() {
+            if !ranges.contains(&net) {
+                ranges.push(net);
+            }
+        }
+        Ok(ranges)
+    }
+
+    fn retired_fake_ip_ranges(&self, now: Instant) -> impl Iterator<Item = IpNet> + '_ {
+        self.fake_pools
+            .retired
+            .get()
+            .into_iter()
+            .flatten()
+            .filter_map(move |&(net, until)| (until > now).then_some(net))
+    }
+
+    /// Original deadlines for installing expiring Linux capture exceptions.
+    pub fn retired_fake_ip_deadlines(&self) -> &[(IpNet, Instant)] {
+        self.fake_pools.retired.get().map_or(&[], Vec::as_slice)
+    }
+
+    /// A bound listener must wait until transparent routing owns its prefixes.
+    pub fn set_fake_ip_capture_pending(&self, pending: bool) {
+        if let Some(fake) = &self.fake {
+            fake.capture_pending.store(pending, Ordering::Release);
+        }
     }
 
     /// Commit a full reload into this unpublished resolver after all fallible publication steps.
@@ -1272,15 +1333,23 @@ impl Resolver {
         }
         let mut allocator = previous
             .fake_pools
+            .pools
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut next = self
             .fake_pools
+            .pools
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        allocator.handoff(&mut next, Instant::now(), |name| {
+        if let Err(error) = allocator.handoff(&mut next, Instant::now(), |name| {
             self.restorable_domain(name)
-        });
+        }) {
+            // The engine preflights the limit before publication. A standalone
+            // caller that skipped staging cannot retire this live allocator.
+            tracing::warn!(%error, "Fake-IP handoff rejected");
+            return;
+        }
+        self.fake_pools.retired.get_or_init(|| next.held.clone());
     }
 
     /// Invalidate both directions of the fake-IP mapping for this resolver.
@@ -1304,7 +1373,7 @@ impl Resolver {
 
     pub fn domain_for_ip(&self, address: IpAddr) -> Option<String> {
         self.fake.as_ref()?;
-        self.fake_pools.lock().ok()?.domain_for_ip(address)
+        self.fake_pools.pools.lock().ok()?.domain_for_ip(address)
     }
 
     /// The original IPv4-only API for existing consumers.
@@ -1338,7 +1407,14 @@ impl Resolver {
         self.fake.as_ref().is_some_and(|fake| {
             fake.ranges[usize::from(address.is_ipv6())]
                 .is_some_and(|range| range.contains(&address))
-        })
+        }) || self
+            .fake_pools
+            .retired
+            .get()
+            .is_some_and(|held| !held.is_empty())
+            && self
+                .retired_fake_ip_ranges(Instant::now())
+                .any(|range| range.contains(&address))
     }
 
     /// Cache only addresses that are not in the configured fake-IP range.
@@ -1346,7 +1422,7 @@ impl Resolver {
     /// allocator's IPv4 range check would otherwise miss. This changes only
     /// whether an answer is cached, never the answer returned to the caller.
     fn cache_addresses_are_real(&self, addresses: &[IpAddr]) -> bool {
-        self.fake.is_none() || addresses.iter().all(|&address| !self.is_fake_ip(address))
+        addresses.iter().all(|&address| !self.is_fake_ip(address))
     }
 
     fn fake_eligible(&self, domain: &str) -> bool {
@@ -1408,6 +1484,11 @@ impl Resolver {
         }
         match query.query_type {
             RecordType::A | RecordType::AAAA => {
+                if fake.capture_pending.load(Ordering::Acquire) {
+                    let mut response = synth_response(request, None);
+                    response.metadata.response_code = ResponseCode::ServFail;
+                    return Some(response);
+                }
                 let ipv6 = query.query_type == RecordType::AAAA;
                 let data = match self
                     .lock_allocator()

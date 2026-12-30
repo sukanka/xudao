@@ -25,10 +25,12 @@ pub struct FakeIpSnapshot {
     flushed: Option<Reservation<Ipv4Addr>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ipv6: Option<PoolSnapshot<Ipv6Addr>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    held4_until_ms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    held6_until_ms: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "bounded_list"
+    )]
+    retired_ranges: Vec<(String, u64)>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -119,10 +121,6 @@ impl FakeIpPools {
                 mappings: Vec::new(),
                 flushed: None,
             });
-        let deadline = |held: Option<Instant>| {
-            held.filter(|until| *until > now)
-                .map(|until| reserved_until(until, now, wall))
-        };
         FakeIpSnapshot {
             range: ipv4.range,
             saved_ms: wall,
@@ -130,8 +128,12 @@ impl FakeIpPools {
             mappings: ipv4.mappings,
             flushed: ipv4.flushed,
             ipv6: self.v6.as_ref().map(|pool| pool.snapshot(now, wall)),
-            held4_until_ms: deadline(self.held4),
-            held6_until_ms: deadline(self.held6),
+            retired_ranges: self
+                .held
+                .iter()
+                .filter(|(_, until)| *until > now)
+                .map(|(net, until)| (net.to_string(), reserved_until(*until, now, wall)))
+                .collect(),
         }
     }
 
@@ -142,28 +144,28 @@ impl FakeIpPools {
         wall: u64,
         eligible: impl Fn(&str) -> bool,
     ) -> Result<(), DnsError> {
-        if self.retired
-            || self.revision() != 0
-            || self.held4.is_some()
-            || self.held6.is_some()
-            || snapshot.saved_ms > wall
+        if self.retired || self.revision() != 0 || !self.held.is_empty() || snapshot.saved_ms > wall
         {
             return Err(invalid());
         }
         let saved = snapshot.saved_ms;
-        let held = |deadline: Option<u64>| -> Result<Option<Instant>, DnsError> {
-            if deadline.is_some_and(|until| until.saturating_sub(saved) > 60_000) {
+        super::check_range_limit(snapshot.retired_ranges.len())?;
+        let mut stored = Self::default();
+        for (network, deadline) in snapshot.retired_ranges {
+            let range = network.parse::<ipnet::IpNet>().map_err(|_| invalid())?;
+            if deadline.saturating_sub(saved) > 60_000
+                || range != range.trunc()
+                || matches!(range, ipnet::IpNet::V6(_)) && Ipv6Addr::bounds(range).is_err()
+                || stored.held.iter().any(|(old, _)| *old == range)
+            {
                 return Err(invalid());
             }
-            Ok(deadline
-                .filter(|until| *until > wall)
-                .map(|until| now + Duration::from_millis(until - wall)))
-        };
-        let mut stored = Self {
-            held4: held(snapshot.held4_until_ms)?,
-            held6: held(snapshot.held6_until_ms)?,
-            ..Self::default()
-        };
+            if deadline > wall {
+                stored
+                    .held
+                    .push((range, now + Duration::from_millis(deadline - wall)));
+            }
+        }
         let dual = !snapshot.range.is_empty() && snapshot.ipv6.is_some();
         let limit = if dual {
             MAX_ENTRIES_LIMIT / 2
@@ -195,8 +197,7 @@ impl FakeIpPools {
             }
             stored.v6 = Some(ipv6.validated(self.v6.as_ref(), limit, now, wall)?);
         }
-        stored.handoff(self, now, eligible);
-        Ok(())
+        stored.handoff(self, now, eligible)
     }
 }
 

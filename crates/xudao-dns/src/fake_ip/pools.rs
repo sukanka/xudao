@@ -1,14 +1,21 @@
 use super::*;
 
+/// Bound exact retired ranges. Never coalesce them into unrelated LAN space.
+pub(crate) fn check_range_limit(count: usize) -> Result<(), DnsError> {
+    if count > 32 {
+        return Err(DnsError::Policy(
+            "too many unexpired Fake-IP ranges during reload",
+        ));
+    }
+    Ok(())
+}
+
 /// One lock protects both families, including publication, flush and snapshots.
 #[derive(Default)]
 pub(crate) struct FakeIpPools {
     pub(super) v4: Option<Pool<Ipv4Addr>>,
     pub(super) v6: Option<Pool<Ipv6Addr>>,
-    // Keep a bounded deadline through a disabled family or intervening prefix.
-    // A re-enabled pool cannot issue a new owner for an outstanding answer.
-    pub(super) held4: Option<Instant>,
-    pub(super) held6: Option<Instant>,
+    pub(crate) held: Vec<(IpNet, Instant)>,
     pub(super) retired: bool,
 }
 
@@ -117,68 +124,89 @@ impl FakeIpPools {
         next: &mut Self,
         now: Instant,
         eligible: impl Fn(&str) -> bool,
-    ) {
+    ) -> Result<(), DnsError> {
         if self.retired {
-            return;
+            return Ok(());
         }
-        self.retired = true;
+        let mut held: Vec<_> = self
+            .held
+            .iter()
+            .copied()
+            .filter(|(_, until)| *until > now)
+            .collect();
         // The IPv4-only contract resets ownership on a prefix change. Guard
         // transitions involving a second family, including a temporary disable.
-        let dual = self.v6.is_some()
-            || next.v6.is_some()
-            || self.held4.is_some_and(|deadline| deadline > now)
-            || self.held6.is_some_and(|deadline| deadline > now);
-        next.held4 = handoff_family(&mut self.v4, &mut next.v4, self.held4, dual, now, &eligible);
-        next.held6 = handoff_family(&mut self.v6, &mut next.v6, self.held6, true, now, &eligible);
+        if self.v6.is_some() || next.v6.is_some() || !held.is_empty() {
+            hold_replaced(&self.v4, &next.v4, &mut held, now);
+            hold_replaced(&self.v6, &next.v6, &mut held, now);
+        }
+        check_range_limit(held.len())?;
+        self.retired = true;
+        handoff_family(&mut self.v4, &mut next.v4, &held, now, &eligible);
+        handoff_family(&mut self.v6, &mut next.v6, &held, now, &eligible);
+        next.held = held;
+        Ok(())
+    }
+}
+
+fn hold_replaced<A: PoolAddress>(
+    previous: &Option<Pool<A>>,
+    next: &Option<Pool<A>>,
+    held: &mut Vec<(IpNet, Instant)>,
+    now: Instant,
+) {
+    let Some(old) = previous else { return };
+    let range = old.network();
+    if next.as_ref().is_some_and(|pool| pool.network() == range) {
+        return;
+    }
+    let Some(until) = old
+        .reverse
+        .iter()
+        .map(|(_, entry)| entry.answer_until)
+        .chain(
+            old.flushed
+                .as_ref()
+                .map(|reservation| reservation.reuse_after),
+        )
+        .filter(|deadline| *deadline > now)
+        .max()
+    else {
+        return;
+    };
+    if let Some((_, prior)) = held.iter_mut().find(|(net, _)| *net == range) {
+        *prior = (*prior).max(until);
+    } else {
+        held.push((range, until));
     }
 }
 
 fn handoff_family<A: PoolAddress>(
     previous: &mut Option<Pool<A>>,
     next: &mut Option<Pool<A>>,
-    held: Option<Instant>,
-    guard_changes: bool,
+    held: &[(IpNet, Instant)],
     now: Instant,
     eligible: &impl Fn(&str) -> bool,
-) -> Option<Instant> {
-    let held = held.filter(|deadline| *deadline > now);
-    let old_range = previous.as_ref().map(Pool::network);
-    let new_range = next.as_ref().map(Pool::network);
-    if !guard_changes || old_range == new_range {
-        if let Some(old) = previous {
-            old.handoff(next.as_mut(), now, eligible);
-        }
-        return held;
-    }
-
-    let mut until = held;
+) {
     if let Some(old) = previous {
-        let latest = old
-            .reverse
-            .iter()
-            .map(|(_, entry)| entry.answer_until)
-            .chain(
-                old.flushed
-                    .as_ref()
-                    .map(|reservation| reservation.reuse_after),
-            )
-            .filter(|deadline| *deadline > now)
-            .max();
-        old.handoff(None, now, eligible);
-        until = until.max(latest);
+        old.handoff(next.as_mut(), now, eligible);
     }
-    if let Some(pool) = next {
-        let overlap = old_range.is_some_and(|old| {
-            old.contains(&pool.range.network()) || pool.range.contains(&old.network())
+    let Some(pool) = next else { return };
+    if let Some(until) = held
+        .iter()
+        .filter(|(range, _)| {
+            range.contains(&pool.range.network()) || pool.range.contains(&range.network())
+        })
+        .map(|(_, until)| *until)
+        .max()
+    {
+        let reuse_after = pool
+            .flushed
+            .as_ref()
+            .map_or(until, |old| old.reuse_after.max(until));
+        pool.flushed = Some(FlushedAddresses {
+            reuse_after,
+            addresses: None,
         });
-        // With a different cursor and bounds we can no longer prove individual
-        // slots reusable. A disjoint replacement can start immediately.
-        if let Some(reuse_after) = if overlap { until } else { held } {
-            pool.flushed = Some(FlushedAddresses {
-                reuse_after,
-                addresses: None,
-            });
-        }
     }
-    until
 }

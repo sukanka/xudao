@@ -10,7 +10,7 @@ use crate::error::DnsError;
 
 mod pools;
 mod snapshot;
-pub(crate) use pools::FakeIpPools;
+pub(crate) use pools::{FakeIpPools, check_range_limit};
 pub use snapshot::FakeIpSnapshot;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
