@@ -19,10 +19,10 @@ use crate::hysteria2::{Hysteria2PortHopping, Hysteria2Scalar};
 use crate::model::{
     ApiConfig, CacheAlgorithm, Config, DIRECT, DnsConfig, DnsMode, EBPF_MAX_RULES_DEFAULT,
     EbpfConfig, ExternalControllerCors, FindProcessMode, GroupKind, HealthCheckConfig,
-    HttpOutbound, Hysteria2Outbound, Inbound, InboundProtocols, LogLevel, Mode, Outbound,
-    ProfileInput, ProxyGroup, ProxyProvider, ProxyProviderKind, REJECT, ShadowsocksOutbound,
-    Socks5Outbound, StreamTransport, TrojanOutbound, TunConfig, VlessOutbound, VmessOutbound,
-    WsOptions,
+    HttpOutbound, Hysteria2Outbound, Inbound, InboundProtocols, LoadBalanceHashKey,
+    LoadBalanceStrategy, LogLevel, Mode, Outbound, ProfileInput, ProxyGroup, ProxyProvider,
+    ProxyProviderKind, REJECT, ShadowsocksOutbound, Socks5Outbound, StreamTransport,
+    TrojanOutbound, TunConfig, VlessOutbound, VmessOutbound, WsOptions,
 };
 use crate::native;
 use crate::provider_files::ProviderFiles;
@@ -207,6 +207,10 @@ pub(crate) struct MihomoGroup {
     hidden: bool,
     #[serde(default, alias = "disable_udp")]
     disable_udp: bool,
+    #[serde(default)]
+    strategy: Option<String>,
+    #[serde(default)]
+    hash_key: Option<String>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -784,8 +788,8 @@ impl MihomoConfig {
             self.proxy_groups
                 .retain(|group| !names.contains(&group.name.to_ascii_lowercase()));
         }
-        self.proxy_groups
-            .extend(groups.into_values().map(|group| MihomoGroup {
+        self.proxy_groups.extend(groups.into_values().map(|group| {
+            MihomoGroup {
                 name: group.name,
                 kind: group.kind.as_str().into(),
                 proxies: group.members,
@@ -796,8 +800,18 @@ impl MihomoConfig {
                 max_failed_times: group.max_failed_times,
                 hidden: group.hidden,
                 disable_udp: group.disable_udp,
+                // `convert_groups` already resolved the native defaults and
+                // rejected invalid combinations. Carry them only for
+                // load-balance groups so re-expansion keeps the native policy
+                // without warning about options on other group kinds.
+                strategy: (group.kind == GroupKind::LoadBalance)
+                    .then(|| group.strategy.as_str().to_owned()),
+                hash_key: (group.kind == GroupKind::LoadBalance
+                    && group.hash_key != LoadBalanceHashKey::Destination)
+                    .then(|| group.hash_key.as_str().to_owned()),
                 ..MihomoGroup::default()
-            }));
+            }
+        }));
         self.rule_providers.extend(native::convert_rule_providers(
             std::mem::take(&mut native.rule_providers),
             warnings,
@@ -4115,6 +4129,31 @@ fn expand_group(
         ))
     })?;
     let context = format!("proxy group `{name}`");
+    let (strategy, hash_key) = if kind == GroupKind::LoadBalance {
+        // mihomo defaults an unspecified strategy to consistent hashing.
+        crate::model::load_balance_options(
+            &context,
+            group.strategy.as_deref(),
+            group.hash_key.as_deref(),
+            LoadBalanceStrategy::ConsistentHashing,
+        )
+        .map_err(ConfigError::Unsupported)?
+    } else {
+        if group.strategy.is_some() {
+            warnings.push(format!(
+                "proxy group `{name}` strategy only applies to load-balance groups; ignored"
+            ));
+        }
+        if group.hash_key.is_some() {
+            warnings.push(format!(
+                "proxy group `{name}` hash-key only applies to load-balance groups; ignored"
+            ));
+        }
+        (
+            LoadBalanceStrategy::RoundRobin,
+            LoadBalanceHashKey::Destination,
+        )
+    };
     let filters = GroupFilters::new(group, &context)?;
     if group.include_all || group.include_all_providers {
         budget.begin_group(&name);
@@ -4216,6 +4255,8 @@ fn expand_group(
     parsed.icon = group.icon.clone();
     parsed.hidden = group.hidden;
     parsed.disable_udp = group.disable_udp;
+    parsed.strategy = strategy;
+    parsed.hash_key = hash_key;
     Ok(parsed)
 }
 

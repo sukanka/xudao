@@ -18,9 +18,10 @@ use crate::hysteria2::{Hysteria2PortHopping, Hysteria2Scalar};
 use crate::model::{
     ApiConfig, CacheAlgorithm, Config, DIRECT, DnsConfig, DnsMode, EBPF_MAX_RULES_DEFAULT,
     EbpfConfig, FindProcessMode, GroupKind, HttpOutbound, Hysteria2Outbound, Inbound,
-    InboundProtocols, LogLevel, Mode, Outbound, PathPolicy, ProfileInput, ProxyGroup, REJECT,
-    RoutingConfig, ShadowsocksOutbound, Socks5Outbound, StreamTransport, TrojanOutbound, TunConfig,
-    VlessOutbound, VmessOutbound, WsOptions,
+    InboundProtocols, LoadBalanceHashKey, LoadBalanceStrategy, LogLevel, Mode, Outbound,
+    PathPolicy, ProfileInput, ProxyGroup, REJECT, RoutingConfig, ShadowsocksOutbound,
+    Socks5Outbound, StreamTransport, TrojanOutbound, TunConfig, VlessOutbound, VmessOutbound,
+    WsOptions,
 };
 use crate::provider_files::ProviderFiles;
 use crate::providers::{ProviderSet, RuleProviderInput, resolve_dns_rule_sets};
@@ -451,6 +452,10 @@ pub(crate) struct NativeGroup {
     hidden: bool,
     #[serde(default, rename = "disable-udp", alias = "disable_udp")]
     disable_udp: bool,
+    #[serde(default)]
+    strategy: Option<String>,
+    #[serde(default, rename = "hash-key", alias = "hash_key")]
+    hash_key: Option<String>,
     #[serde(flatten)]
     extra: BTreeMap<String, toml::Value>,
 }
@@ -908,6 +913,32 @@ pub(crate) fn convert_groups(
                 group.kind
             ))
         })?;
+        let context = format!("proxy group `{name}`");
+        let (strategy, hash_key) = if kind == GroupKind::LoadBalance {
+            // Native TOML keeps round-robin unless the strategy is explicit.
+            crate::model::load_balance_options(
+                &context,
+                group.strategy.as_deref(),
+                group.hash_key.as_deref(),
+                LoadBalanceStrategy::RoundRobin,
+            )
+            .map_err(ConfigError::Unsupported)?
+        } else {
+            if group.strategy.is_some() {
+                warnings.push(format!(
+                    "proxy group `{name}` strategy only applies to load-balance groups; ignored"
+                ));
+            }
+            if group.hash_key.is_some() {
+                warnings.push(format!(
+                    "proxy group `{name}` hash-key only applies to load-balance groups; ignored"
+                ));
+            }
+            (
+                LoadBalanceStrategy::RoundRobin,
+                LoadBalanceHashKey::Destination,
+            )
+        };
         if group.proxies.is_empty() {
             return Err(ConfigError::Invalid(format!(
                 "proxy group `{name}` has no members"
@@ -946,6 +977,8 @@ pub(crate) fn convert_groups(
         parsed_group.max_failed_times = group.max_failed_times;
         parsed_group.hidden = group.hidden;
         parsed_group.disable_udp = group.disable_udp;
+        parsed_group.strategy = strategy;
+        parsed_group.hash_key = hash_key;
         groups.insert(name, parsed_group);
     }
 

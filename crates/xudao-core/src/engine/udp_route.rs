@@ -2,6 +2,7 @@ use std::sync::atomic::AtomicI64;
 
 use super::*;
 use crate::tracker::UdpQuality;
+use xudao_config::LoadBalanceStrategy;
 
 const COOLDOWN_MS: i64 = 30_000;
 const REPLY_MS: i64 = 60_000;
@@ -201,6 +202,7 @@ impl udp::UdpObserver for Feedback<'_> {
             RoutePurpose::Application,
             false,
             true,
+            None,
         );
         let Some(choice) = plan.choose(self.group, group, self.member_depth, false) else {
             return false;
@@ -286,6 +288,15 @@ impl Ranked<'_> {
 struct Choice<'a> {
     candidate: Candidate<'a>,
     rotation: Option<Rotation>,
+    /// Sticky decision held until the walked route is final.
+    sticky: Option<StickyPick>,
+}
+
+/// One fresh sticky election that the committed path may publish.
+#[derive(Clone, Copy)]
+struct StickyPick {
+    key: u64,
+    member: usize,
 }
 
 impl<'a> Choice<'a> {
@@ -293,6 +304,7 @@ impl<'a> Choice<'a> {
         Self {
             candidate,
             rotation: None,
+            sticky: None,
         }
     }
 }
@@ -310,6 +322,8 @@ struct Planner<'a, 's> {
     /// the scoped first application UDP/443 baseline.
     stale_reply_assist: bool,
     choices: HashMap<(&'a str, usize), Option<Choice<'a>>>,
+    /// Balance keys of the admitted flow; absent for previews and retries.
+    keys: Option<balance::Keys>,
 }
 
 impl EngineState {
@@ -448,6 +462,7 @@ impl EngineState {
             RoutePurpose::Application,
             true,
             self.has_udp_disabled,
+            None,
         );
         let next = plan.choose(name, group, member_depth, false)?.candidate;
         let health = self.group_health_view(name, group);
@@ -476,9 +491,19 @@ impl EngineState {
         rule: Option<&Rule>,
         port: u16,
     ) -> Option<Route<'_>> {
+        self.resolve_udp_route_keyed(name, rule, port, None)
+    }
+
+    pub(super) fn resolve_udp_route_keyed(
+        &self,
+        name: &str,
+        rule: Option<&Rule>,
+        port: u16,
+        keys: Option<balance::Keys>,
+    ) -> Option<Route<'_>> {
         let mut groups = Vec::new();
         let (outbound_name, outbound, udp) =
-            self.walk_udp(name, port, RoutePurpose::Application, |group| {
+            self.walk_udp_keyed(name, port, RoutePurpose::Application, keys, |group| {
                 groups.push(group.to_owned())
             })?;
         Some(Route {
@@ -496,6 +521,17 @@ impl EngineState {
         name: &str,
         port: u16,
         purpose: RoutePurpose,
+        on_group: impl FnMut(&str),
+    ) -> Option<(&str, &ProxyOutbound, Option<Feedback<'_>>)> {
+        self.walk_udp_keyed(name, port, purpose, None, on_group)
+    }
+
+    pub(super) fn walk_udp_keyed(
+        &self,
+        name: &str,
+        port: u16,
+        purpose: RoutePurpose,
+        keys: Option<balance::Keys>,
         mut on_group: impl FnMut(&str),
     ) -> Option<(&str, &ProxyOutbound, Option<Feedback<'_>>)> {
         let selected = self.group_selection.load();
@@ -528,12 +564,33 @@ impl EngineState {
         };
         self.activate_group(name);
         let member_depth = depth;
-        let mut plan = Planner::new(self, &selected, port, purpose, true, enforce_udp_disabled);
-        let next = plan.choose(name, group, depth, true)?.candidate;
-        plan.follow(next, depth, |group| {
+        let mut plan = Planner::new(
+            self,
+            &selected,
+            port,
+            purpose,
+            true,
+            enforce_udp_disabled,
+            keys,
+        );
+        let chosen = plan.choose(name, group, depth, true)?;
+        let next = chosen.candidate;
+        let mut commits = Vec::new();
+        if let Some(sticky) = chosen.sticky {
+            commits.push(balance::StickyCommit {
+                group: name.to_owned(),
+                key: sticky.key,
+                member: sticky.member,
+            });
+        }
+        plan.follow(next, depth, &mut commits, |group| {
             self.activate_group(group);
             on_group(group);
         })?;
+        // Only the final admitted path owns pins.
+        for commit in commits {
+            self.commit_sticky(commit);
+        }
         self.activate_provider_node(next.name);
         let udp = next
             .leaf
@@ -561,6 +618,7 @@ impl<'a, 's> Planner<'a, 's> {
         purpose: RoutePurpose,
         stale_reply_assist: bool,
         enforce_udp_disabled: bool,
+        keys: Option<balance::Keys>,
     ) -> Self {
         Self {
             state,
@@ -571,6 +629,7 @@ impl<'a, 's> Planner<'a, 's> {
             proxies_only: false,
             stale_reply_assist,
             choices: HashMap::new(),
+            keys,
         }
     }
 
@@ -630,6 +689,7 @@ impl<'a, 's> Planner<'a, 's> {
         &self,
         mut candidate: Candidate<'a>,
         mut depth: usize,
+        commits: &mut Vec<balance::StickyCommit>,
         mut on_group: impl FnMut(&str),
     ) -> Option<()> {
         while let Some(group) = candidate.via {
@@ -637,11 +697,58 @@ impl<'a, 's> Planner<'a, 's> {
             if let Some(rotation) = choice.rotation {
                 self.state.balance_index(group, rotation, true);
             }
+            if let Some(sticky) = choice.sticky {
+                commits.push(balance::StickyCommit {
+                    group: group.to_owned(),
+                    key: sticky.key,
+                    member: sticky.member,
+                });
+            }
             on_group(group);
             candidate = choice.candidate;
             depth += 1;
         }
         Some(())
+    }
+
+    /// Read-only sticky choice over the eligible pool. A live pin that still
+    /// names a configured member wins; otherwise the deterministic seeded
+    /// member is reported as fresh so the committed walk can publish it. A pin
+    /// that is merely ineligible for this flow is retained, never rewritten.
+    fn sticky_candidate(
+        &self,
+        name: &str,
+        key: u64,
+        group: &ProxyGroup,
+        pool_members: &[usize],
+        pool: &[Candidate<'a>],
+    ) -> Option<(Candidate<'a>, Option<StickyPick>)> {
+        if pool.is_empty() {
+            return None;
+        }
+        let seeded = balance::jump_hash(key, pool.len());
+        let pinned = balance::with_pins(&self.state.shared, name, |pins| {
+            let member = pins.live(key, self.state.balance_generation)?;
+            Some(
+                pool_members
+                    .iter()
+                    .position(|index| group.members[*index].eq_ignore_ascii_case(member)),
+            )
+        })
+        .flatten();
+        match pinned {
+            Some(Some(position)) => Some((pool.get(position).copied()?, None)),
+            // A configured pin that is ineligible for this flow stays pinned;
+            // this flow uses the seeded member without rewriting it.
+            Some(None) => Some((pool.get(seeded).copied()?, None)),
+            None => Some((
+                pool.get(seeded).copied()?,
+                Some(StickyPick {
+                    key,
+                    member: pool_members[seeded],
+                }),
+            )),
+        }
     }
 
     fn choose(
@@ -707,7 +814,7 @@ impl<'a, 's> Planner<'a, 's> {
         if advance {
             // Nested turns belong to the baseline path even when the replacement
             // takes a different branch. The proxy-only pass never consumes turns.
-            self.follow(*winner, depth, |_| {})?;
+            self.follow(*winner, depth, &mut Vec::new(), |_| {})?;
         }
         *self = proxies;
         Some(alternative)
@@ -771,8 +878,9 @@ impl<'a, 's> Planner<'a, 's> {
         let mut fastest_http: Option<Ranked<'a>> = None;
         let mut best: Option<Ranked<'a>> = None;
         let mut pool = Vec::new();
+        let mut pool_members = Vec::new();
         let mut saved_blocked = false;
-        for member in &group.members {
+        for (member_index, member) in group.members.iter().enumerate() {
             let Some(candidate) = self.candidate(member, depth) else {
                 if self.enforce_udp_disabled
                     && selected
@@ -847,10 +955,12 @@ impl<'a, 's> Planner<'a, 's> {
                         signed_verified = u8::from(rank.candidate.verified);
                     }
                     pool.clear();
+                    pool_members.clear();
                 }
             }
             if group.kind == GroupKind::LoadBalance {
                 pool.push(candidate);
+                pool_members.push(member_index);
             }
         }
         let best = best?;
@@ -861,6 +971,42 @@ impl<'a, 's> Planner<'a, 's> {
             return Some(Choice::fixed(ready.unwrap_or(best).candidate));
         }
         if !pool.is_empty() {
+            if let Some(key) = self
+                .keys
+                .and_then(|keys| keys.hash(group.strategy, group.hash_key))
+            {
+                let chosen = match group.strategy {
+                    LoadBalanceStrategy::ConsistentHashing => {
+                        // Buckets follow the configured membership, so a member
+                        // missing from the eligible pool moves to its neighbour.
+                        let first = balance::jump_hash(key, group.members.len());
+                        let mut chosen = None;
+                        for attempt in 0..balance::HASH_ATTEMPTS {
+                            let member = (first + attempt) % group.members.len();
+                            if let Some(position) =
+                                pool_members.iter().position(|index| *index == member)
+                            {
+                                chosen = Some(pool[position]);
+                                break;
+                            }
+                        }
+                        chosen
+                            .or_else(|| pool.first().copied())
+                            .map(|candidate| (candidate, None))
+                    }
+                    LoadBalanceStrategy::StickySessions => {
+                        self.sticky_candidate(name, key, group, &pool_members, &pool)
+                    }
+                    LoadBalanceStrategy::RoundRobin => None,
+                };
+                if let Some((candidate, sticky)) = chosen {
+                    return Some(Choice {
+                        candidate,
+                        rotation: None,
+                        sticky,
+                    });
+                }
+            }
             // Sharing a cursor across different pool sizes can starve members
             // when TCP and UDP alternate. Preserve the usual diagnostic turn
             // when every leaf is unsupported.
@@ -875,6 +1021,7 @@ impl<'a, 's> Planner<'a, 's> {
             return Some(Choice {
                 candidate: pool[index % pool.len()],
                 rotation: (!self.proxies_only).then_some(rotation),
+                sticky: None,
             });
         }
         if let Some(current) = current
