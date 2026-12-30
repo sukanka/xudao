@@ -107,6 +107,7 @@ enum Failure {
 
 pub(super) struct Feedback<'a> {
     state: &'a EngineState,
+    pub(super) keys: Option<balance::Keys>,
     revision: u64,
     pub(super) stalled_selection: OnceLock<Arc<Selections>>,
     health: &'a UdpHealth,
@@ -202,7 +203,7 @@ impl udp::UdpObserver for Feedback<'_> {
             RoutePurpose::Application,
             false,
             true,
-            None,
+            self.keys,
         );
         let Some(choice) = plan.choose(self.group, group, self.member_depth, false) else {
             return false;
@@ -322,7 +323,7 @@ struct Planner<'a, 's> {
     /// the scoped first application UDP/443 baseline.
     stale_reply_assist: bool,
     choices: HashMap<(&'a str, usize), Option<Choice<'a>>>,
-    /// Balance keys of the admitted flow; absent for previews and retries.
+    /// Balance keys of the admitted application flow, including its retries.
     keys: Option<balance::Keys>,
 }
 
@@ -485,6 +486,7 @@ impl EngineState {
             .find(|member| member.eq_ignore_ascii_case(next.name))
     }
 
+    #[cfg(test)]
     pub(super) fn resolve_udp_route(
         &self,
         name: &str,
@@ -599,6 +601,7 @@ impl EngineState {
             .filter(|_| plan.application_443)
             .map(|health| Feedback {
                 state: self,
+                keys,
                 revision: selected.revision,
                 stalled_selection: OnceLock::new(),
                 health,

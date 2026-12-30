@@ -94,6 +94,15 @@ impl IngressMetadata {
     }
 }
 
+impl From<InboundType> for IngressMetadata {
+    fn from(inbound_type: InboundType) -> Self {
+        Self {
+            inbound_type,
+            ..Self::default()
+        }
+    }
+}
+
 impl std::fmt::Debug for IngressMetadata {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -101,7 +110,7 @@ impl std::fmt::Debug for IngressMetadata {
             .field("inbound_type", &self.inbound_type)
             .field("authenticated_user", &self.in_user.is_some())
             .field("dscp", &self.dscp)
-            .field("mac", &self.mac)
+            .field("mac_observed", &self.mac.is_some())
             .finish()
     }
 }

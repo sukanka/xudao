@@ -56,11 +56,6 @@ use xudao_rules::{
     DomainMatcher, Engine as RuleEngine, Flow, Network, Rule, compile_fast_path_with_endpoints,
 };
 
-tokio::task_local! {
-    /// Verified ingress facts of the connection or flow handled on this task.
-    static INGRESS: IngressMetadata;
-}
-
 #[cfg(target_os = "linux")]
 use crate::egress::{Egress, EgressMonitor};
 #[cfg(target_os = "linux")]
@@ -3056,28 +3051,19 @@ impl EngineState {
         self.resolve_policy_keyed(mode, target, network, policy, None)
     }
 
-    /// Balance keys for one admitted flow.
-    ///
-    /// XUD-918 hooks authenticated inbound identity into `inbound_user`; until
-    /// then `hash-key: in-user` keeps the strategy's destination key, exactly
-    /// like an unauthenticated flow in the reference implementation.
+    /// Only the admitted application flow supplies an authenticated identity.
     fn balance_keys(
         &self,
         host: Option<&str>,
         dst_ip: Option<IpAddr>,
         meta: &ConnectionMeta,
+        ingress: &IngressMetadata,
     ) -> balance::Keys {
-        // The verified identity is scoped to this flow's task. Paths without
-        // an ingress context (transparent datapath, retries) have none.
-        let user = INGRESS
-            .try_with(|ingress| ingress.in_user.clone())
-            .ok()
-            .flatten();
         balance::Keys::new(
             host,
             dst_ip,
             Some(meta.source.ip()),
-            user.as_deref(),
+            ingress.user(),
             self.has_hashed_balance,
         )
     }
@@ -5493,8 +5479,9 @@ impl EngineState {
         target: Target,
         mut stream: xudao_proxy::BoxedPeekableStream,
         mut meta: ConnectionMeta,
-        inbound_type: InboundType,
+        ingress: IngressMetadata,
     ) -> xudao_proxy::Result<()> {
+        let inbound_type = ingress.inbound_type;
         let peer = meta.source;
         let original_ip = target.ip();
         let port = target.port;
@@ -5513,7 +5500,7 @@ impl EngineState {
             .sniff_tcp(&lookup, stream.as_mut(), meta.source.ip())
             .await;
         let (mut flow, mut route) = self
-            .select_flow(lookup, sniffed, &mut meta, Network::Tcp)
+            .select_flow_with_ingress(lookup, sniffed, &mut meta, Network::Tcp, &ingress)
             .await?;
         tracing::debug!(
             %peer,
@@ -5654,8 +5641,9 @@ impl EngineState {
         flow: UdpFlow,
         mut packets: udp::InboundPackets,
         replies: udp::OutboundReplies,
-        inbound_type: InboundType,
+        ingress: IngressMetadata,
     ) -> xudao_proxy::Result<()> {
+        let inbound_type = ingress.inbound_type;
         let source = flow.client.ip();
         let lookup = self.lookup_target(flow.target)?;
         let admission_deadline = (self.quic_fallback.is_some()
@@ -5684,7 +5672,7 @@ impl EngineState {
             ..flow.meta
         };
         let (mut admitted, mut route) = self
-            .select_flow(lookup, sniffed, &mut meta, Network::Udp)
+            .select_flow_with_ingress(lookup, sniffed, &mut meta, Network::Udp, &ingress)
             .await?;
         let mut retry = udp_relay::RetryRoute::capture(self, &route);
         let mut client = udp_relay::Client {
@@ -5738,7 +5726,7 @@ impl EngineState {
                         biased;
                         _ = udp_relay::client_closed(&client.replies, tracked.as_ref()) => return Ok(()),
                         _ = tokio::time::sleep_until(deadline) => return Err(udp_relay::idle_error()),
-                        result = self.select_flow(lookup, Some(sniffed), &mut meta, Network::Udp) => result,
+                        result = self.select_flow_with_ingress(lookup, Some(sniffed), &mut meta, Network::Udp, &ingress) => result,
                     };
                     match selection {
                         Ok((flow, selected)) => {
@@ -5815,9 +5803,8 @@ impl TrafficHandler for Engine {
         meta: ConnectionMeta,
         inbound_type: InboundType,
     ) -> xudao_proxy::Result<()> {
-        // Pin one immutable snapshot for the connection's whole lifetime.
-        let state = self.current();
-        state.handle_tcp(target, stream, meta, inbound_type).await
+        self.handle_tcp_with_ingress(target, stream, meta, inbound_type.into())
+            .await
     }
 
     async fn handle_tcp_with_ingress(
@@ -5827,13 +5814,9 @@ impl TrafficHandler for Engine {
         meta: ConnectionMeta,
         ingress: IngressMetadata,
     ) -> xudao_proxy::Result<()> {
-        let inbound_type = ingress.inbound_type;
-        let state = self.current();
-        INGRESS
-            .scope(
-                ingress,
-                state.handle_tcp(target, stream, meta, inbound_type),
-            )
+        // Pin one immutable snapshot for the connection's whole lifetime.
+        self.current()
+            .handle_tcp(target, stream, meta, ingress)
             .await
     }
 
@@ -5854,14 +5837,7 @@ impl TrafficHandler for Engine {
         replies: mpsc::Sender<Vec<u8>>,
         inbound_type: InboundType,
     ) -> xudao_proxy::Result<()> {
-        let state = self.current();
-        state
-            .handle_udp(
-                flow,
-                udp::InboundPackets::Plain(packets),
-                udp::OutboundReplies::Plain(replies),
-                inbound_type,
-            )
+        self.handle_udp_with_ingress(flow, packets, replies, inbound_type.into())
             .await
     }
 
@@ -5872,17 +5848,12 @@ impl TrafficHandler for Engine {
         replies: mpsc::Sender<Vec<u8>>,
         ingress: IngressMetadata,
     ) -> xudao_proxy::Result<()> {
-        let inbound_type = ingress.inbound_type;
-        let state = self.current();
-        INGRESS
-            .scope(
+        self.current()
+            .handle_udp(
+                flow,
+                udp::InboundPackets::Plain(packets),
+                udp::OutboundReplies::Plain(replies),
                 ingress,
-                state.handle_udp(
-                    flow,
-                    udp::InboundPackets::Plain(packets),
-                    udp::OutboundReplies::Plain(replies),
-                    inbound_type,
-                ),
             )
             .await
     }
@@ -5902,9 +5873,21 @@ impl udp::QueuedUdpHandler for Engine {
         replies: udp::OutboundReplies,
         inbound_type: InboundType,
     ) -> xudao_proxy::Result<()> {
+        self.handle_queued_udp_with_ingress(flow, packets, replies, inbound_type.into())
+            .await
+    }
+
+    async fn handle_queued_udp_with_ingress(
+        &self,
+        flow: UdpFlow,
+        packets: udp::InboundPackets,
+        replies: udp::OutboundReplies,
+        ingress: IngressMetadata,
+    ) -> xudao_proxy::Result<()> {
         // The relay survives reloads. Pin the routing snapshot per flow.
-        let state = self.current();
-        state.handle_udp(flow, packets, replies, inbound_type).await
+        self.current()
+            .handle_udp(flow, packets, replies, ingress)
+            .await
     }
 }
 

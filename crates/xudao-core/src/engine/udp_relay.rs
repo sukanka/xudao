@@ -14,17 +14,19 @@ const OPTIONAL_TARGET_RESOLVE_TIMEOUT: Duration = Duration::from_millis(1500);
 pub(super) struct RetryRoute<'a> {
     state: &'a EngineState,
     root: &'a str,
+    keys: Option<balance::Keys>,
     selected: Option<Arc<Selections>>,
     rule: Option<String>,
 }
 
 impl<'a> RetryRoute<'a> {
     pub(super) fn capture(state: &'a EngineState, route: &Route<'_>) -> Option<Self> {
-        route.udp.as_ref()?;
+        let keys = route.udp.as_ref()?.keys;
         let (root, _) = state.groups.get_key_value(route.groups.first()?)?;
         Some(Self {
             state,
             root,
+            keys,
             selected: None,
             rule: route.rule.clone(),
         })
@@ -46,7 +48,7 @@ impl<'a> RetryRoute<'a> {
         let _guard = state.generation_active.read().ok()?;
         let current = state.group_selection.load();
         let mut route = if current.revision == admitted.revision {
-            state.resolve_udp_route(self.root, None, port)?
+            state.resolve_udp_route_keyed(self.root, None, port, self.keys)?
         } else {
             self.resolve_after_change(admitted, &current, port)?
         };
@@ -77,7 +79,7 @@ impl<'a> RetryRoute<'a> {
             prefix.push(canonical.to_owned());
             name = admitted.member(canonical, group)?;
         }
-        let mut route = state.resolve_udp_route(name, None, port)?;
+        let mut route = state.resolve_udp_route_keyed(name, None, port, self.keys)?;
         if prefix.len() + route.groups.len() > 16 + implicit {
             return None;
         }
