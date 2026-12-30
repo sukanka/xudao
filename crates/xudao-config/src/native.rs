@@ -675,6 +675,10 @@ pub(crate) struct NativeDns {
     pub(crate) mode: Option<String>,
     pub(crate) nameservers: Option<Vec<String>>,
     pub(crate) fallback: Option<Vec<String>>,
+    #[serde(alias = "fallback-lazy-query")]
+    pub(crate) fallback_lazy_query: Option<bool>,
+    #[serde(alias = "fallback-filter")]
+    pub(crate) fallback_filter: Option<crate::mihomo::MihomoFallbackFilter>,
     #[serde(
         alias = "default-nameservers",
         alias = "default-nameserver",
@@ -729,6 +733,8 @@ impl NativeDns {
             || self.mode.is_some()
             || self.nameservers.is_some()
             || self.fallback.is_some()
+            || self.fallback_lazy_query.is_some()
+            || self.fallback_filter.is_some()
             || self.default_nameservers.is_some()
             || self.proxy_server_nameservers.is_some()
             || self.direct_nameservers.is_some()
@@ -1114,7 +1120,7 @@ pub(crate) fn parse_with_files(
         &mut files.ignored_group_defaults,
         &mut warnings,
     )?;
-    let mut dns = convert_dns(raw.dns)?;
+    let mut dns = convert_dns(raw.dns, &mut warnings)?;
     dns.validate_strict()?;
     files.set_download_policy(
         tun.as_ref().is_some_and(|tun| tun.enable)
@@ -2019,7 +2025,7 @@ fn validate_port(value: u16, field: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn convert_dns(dns: NativeDns) -> Result<DnsConfig, ConfigError> {
+fn convert_dns(dns: NativeDns, warnings: &mut Vec<String>) -> Result<DnsConfig, ConfigError> {
     let listen = dns
         .listen
         .as_deref()
@@ -2070,6 +2076,11 @@ fn convert_dns(dns: NativeDns) -> Result<DnsConfig, ConfigError> {
             "dns.nameservers",
         )?,
         fallback: parse_servers(dns.fallback.as_deref().unwrap_or_default(), "dns.fallback")?,
+        fallback_lazy_query: dns.fallback_lazy_query.unwrap_or(true),
+        fallback_filter: dns
+            .fallback_filter
+            .map(|filter| filter.into_config(warnings))
+            .transpose()?,
         default_nameservers: parse_servers(
             dns.default_nameservers.as_deref().unwrap_or_default(),
             "dns.default_nameservers",

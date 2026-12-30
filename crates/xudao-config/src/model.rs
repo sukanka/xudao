@@ -457,6 +457,37 @@ impl DnsServerSpec {
     }
 }
 
+/// Mihomo `dns.fallback-filter`: which primary answers are treated as polluted.
+///
+/// A polluted primary answer is replaced by the configured `fallback` answer.
+/// `geoip` defaults to true with `geoip_code` `CN`, matching mihomo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FallbackFilterConfig {
+    /// Compare the primary answer with `geoip_code`; a different country is
+    /// polluted. Ignored when the GeoIP database is unavailable.
+    pub geoip: bool,
+    /// ISO country code used by `geoip`, uppercased.
+    pub geoip_code: String,
+    /// GeoSite codes whose domains are answered by `fallback` only.
+    pub geosite: Vec<String>,
+    /// Address ranges that mark a primary answer as polluted.
+    pub ipcidr: Vec<IpNet>,
+    /// Exact, `+.suffix` and `*.suffix` domains answered by `fallback` only.
+    pub domain: Vec<String>,
+}
+
+impl Default for FallbackFilterConfig {
+    fn default() -> Self {
+        Self {
+            geoip: true,
+            geoip_code: "CN".to_string(),
+            geosite: Vec::new(),
+            ipcidr: Vec::new(),
+            domain: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DnsConfig {
     pub enable: bool,
@@ -467,6 +498,10 @@ pub struct DnsConfig {
     pub ipv6: bool,
     pub nameservers: Vec<DnsServerSpec>,
     pub fallback: Vec<DnsServerSpec>,
+    /// Defer fallback until the ordinary response fails selection.
+    pub fallback_lazy_query: bool,
+    /// Mihomo `fallback-filter`. `None` keeps the ordinary fallback order.
+    pub fallback_filter: Option<FallbackFilterConfig>,
     pub fake_ip_range: Option<IpNet>,
     pub fake_ip_filter_mode: FakeIpFilterMode,
     pub fake_ip_filter: Vec<String>,
@@ -501,6 +536,8 @@ impl Default for DnsConfig {
             ipv6: false,
             nameservers: Vec::new(),
             fallback: Vec::new(),
+            fallback_lazy_query: true,
+            fallback_filter: None,
             fake_ip_range: None,
             fake_ip_filter_mode: FakeIpFilterMode::Blacklist,
             fake_ip_filter: Vec::new(),

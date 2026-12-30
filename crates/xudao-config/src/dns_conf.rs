@@ -2,10 +2,11 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 
 use indexmap::IndexMap;
+use ipnet::IpNet;
 use serde::Deserialize;
 
 use crate::error::ConfigError;
-use crate::model::{DnsConfig, DnsServerSpec, FakeIpFilterMode};
+use crate::model::{DnsConfig, DnsServerSpec, FakeIpFilterMode, FallbackFilterConfig};
 
 const KNOWN_SCHEMES: &[&str] = &[
     "udp", "tcp", "https", "h3", "http3", "tls", "quic", "rcode", "dhcp",
@@ -49,6 +50,14 @@ const MAX_NAMESERVER_POLICY_CLONED_SPECS: usize = 65_536;
 
 /// Bound the resolver-spec bytes copied by policy expansion.
 const MAX_NAMESERVER_POLICY_CLONED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Bound one `dns.fallback-filter` list so a hostile profile cannot request
+/// unbounded matching or memory.
+const MAX_FALLBACK_FILTER_DOMAINS: usize = 4096;
+const MAX_FALLBACK_FILTER_GEOSITE: usize = 256;
+const MAX_FALLBACK_FILTER_IPCIDR: usize = 4096;
+const MAX_FALLBACK_FILTER_PATTERN_BYTES: usize = 253;
+const MAX_FALLBACK_FILTER_CODE_BYTES: usize = 64;
 
 pub(crate) fn resolve_cache_size(
     value: Option<i64>,
@@ -219,6 +228,113 @@ impl DnsConfig {
         }
         Ok(())
     }
+}
+
+/// The unfiltered `dns.fallback-filter` section of either frontend.
+#[derive(Debug, Default)]
+pub(crate) struct RawFallbackFilter {
+    pub(crate) geoip: Option<bool>,
+    pub(crate) geoip_code: Option<String>,
+    pub(crate) geosite: Vec<String>,
+    pub(crate) ipcidr: Vec<String>,
+    pub(crate) domain: Vec<String>,
+}
+
+/// Validate and normalize `dns.fallback-filter`.
+///
+/// Mihomo treats an omitted `geoip` as enabled with country `CN`. A missing or
+/// empty `geoip-code` keeps that default. Every entry is trimmed and bounded
+/// before it reaches the resolver.
+pub(crate) fn parse_fallback_filter(
+    raw: RawFallbackFilter,
+) -> Result<FallbackFilterConfig, ConfigError> {
+    let geoip_code = match raw.geoip_code.as_deref().map(str::trim) {
+        None | Some("") => "CN".to_string(),
+        Some(code) => {
+            if code.len() != 2 || !code.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+                return Err(ConfigError::Invalid(format!(
+                    "dns.fallback-filter.geoip-code `{code}` must be a two-letter country code [dns-fallback-filter]"
+                )));
+            }
+            code.to_ascii_uppercase()
+        }
+    };
+
+    if raw.geosite.len() > MAX_FALLBACK_FILTER_GEOSITE {
+        return Err(ConfigError::Invalid(format!(
+            "dns.fallback-filter.geosite lists more than {MAX_FALLBACK_FILTER_GEOSITE} codes [dns-fallback-filter-limit]"
+        )));
+    }
+    let mut geosite = Vec::with_capacity(raw.geosite.len());
+    for entry in raw.geosite {
+        let entry = entry.trim();
+        let code = strip_filter_prefix(entry, "geosite:")
+            .unwrap_or(entry)
+            .trim();
+        if code.is_empty()
+            || code.len() > MAX_FALLBACK_FILTER_CODE_BYTES
+            || code.chars().any(char::is_whitespace)
+        {
+            return Err(ConfigError::Invalid(format!(
+                "dns.fallback-filter.geosite entry `{entry}` must be a GeoSite code without spaces [dns-fallback-filter]"
+            )));
+        }
+        let code = code.to_ascii_lowercase();
+        if !geosite.contains(&code) {
+            geosite.push(code);
+        }
+    }
+
+    if raw.ipcidr.len() > MAX_FALLBACK_FILTER_IPCIDR {
+        return Err(ConfigError::Invalid(format!(
+            "dns.fallback-filter.ipcidr lists more than {MAX_FALLBACK_FILTER_IPCIDR} ranges [dns-fallback-filter-limit]"
+        )));
+    }
+    let mut ipcidr = Vec::with_capacity(raw.ipcidr.len());
+    for entry in raw.ipcidr {
+        let value = entry.trim();
+        let network = value.parse::<IpNet>().map_err(|error| {
+            ConfigError::Invalid(format!(
+                "dns.fallback-filter.ipcidr entry `{value}` is not a CIDR: {error} [dns-fallback-filter]"
+            ))
+        })?;
+        ipcidr.push(network);
+    }
+
+    if raw.domain.len() > MAX_FALLBACK_FILTER_DOMAINS {
+        return Err(ConfigError::Invalid(format!(
+            "dns.fallback-filter.domain lists more than {MAX_FALLBACK_FILTER_DOMAINS} patterns [dns-fallback-filter-limit]"
+        )));
+    }
+    let mut domain = Vec::with_capacity(raw.domain.len());
+    for entry in raw.domain {
+        let pattern = entry.trim();
+        if pattern.is_empty()
+            || pattern.len() > MAX_FALLBACK_FILTER_PATTERN_BYTES
+            || pattern.chars().any(char::is_whitespace)
+            || pattern.contains(['/', ',', ':'])
+        {
+            return Err(ConfigError::Invalid(format!(
+                "dns.fallback-filter.domain entry `{entry}` must be a domain, `+.suffix` or `*.suffix` pattern [dns-fallback-filter]"
+            )));
+        }
+        domain.push(pattern.to_string());
+    }
+
+    Ok(FallbackFilterConfig {
+        geoip: raw.geoip.unwrap_or(true),
+        geoip_code,
+        geosite,
+        ipcidr,
+        domain,
+    })
+}
+
+fn strip_filter_prefix<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    value
+        .get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &value[prefix.len()..])
 }
 
 pub(crate) fn parse_fake_ip_filter_mode(

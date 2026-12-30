@@ -451,6 +451,12 @@ struct MihomoDns {
     nameserver: Vec<String>,
     #[serde(default)]
     fallback: Vec<String>,
+    #[serde(
+        default,
+        alias = "fallback_lazy_query",
+        deserialize_with = "crate::present"
+    )]
+    fallback_lazy_query: Option<bool>,
     #[serde(default)]
     nameserver_policy: IndexMap<String, StringOrList>,
     #[serde(default, deserialize_with = "deserialize_dns_list")]
@@ -464,9 +470,45 @@ struct MihomoDns {
     #[serde(default, alias = "cache-size")]
     cache_max_size: Option<i64>,
     #[serde(default)]
-    fallback_filter: Option<serde_yaml_ng::Value>,
+    fallback_filter: Option<MihomoFallbackFilter>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_yaml_ng::Value>,
+}
+
+/// Raw `dns.fallback-filter` section shared by the YAML, TOML and native
+/// overlay frontends.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) struct MihomoFallbackFilter {
+    #[serde(default)]
+    geoip: Option<bool>,
+    #[serde(default, alias = "geoip_code")]
+    geoip_code: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_dns_list")]
+    geosite: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_dns_list")]
+    ipcidr: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_dns_list")]
+    domain: Vec<String>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_yaml_ng::Value>,
+}
+
+impl MihomoFallbackFilter {
+    /// Validate this section into the shared DNS model.
+    pub(crate) fn into_config(
+        self,
+        warnings: &mut Vec<String>,
+    ) -> Result<crate::model::FallbackFilterConfig, ConfigError> {
+        crate::warn_extra(warnings, "dns.fallback-filter", &self.extra);
+        crate::dns_conf::parse_fallback_filter(crate::dns_conf::RawFallbackFilter {
+            geoip: self.geoip,
+            geoip_code: self.geoip_code,
+            geosite: self.geosite,
+            ipcidr: self.ipcidr,
+            domain: self.domain,
+        })
+    }
 }
 
 // YAML coerces scalars such as `false` into strings when decoding String directly.
@@ -733,6 +775,8 @@ impl MihomoConfig {
         if let Some(servers) = dns.fallback {
             yaml.fallback = servers;
         }
+        yaml.fallback_lazy_query = dns.fallback_lazy_query.or(yaml.fallback_lazy_query);
+        yaml.fallback_filter = dns.fallback_filter.or(yaml.fallback_filter.take());
         if let Some(servers) = dns.default_nameservers {
             yaml.default_nameserver = servers;
         }
@@ -847,6 +891,8 @@ pub(crate) fn parse_with_files(
         None => error.into_config_error(),
     })?;
     let mut warnings = Vec::new();
+    // A DNS section supplied entirely by a TOML overlay keeps native defaults.
+    let yaml_dns = raw.dns.is_some();
     let yaml_names = raw.proxy_groups.iter().map(|group| &group.name);
     let (native, group_order, native_group_names) = if let Some(overlay) = overlay {
         let mut native = native::parse_input(&overlay.toml, true, files, &mut warnings)?;
@@ -1071,7 +1117,7 @@ pub(crate) fn parse_with_files(
         )?;
     }
     files.inputs.get_mut().top_level_proxies = top_level_proxies;
-    let mut dns = convert_dns(raw.dns, raw.hosts, &mut warnings)?;
+    let mut dns = convert_dns(raw.dns, raw.hosts, yaml_dns, &mut warnings)?;
     dns.validate_strict()?;
     files.set_download_policy(
         tun.as_ref().is_some_and(|tun| tun.enable)
@@ -4333,6 +4379,7 @@ fn expand_group(
 fn convert_dns(
     dns: Option<MihomoDns>,
     raw_hosts: BTreeMap<String, HostsValue>,
+    yaml_dns: bool,
     warnings: &mut Vec<String>,
 ) -> Result<DnsConfig, ConfigError> {
     let hosts = parse_hosts(raw_hosts, "hosts")?;
@@ -4411,9 +4458,12 @@ fn convert_dns(
         MIHOMO_DNS_CACHE_DEFAULT,
         "dns.cache-max-size",
     )?;
-    if dns.fallback_filter.is_some() {
-        warnings.push("dns.fallback-filter is ignored".to_string());
-    }
+    let fallback = parse_servers(&dns.fallback, "dns.fallback")?;
+    let fallback_filter = dns
+        .fallback_filter
+        .map(|filter| filter.into_config(warnings))
+        .transpose()?
+        .or_else(|| (yaml_dns && !fallback.is_empty()).then(Default::default));
 
     Ok(DnsConfig {
         enable: dns.enable.unwrap_or(true),
@@ -4422,7 +4472,11 @@ fn convert_dns(
         mode,
         ipv6: dns.ipv6.unwrap_or(false),
         nameservers: parse_servers(&dns.nameserver, "dns.nameserver")?,
-        fallback: parse_servers(&dns.fallback, "dns.fallback")?,
+        fallback_lazy_query: dns
+            .fallback_lazy_query
+            .unwrap_or(!yaml_dns || fallback.is_empty()),
+        fallback,
+        fallback_filter,
         fake_ip_range,
         fake_ip_filter_mode,
         fake_ip_filter: dns.fake_ip_filter,

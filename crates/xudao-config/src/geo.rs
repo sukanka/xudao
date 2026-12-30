@@ -321,9 +321,56 @@ impl Config {
                 .transpose()
         })
     }
+
+    /// Compile the `dns.fallback-filter` GeoIP country into one matcher.
+    ///
+    /// `None` means country matching is not requested, or no readable
+    /// `GeoIP.dat` supplies that country; the caller warns and the resolver
+    /// keeps the primary answer instead of guessing the country.
+    pub fn dns_fallback_geoip_matcher(&self) -> Result<Option<Arc<IpMatcher>>, ConfigError> {
+        #[cfg(target_os = "linux")]
+        if let Some(geo) = self
+            .provider_source
+            .as_ref()
+            .and_then(|source| source.managed_geo.as_ref())
+        {
+            return Ok(geo.fallback_geoip.clone());
+        }
+        // Use the path resolved by the loader, including private descriptors.
+        compile_dns_geoip(&self.dns, |codes| {
+            self.geoip_path
+                .as_deref()
+                .map(|path| load_geoip(path, codes))
+                .transpose()
+        })
+    }
+}
+
+pub(crate) fn compile_dns_geoip(
+    dns: &DnsConfig,
+    load: impl FnOnce(&BTreeSet<String>) -> Result<Option<GeoIpEntries>, ConfigError>,
+) -> Result<Option<Arc<IpMatcher>>, ConfigError> {
+    let Some(country) = dns.fallback_country() else {
+        return Ok(None);
+    };
+    let code = country.to_ascii_uppercase();
+    let Some(mut entries) = load(&BTreeSet::from([code.clone()]))? else {
+        return Ok(None);
+    };
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    compile_geoip(&mut entries, &code).map(Some)
 }
 
 impl DnsConfig {
+    pub(crate) fn fallback_country(&self) -> Option<&str> {
+        self.fallback_filter
+            .as_ref()
+            .filter(|filter| !self.fallback.is_empty() && filter.geoip)
+            .map(|filter| filter.geoip_code.as_str())
+    }
+
     pub fn geosite_codes(&self) -> BTreeSet<String> {
         self.fake_ip_filter
             .iter()
@@ -332,6 +379,12 @@ impl DnsConfig {
             .map(str::trim)
             .filter(|code| !code.is_empty())
             .map(str::to_ascii_lowercase)
+            .chain(
+                self.fallback_filter
+                    .iter()
+                    .filter(|_| !self.fallback.is_empty())
+                    .flat_map(|filter| filter.geosite.iter().cloned()),
+            )
             .collect()
     }
 }

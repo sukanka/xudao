@@ -913,11 +913,16 @@ impl ProviderConfigSource {
         if let Some(geo) = &mut source.managed_geo {
             geo.prepare_dns(&result.config)?;
         }
-        if source.private.is_none()
-            && result.config.geosite_path.is_none()
-            && !source.has_managed_geo()
-        {
-            result.config.geosite_path = crate::geo::discover_geosite_path(source.base.as_deref());
+        if source.private.is_none() && !source.has_managed_geo() {
+            if result.config.geosite_path.is_none() {
+                result.config.geosite_path =
+                    crate::geo::discover_geosite_path(source.base.as_deref());
+            }
+            if result.config.geoip_path.is_none() && result.config.dns.fallback_country().is_some()
+            {
+                result.config.geoip_path =
+                    crate::geo::discover_geoip_path(None, source.base.as_deref());
+            }
         }
         let (format, embedded) = (source.format, source.private.is_some());
         if track_provider_source {

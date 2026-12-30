@@ -56,12 +56,13 @@ pub use managed_geo::{Database as GeoDatabase, GeoFetcher, PreparedGeoUpdate};
 pub use model::{
     ApiConfig, CacheAlgorithm, Config, DIRECT, DnsConfig, DnsMode, DnsServerSpec,
     EBPF_MAX_RULES_DEFAULT, EBPF_MAX_RULES_HARD, EbpfConfig, ExternalControllerCors,
-    FakeIpFilterMode, FindProcessMode, GroupKind, HealthCheckConfig, HttpOutbound,
-    Hysteria2Outbound, Inbound, InboundProtocols, LoadBalanceHashKey, LoadBalanceStrategy,
-    LogLevel, Mode, Outbound, PathObjective, PathPolicy, PortRange, ProfileConfig, ProxyGroup,
-    ProxyProvider, ProxyProviderKind, REJECT, RoutingConfig, RuleProvider, RuleProviderCache,
-    ShadowsocksOutbound, SnifferConfig, SnifferProtocol, Socks5Outbound, StreamTransport,
-    TrojanOutbound, TuicOutbound, TunConfig, VlessOutbound, VmessOutbound, WsOptions,
+    FakeIpFilterMode, FallbackFilterConfig, FindProcessMode, GroupKind, HealthCheckConfig,
+    HttpOutbound, Hysteria2Outbound, Inbound, InboundProtocols, LoadBalanceHashKey,
+    LoadBalanceStrategy, LogLevel, Mode, Outbound, PathObjective, PathPolicy, PortRange,
+    ProfileConfig, ProxyGroup, ProxyProvider, ProxyProviderKind, REJECT, RoutingConfig,
+    RuleProvider, RuleProviderCache, ShadowsocksOutbound, SnifferConfig, SnifferProtocol,
+    Socks5Outbound, StreamTransport, TrojanOutbound, TuicOutbound, TunConfig, VlessOutbound,
+    VmessOutbound, WsOptions,
 };
 pub use provider_files::{
     DirectSeedFetcher, DirectSeedResponseFetcher, ProviderFileIdentity, ProviderSeedFetcher,

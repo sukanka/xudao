@@ -25,8 +25,8 @@ pub use fake_ip::{FakeIpFilterMode, FakeIpSnapshot};
 pub use hosts::HostsTable;
 pub use policy::{DomainSet, DomainSetBuilder, PolicySet, PolicySetBuilder};
 pub use resolver::{
-    BoxedIo, DnsDatagramSession, DnsDialer, DnsMode, DnsStream, MAX_DNS_DATAGRAM_BYTES, Resolver,
-    ResolverOptions,
+    BoxedIo, DnsDatagramSession, DnsDialer, DnsMode, DnsStream, FallbackFilterOptions,
+    MAX_DNS_DATAGRAM_BYTES, Resolver, ResolverOptions,
 };
 pub use server::{
     DnsError, DnsService, ListenerOptions, Options, Upstream, max_udp_payload, parse_upstreams,
