@@ -24,7 +24,7 @@ use tokio_rustls::TlsConnector;
 use xudao_common::net::{
     IpFamily, OutboundSockets, is_tls_handshake_eof, is_transient_connection_error,
 };
-use xudao_rules::DomainMatcher;
+use xudao_rules::{DomainMatcher, IpMatcher};
 
 use crate::cache::{CacheAlgorithm, CacheKey, ResponseCache};
 use crate::domain_map::DomainMap;
@@ -141,6 +141,9 @@ pub struct ResolverOptions {
     pub respect_rules: bool,
     pub nameservers: Vec<String>,
     pub fallback: Vec<String>,
+    /// Mihomo `fallback-filter` rules that select which primary answers are
+    /// replaced by the `fallback` set.
+    pub fallback_filter: Option<FallbackFilterOptions>,
     pub default_nameservers: Vec<String>,
     pub proxy_server_nameservers: Vec<String>,
     pub direct_nameservers: Vec<String>,
@@ -203,6 +206,23 @@ impl ResolverOptions {
     }
 }
 
+/// mihomo `dns.fallback-filter` in resolver form.
+///
+/// The frontends validate the section; this type only carries the compiled
+/// inputs. `geoip` holds the compiled country matcher, so `None` means the
+/// database or code was unavailable and country matching is skipped.
+#[derive(Debug, Clone, Default)]
+pub struct FallbackFilterOptions {
+    /// Exact, `+.suffix` and `*.suffix` domains answered by `fallback` only.
+    pub domain: Vec<String>,
+    /// GeoSite codes resolved through [`ResolverOptions::geosites`].
+    pub geosite: Vec<String>,
+    /// Address ranges that mark a primary answer as polluted.
+    pub ipcidr: Vec<IpNet>,
+    /// Country matcher; an address outside it marks the answer as polluted.
+    pub geoip: Option<Arc<IpMatcher>>,
+}
+
 impl Default for ResolverOptions {
     fn default() -> Self {
         Self {
@@ -211,6 +231,7 @@ impl Default for ResolverOptions {
             respect_rules: false,
             nameservers: Vec::new(),
             fallback: Vec::new(),
+            fallback_filter: None,
             default_nameservers: Vec::new(),
             proxy_server_nameservers: Vec::new(),
             direct_nameservers: Vec::new(),
@@ -267,6 +288,63 @@ impl FakeIpState {
 struct SystemResolvers {
     servers: Vec<Nameserver>,
     source: String,
+}
+
+/// Compiled `dns.fallback-filter` matching state.
+struct FallbackFilterState {
+    /// Domains that must be answered by the fallback set only.
+    domain: DomainSet,
+    /// Ranges that mark a primary answer as polluted.
+    ipcidr: Vec<IpNet>,
+    /// Country matcher; an address outside it is polluted.
+    geoip: Option<Arc<IpMatcher>>,
+}
+
+impl FallbackFilterState {
+    fn build(
+        options: FallbackFilterOptions,
+        geosites: &HashMap<String, Arc<DomainMatcher>>,
+        warnings: &mut Vec<String>,
+    ) -> Result<Self, DnsError> {
+        let mut filter = DomainSet::builder();
+        for pattern in options.domain {
+            filter.add_pattern(pattern);
+        }
+        for code in options.geosite {
+            let code = code.trim().to_ascii_lowercase();
+            // `DomainSet` resolves compiled codes through their `geosite:`
+            // pattern, so record both; an unavailable code is reported by the
+            // shared builder warning.
+            if let Some(matcher) = geosites.get(&code) {
+                filter.define_geosite(code.clone(), Arc::clone(matcher));
+            }
+            filter.add_pattern(format!("geosite:{code}"));
+        }
+        let domain = filter.build()?;
+        warnings.extend(domain.warnings().iter().cloned());
+        Ok(Self {
+            domain,
+            ipcidr: options.ipcidr,
+            geoip: options.geoip,
+        })
+    }
+
+    /// Whether the filter sends this name to the fallback set only.
+    fn matches_domain(&self, name: &str) -> bool {
+        !self.domain.is_empty() && self.domain.matches(name)
+    }
+
+    /// Whether any primary address is polluted. An empty answer is never
+    /// polluted; the ordinary fallback order handles a missing answer.
+    fn polluted(&self, addresses: &[IpAddr]) -> bool {
+        addresses.iter().any(|address| {
+            self.ipcidr.iter().any(|network| network.contains(address))
+                || self
+                    .geoip
+                    .as_ref()
+                    .is_some_and(|matcher| !matcher.contains(*address))
+        })
+    }
 }
 
 /// One expanded endpoint. A pinned proxy is already a leaf, not a selector
@@ -357,6 +435,7 @@ pub struct Resolver {
     /// not use implicit upstreams.
     normal_explicit: bool,
     fallback: Option<Arc<NameserverSet>>,
+    fallback_filter: Option<FallbackFilterState>,
     proxy_resolution_sets: Vec<Arc<NameserverSet>>,
     direct: Option<Arc<NameserverSet>>,
     direct_follow_policy: bool,
@@ -450,6 +529,14 @@ impl Resolver {
         );
 
         let policy = build_policy(&options, &mut warnings)?;
+        let fallback_filter = match options.fallback_filter.clone() {
+            Some(filter) => Some(FallbackFilterState::build(
+                filter,
+                &options.geosites,
+                &mut warnings,
+            )?),
+            None => None,
+        };
 
         let hosts = load_hosts(&options, &mut warnings)?;
 
@@ -517,6 +604,7 @@ impl Resolver {
             normal,
             normal_explicit,
             fallback,
+            fallback_filter,
             proxy_resolution_sets,
             direct,
             direct_follow_policy: options.direct_nameserver_follow_policy,
@@ -868,14 +956,23 @@ impl Resolver {
     ) -> Vec<Arc<NameserverSet>> {
         let direct = direct.filter(|_| !self.strict);
         let mut candidates = Vec::new();
-        if (direct.is_none() || self.direct_follow_policy)
-            && let Some(set) = self.policy.match_domain(name)
-        {
+        let policy = (direct.is_none() || self.direct_follow_policy)
+            .then(|| self.policy.match_domain(name))
+            .flatten();
+        if let Some(set) = policy {
             self.trace_path(Some(set.id()), "policy", "matched");
             candidates.push(set);
             if self.strict {
                 return candidates;
             }
+        } else if let Some(filter) = &self.fallback_filter
+            && let Some(fallback) = &self.fallback
+            && filter.matches_domain(name)
+        {
+            // A name the filter marks as polluted is answered by the fallback
+            // set only: the primary sets must not see it at all.
+            self.trace_path(Some(fallback.id()), "fallback-filter", "domain");
+            return vec![Arc::clone(fallback)];
         }
         if let Some(direct) = direct {
             push_unique(&mut candidates, Arc::clone(direct));
@@ -885,6 +982,38 @@ impl Resolver {
             push_unique(&mut candidates, Arc::clone(fallback));
         }
         candidates
+    }
+
+    /// Whether this primary answer must give way to the fallback set.
+    ///
+    /// Only ordinary client and target lookups participate: bootstrap and
+    /// protected lookups keep their existing fail-closed selection, and an
+    /// answer from the fallback set is always accepted. `address_question`
+    /// lets an address query replace a primary NODATA or NXDOMAIN answer with
+    /// the fallback answer, as the reference does.
+    fn primary_answer_rejected(
+        &self,
+        scope: QueryScope,
+        set: &NameserverSet,
+        addresses: &[IpAddr],
+        address_question: bool,
+    ) -> bool {
+        if scope != QueryScope::Normal {
+            return false;
+        }
+        let Some(filter) = &self.fallback_filter else {
+            return false;
+        };
+        let Some(fallback) = &self.fallback else {
+            return false;
+        };
+        if fallback.id() == set.id() {
+            return false;
+        }
+        if addresses.is_empty() {
+            return address_question;
+        }
+        filter.polluted(addresses)
     }
 
     fn query_types(&self) -> &'static [RecordType] {
@@ -987,6 +1116,18 @@ impl Resolver {
                                 ));
                             }
                             return Ok(answer.addresses);
+                        }
+                        if self.primary_answer_rejected(scope, set, &answer.addresses, true) {
+                            // mihomo replaces a polluted primary answer with the
+                            // fallback answer, and fails when the fallback set
+                            // cannot answer at all.
+                            self.trace_path(Some(set.id()), "fallback-filter", "ip");
+                            remember_dns_error(
+                                &mut last_error,
+                                DnsError::NoAddresses(host.to_owned()),
+                            );
+                            drop(owner);
+                            continue;
                         }
                         let message = answer.message;
                         let addresses = answer.addresses;
@@ -1318,12 +1459,33 @@ impl Resolver {
         alias: Option<&Name>,
     ) -> Result<QueryAnswer, DnsError> {
         let mut last_error = None;
+        let address_question = matches!(
+            request.queries.as_slice(),
+            [query] if query.query_class == DNSClass::IN
+                && matches!(query.query_type, RecordType::A | RecordType::AAAA)
+        );
         for set in self.candidate_sets(name, None) {
             match self
                 .query_set_cached(request, request_bytes, alias, &set)
                 .await
             {
-                Ok(response) => return Ok(response),
+                Ok(response) => {
+                    // The pollution check needs the terminal addresses, which
+                    // a cache hit keeps only inside the wire answer.
+                    let addresses =
+                        answers::terminal_addresses(&response.message, alias).unwrap_or_default();
+                    if self.primary_answer_rejected(
+                        QueryScope::Normal,
+                        &set,
+                        &addresses,
+                        address_question,
+                    ) {
+                        self.trace_path(Some(set.id()), "fallback-filter", "ip");
+                        remember_dns_error(&mut last_error, DnsError::NoAddresses(name.to_owned()));
+                        continue;
+                    }
+                    return Ok(response);
+                }
                 Err(error) if error.is_socket_policy_error() => return Err(error),
                 Err(error) => remember_dns_error(&mut last_error, error),
             }
