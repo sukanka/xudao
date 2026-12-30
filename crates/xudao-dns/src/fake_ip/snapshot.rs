@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -9,14 +9,31 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 #[cfg(test)]
 use super::FakeIpAllocator;
-use super::{FlushedAddresses, MAX_ENTRIES_LIMIT, Pool, PoolAddress};
+use super::{FakeIpPools, FlushedAddresses, MAX_ENTRIES_LIMIT, Pool, PoolAddress};
 use crate::DnsError;
 
-pub type FakeIpSnapshot = PoolSnapshot<Ipv4Addr>;
+/// Keep the original IPv4 fields at the top level for legacy profiles. Decode
+/// the optional IPv6 cursor directly as u128 without a serde value intermediate.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FakeIpSnapshot {
+    range: String,
+    saved_ms: u64,
+    next_offset: u128,
+    #[serde(deserialize_with = "bounded_list")]
+    mappings: Vec<Mapping<Ipv4Addr>>,
+    flushed: Option<Reservation<Ipv4Addr>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ipv6: Option<PoolSnapshot<Ipv6Addr>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    held4_until_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    held6_until_ms: Option<u64>,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, bound(deserialize = "A: Deserialize<'de>"))]
-pub struct PoolSnapshot<A> {
+pub(super) struct PoolSnapshot<A> {
     range: String,
     saved_ms: u64,
     next_offset: u128,
@@ -73,6 +90,12 @@ fn invalid() -> DnsError {
     DnsError::Config("invalid fake-IP snapshot [profile-fake-ip-invalid]".into())
 }
 
+// Round client deadlines up so checkpoint precision cannot shorten a reservation.
+fn reserved_until(until: Instant, now: Instant, wall: u64) -> u64 {
+    let remaining = until.saturating_duration_since(now);
+    wall.saturating_add(remaining.as_nanos().div_ceil(1_000_000) as u64)
+}
+
 impl FakeIpSnapshot {
     pub(crate) fn wall_clock_ms() -> Result<u64, DnsError> {
         SystemTime::now()
@@ -80,6 +103,132 @@ impl FakeIpSnapshot {
             .ok()
             .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
             .ok_or_else(invalid)
+    }
+}
+
+impl FakeIpPools {
+    pub(crate) fn snapshot(&self, now: Instant, wall: u64) -> FakeIpSnapshot {
+        let ipv4 = self
+            .v4
+            .as_ref()
+            .map(|pool| pool.snapshot(now, wall))
+            .unwrap_or_else(|| PoolSnapshot {
+                range: String::new(),
+                saved_ms: wall,
+                next_offset: 0,
+                mappings: Vec::new(),
+                flushed: None,
+            });
+        let deadline = |held: Option<Instant>| {
+            held.filter(|until| *until > now)
+                .map(|until| reserved_until(until, now, wall))
+        };
+        FakeIpSnapshot {
+            range: ipv4.range,
+            saved_ms: wall,
+            next_offset: ipv4.next_offset,
+            mappings: ipv4.mappings,
+            flushed: ipv4.flushed,
+            ipv6: self.v6.as_ref().map(|pool| pool.snapshot(now, wall)),
+            held4_until_ms: deadline(self.held4),
+            held6_until_ms: deadline(self.held6),
+        }
+    }
+
+    pub(crate) fn restore(
+        &mut self,
+        snapshot: FakeIpSnapshot,
+        now: Instant,
+        wall: u64,
+        eligible: impl Fn(&str) -> bool,
+    ) -> Result<(), DnsError> {
+        if self.retired
+            || self.revision() != 0
+            || self.held4.is_some()
+            || self.held6.is_some()
+            || snapshot.saved_ms > wall
+        {
+            return Err(invalid());
+        }
+        let saved = snapshot.saved_ms;
+        let held = |deadline: Option<u64>| -> Result<Option<Instant>, DnsError> {
+            if deadline.is_some_and(|until| until.saturating_sub(saved) > 60_000) {
+                return Err(invalid());
+            }
+            Ok(deadline
+                .filter(|until| *until > wall)
+                .map(|until| now + Duration::from_millis(until - wall)))
+        };
+        let mut stored = Self {
+            held4: held(snapshot.held4_until_ms)?,
+            held6: held(snapshot.held6_until_ms)?,
+            ..Self::default()
+        };
+        let dual = !snapshot.range.is_empty() && snapshot.ipv6.is_some();
+        let limit = if dual {
+            MAX_ENTRIES_LIMIT / 2
+        } else {
+            MAX_ENTRIES_LIMIT
+        };
+        // Validate both indexes and their original ranges before touching the
+        // destination. Handoff then applies current capacity, policy and TTLs.
+        if snapshot.range.is_empty() {
+            if snapshot.next_offset != 0
+                || !snapshot.mappings.is_empty()
+                || snapshot.flushed.is_some()
+            {
+                return Err(invalid());
+            }
+        } else {
+            let ipv4 = PoolSnapshot {
+                range: snapshot.range,
+                saved_ms: saved,
+                next_offset: snapshot.next_offset,
+                mappings: snapshot.mappings,
+                flushed: snapshot.flushed,
+            };
+            stored.v4 = Some(ipv4.validated(self.v4.as_ref(), limit, now, wall)?);
+        }
+        if let Some(ipv6) = snapshot.ipv6 {
+            if ipv6.saved_ms != saved {
+                return Err(invalid());
+            }
+            stored.v6 = Some(ipv6.validated(self.v6.as_ref(), limit, now, wall)?);
+        }
+        stored.handoff(self, now, eligible);
+        Ok(())
+    }
+}
+
+impl<A: PoolAddress> PoolSnapshot<A> {
+    fn validated(
+        self,
+        current: Option<&Pool<A>>,
+        limit: usize,
+        now: Instant,
+        wall: u64,
+    ) -> Result<Pool<A>, DnsError> {
+        if self.mappings.len() > limit
+            || self
+                .flushed
+                .as_ref()
+                .is_some_and(|set| set.addresses.len() > limit)
+        {
+            return Err(invalid());
+        }
+        let range = self.range.parse().map_err(|_| invalid())?;
+        let ttl = current.map_or(super::MAX_MAPPING_TTL_SECS, |pool| {
+            pool.mapping_ttl.as_secs()
+        });
+        let mut pool = Pool::<A>::new(range, limit, ttl).map_err(|_| invalid())?;
+        if self.range != pool.network().to_string()
+            || (matches!(range, ipnet::IpNet::V6(_))
+                && self.mappings.iter().any(|row| !pool.usable(row.address)))
+        {
+            return Err(invalid());
+        }
+        pool.restore(self, now, wall, |_| true)?;
+        Ok(pool)
     }
 }
 
@@ -103,7 +252,7 @@ impl<A: PoolAddress> Pool<A> {
             .is_some_and(|offset| (self.first_offset..=self.last_offset).contains(&offset))
     }
 
-    pub(crate) fn snapshot(&self, now: Instant, wall: u64) -> PoolSnapshot<A> {
+    pub(super) fn snapshot(&self, now: Instant, wall: u64) -> PoolSnapshot<A> {
         let deadline = |expires: Instant| {
             wall.saturating_add(expires.saturating_duration_since(now).as_millis() as u64)
         };
@@ -114,7 +263,13 @@ impl<A: PoolAddress> Pool<A> {
             .cloned();
         let mut mappings = Vec::new();
         for (&address, entry) in self.reverse.iter() {
-            if entry.expires <= now || entry.domain.len() > 253 {
+            if entry.expires <= now
+                || entry.domain.len() > 253
+                || entry
+                    .domain
+                    .bytes()
+                    .any(|b| b.is_ascii_control() || matches!(b, b'"' | b'\\'))
+            {
                 FlushedAddresses::reserve(
                     &mut flushed,
                     self.max_entries,
@@ -128,7 +283,7 @@ impl<A: PoolAddress> Pool<A> {
                 domain: entry.domain.to_string(),
                 address,
                 expires_ms: deadline(entry.expires),
-                answer_until_ms: deadline(entry.answer_until),
+                answer_until_ms: reserved_until(entry.answer_until, now, wall),
             });
         }
         PoolSnapshot {
@@ -137,7 +292,7 @@ impl<A: PoolAddress> Pool<A> {
             next_offset: self.next_offset,
             mappings,
             flushed: flushed.map(|set| Reservation {
-                until_ms: deadline(set.reuse_after),
+                until_ms: reserved_until(set.reuse_after, now, wall),
                 whole_pool: set.addresses.is_none(),
                 addresses: set
                     .addresses
@@ -151,7 +306,7 @@ impl<A: PoolAddress> Pool<A> {
     }
 
     /// Install a complete validated pair of indexes into an unused allocator.
-    pub(crate) fn restore(
+    pub(super) fn restore(
         &mut self,
         snapshot: PoolSnapshot<A>,
         now: Instant,

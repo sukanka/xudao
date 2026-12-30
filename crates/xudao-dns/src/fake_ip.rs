@@ -8,7 +8,9 @@ use ipnet::IpNet;
 
 use crate::error::DnsError;
 
+mod pools;
 mod snapshot;
+pub(crate) use pools::FakeIpPools;
 pub use snapshot::FakeIpSnapshot;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,7 +194,8 @@ impl<A: PoolAddress> FlushedAddresses<A> {
     }
 }
 
-pub(crate) type FakeIpAllocator = Pool<Ipv4Addr>;
+#[cfg(test)]
+type FakeIpAllocator = Pool<Ipv4Addr>;
 
 /// Bounded fake-IP allocator with a stable domain -> address mapping and a
 /// TTL-bounded reverse mapping.
@@ -259,6 +262,7 @@ impl<A: PoolAddress> Pool<A> {
         self.range.trunc()
     }
 
+    #[cfg(test)]
     pub fn contains(&self, address: IpAddr) -> bool {
         self.range.contains(&address)
     }
