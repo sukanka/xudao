@@ -84,6 +84,11 @@ pub(crate) fn validate_profile<'de, D: Deserializer<'de>>(
             "REALITY requires a chrome, safari, or ios fingerprint",
         ));
     }
+    // Ordinary unprofiled VLESS keeps the legacy path: no TLS server name or
+    // profile validation, so an empty SNI stays accepted for plaintext nodes.
+    if !has_reality && !vision && fingerprint.is_none() {
+        return Ok(VlessTlsProfile::Default);
+    }
 
     if Uuid::parse_str(&outbound.uuid).is_err() {
         return Err(invalid(name, "uuid must be a valid UUID"));

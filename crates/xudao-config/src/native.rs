@@ -1446,6 +1446,10 @@ fn convert_outbound(
             validate_remote(&server, port, "vless")?;
             validate_nonempty(&uuid, "vless uuid")?;
             let has_reality = reality.is_some();
+            let has_flow = flow
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|value| !value.is_empty() && !value.eq_ignore_ascii_case("none"));
             let encoding = packet_encoding.as_deref().unwrap_or_default().trim();
             if !matches!(encoding, "" | "xudp") {
                 return Err(ConfigError::Unsupported(vless::unsupported_option(
@@ -1456,7 +1460,8 @@ fn convert_outbound(
                 Some(false) => VlessUdpMode::Disabled,
                 Some(true) => VlessUdpMode::Xudp,
                 None if encoding == "xudp" => VlessUdpMode::Xudp,
-                None if has_reality => VlessUdpMode::Disabled,
+                // Vision requires XUDP, so an implicit UDP default stays disabled.
+                None if has_reality || has_flow => VlessUdpMode::Disabled,
                 None => VlessUdpMode::Plain,
             };
             for (field, value) in &transport.extra {
@@ -1494,7 +1499,7 @@ fn convert_outbound(
             )?;
             if skip_cert_verify && has_reality {
                 warnings.push(format!(
-                    "outbound `{name}` uses VLESS REALITY Vision with skip_cert_verify = true. Remove this setting. REALITY peer authentication is always required [vless-reality-skip-cert-verify]"
+                    "outbound `{name}` uses VLESS REALITY with skip_cert_verify = true. Remove this setting. REALITY peer authentication is always required [vless-reality-skip-cert-verify]"
                 ));
             }
             Ok(Outbound::Vless(outbound))

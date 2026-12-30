@@ -401,7 +401,8 @@ fn mihomo_enables_default_xudp_on_all_twenty_vision_nodes() {
 #[test]
 fn vless_udp_switch_and_packet_encoding_select_the_wire_mode() {
     let vision = format!("{REALITY_OPTIONS}, reality-opts: {{public-key: '{PUBLIC_KEY}'}}");
-    for profile in ["tls: true", &vision] {
+    let tls_vision = "tls: true, client-fingerprint: ios, flow: xtls-rprx-vision";
+    for profile in ["tls: true", tls_vision, &vision] {
         for (options, mode, packetaddr) in [
             ("", VlessUdpMode::Disabled, false),
             (
@@ -452,6 +453,10 @@ fn vless_udp_switch_and_packet_encoding_select_the_wire_mode() {
     );
     for (profile, default) in [
         ("tls = true", VlessUdpMode::Plain),
+        (
+            "tls = true\nclient_fingerprint = 'ios'\nflow = 'xtls-rprx-vision'",
+            VlessUdpMode::Disabled,
+        ),
         (vision.as_str(), VlessUdpMode::Disabled),
     ] {
         for (options, expected) in [
@@ -472,6 +477,30 @@ fn vless_udp_switch_and_packet_encoding_select_the_wire_mode() {
             );
         }
     }
+    // Plaintext unprofiled VLESS keeps its legacy defaults and ignores an empty SNI.
+    let plaintext_native = parse_native(&native_with_server(IP_SERVER, Some(""), "tls = false"))
+        .expect("plaintext native empty SNI");
+    assert_eq!(
+        vless(&plaintext_native.config, "node").tls_profile,
+        VlessTlsProfile::Default
+    );
+    assert_eq!(
+        vless(&plaintext_native.config, "node").udp,
+        VlessUdpMode::Plain
+    );
+    let plaintext_yaml = parse_mihomo(&format!(
+        "mixed-port: 7890\nrules: ['MATCH,DIRECT']\nproxies:\n{}",
+        node_with_server("node", IP_SERVER, Some(""), "tls: false")
+    ))
+    .expect("plaintext mihomo empty servername");
+    assert_eq!(
+        vless(&plaintext_yaml.config, "node").tls_profile,
+        VlessTlsProfile::Default
+    );
+    assert_eq!(
+        vless(&plaintext_yaml.config, "node").udp,
+        VlessUdpMode::Disabled
+    );
 }
 
 #[test]
@@ -519,7 +548,7 @@ fn both_frontends_require_a_dns_cover_name_for_reality() {
 
 #[test]
 fn reality_skip_cert_verify_is_normalized_by_both_frontends() {
-    let native = parse_native(&native(&format!(
+    let native_vision = parse_native(&native(&format!(
         "tls = true\nclient_fingerprint = 'ios'\nflow = 'xtls-rprx-vision'\nskip_cert_verify = true\n\
          reality = {{public_key = '{PUBLIC_KEY}'}}"
     )))
@@ -529,10 +558,10 @@ fn reality_skip_cert_verify_is_normalized_by_both_frontends() {
     )))
     .expect("mihomo REALITY Vision");
     assert_eq!(
-        vless(&native.config, "node"),
+        vless(&native_vision.config, "node"),
         vless(&imported.config, "node")
     );
-    for loaded in [native, imported] {
+    for loaded in [native_vision, imported] {
         let outbound = vless(&loaded.config, "node");
         assert!(matches!(
             outbound.tls_profile,
@@ -555,6 +584,39 @@ fn reality_skip_cert_verify_is_normalized_by_both_frontends() {
         .expect("ordinary TLS retains the configured verification policy");
     assert!(vless(&plain.config, "node").skip_cert_verify);
     assert!(plain.warnings[0].contains("TLS certificate verification is disabled"));
+
+    // A non-Vision REALITY node keeps the same normalized warning wording.
+    let native_non_vision = parse_native(&native(&format!(
+        "tls = true\nclient_fingerprint = 'ios'\nskip_cert_verify = true\n\
+         reality = {{public_key = '{PUBLIC_KEY}'}}"
+    )))
+    .expect("native non-Vision REALITY");
+    let imported_non_vision = parse_mihomo(&mihomo(&format!(
+        "tls: true, client-fingerprint: safari, skip-cert-verify: true, \
+         reality-opts: {{public-key: '{PUBLIC_KEY}'}}"
+    )))
+    .expect("mihomo non-Vision REALITY");
+    for (loaded, wording) in [
+        (
+            &native_non_vision,
+            "uses VLESS REALITY with skip_cert_verify",
+        ),
+        (&imported_non_vision, "VLESS REALITY proxy node(s)"),
+    ] {
+        let outbound = vless(&loaded.config, "node");
+        assert!(matches!(
+            outbound.tls_profile,
+            VlessTlsProfile::Reality { .. }
+        ));
+        assert!(!outbound.skip_cert_verify);
+        let warning = loaded
+            .warnings
+            .iter()
+            .find(|warning| warning.contains("[vless-reality-skip-cert-verify]"))
+            .expect("warning for non-Vision REALITY");
+        assert!(warning.contains(wording), "{warning}");
+        assert!(!warning.contains("REALITY Vision"), "{warning}");
+    }
 }
 
 #[test]

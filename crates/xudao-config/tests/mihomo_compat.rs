@@ -279,7 +279,7 @@ fn loads_full_desktop_fixture() {
         loaded
             .warnings
             .iter()
-            .any(|w| w.starts_with("1 VLESS REALITY Vision proxy node(s)")
+            .any(|w| w.starts_with("1 VLESS REALITY proxy node(s)")
                 && w.contains("[vless-reality-skip-cert-verify]"))
     );
     let hopping = match config.resolve_outbound("[primary]HY ports") {

@@ -584,7 +584,7 @@ impl ProxyStats {
         }
         if self.reality_skip_cert_verify > 0 {
             warnings.push(format!(
-                "{} VLESS REALITY Vision proxy node(s) set skip-cert-verify: true. Remove this setting. REALITY peer authentication is always required [vless-reality-skip-cert-verify]",
+                "{} VLESS REALITY proxy node(s) set skip-cert-verify: true. Remove this setting. REALITY peer authentication is always required [vless-reality-skip-cert-verify]",
                 self.reality_skip_cert_verify
             ));
         }
