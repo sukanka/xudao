@@ -788,8 +788,8 @@ impl MihomoConfig {
             self.proxy_groups
                 .retain(|group| !names.contains(&group.name.to_ascii_lowercase()));
         }
-        self.proxy_groups
-            .extend(groups.into_values().map(|group| MihomoGroup {
+        self.proxy_groups.extend(groups.into_values().map(|group| {
+            MihomoGroup {
                 name: group.name,
                 kind: group.kind.as_str().into(),
                 proxies: group.members,
@@ -800,8 +800,18 @@ impl MihomoConfig {
                 max_failed_times: group.max_failed_times,
                 hidden: group.hidden,
                 disable_udp: group.disable_udp,
+                // `convert_groups` already resolved the native defaults and
+                // rejected invalid combinations. Carry them only for
+                // load-balance groups so re-expansion keeps the native policy
+                // without warning about options on other group kinds.
+                strategy: (group.kind == GroupKind::LoadBalance)
+                    .then(|| group.strategy.as_str().to_owned()),
+                hash_key: (group.kind == GroupKind::LoadBalance
+                    && group.hash_key != LoadBalanceHashKey::Destination)
+                    .then(|| group.hash_key.as_str().to_owned()),
                 ..MihomoGroup::default()
-            }));
+            }
+        }));
         self.rule_providers.extend(native::convert_rule_providers(
             std::mem::take(&mut native.rule_providers),
             warnings,
