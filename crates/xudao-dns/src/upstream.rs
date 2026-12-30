@@ -145,12 +145,16 @@ impl Nameserver {
         } else if value.starts_with("https://") {
             parse_https(value, scan.h3)?
         } else if let Some((scheme, rest)) = value.split_once("://") {
-            if !scheme.eq_ignore_ascii_case("quic") {
+            if scheme.eq_ignore_ascii_case("h3") || scheme.eq_ignore_ascii_case("http3") {
+                // An explicit HTTP/3 URL spelling forces HTTP/3 on its own.
+                parse_doh3(value)?
+            } else if scheme.eq_ignore_ascii_case("quic") {
+                parse_quic(rest, value)?
+            } else {
                 return Err(DnsError::Unsupported(format!(
                     "unsupported DNS upstream scheme `{scheme}` in `{value}`"
                 )));
             }
-            parse_quic(rest, value)?
         } else if let Ok(address) = value.parse::<SocketAddr>() {
             validate_port(address.port(), value)?;
             NameserverKind::Udp(address)
@@ -554,6 +558,29 @@ fn parse_https(value: &str, h3: bool) -> Result<NameserverKind, DnsError> {
             "DNS server `{value}` must use the https scheme"
         )));
     }
+    doh_kind(value, &url, h3, "/")
+}
+
+/// Parse an explicit `h3://` or `http3://` DoH3 URL. The scheme always forces
+/// HTTP/3, unlike the `#h3=true` hint on an `https://` URL.
+fn parse_doh3(value: &str) -> Result<NameserverKind, DnsError> {
+    let url = Url::parse(value)
+        .map_err(|error| DnsError::Config(format!("invalid DoH3 URL `{value}`: {error}")))?;
+    if !url.scheme().eq_ignore_ascii_case("h3") && !url.scheme().eq_ignore_ascii_case("http3") {
+        return Err(DnsError::Config(format!(
+            "DNS server `{value}` must use the h3 or http3 scheme"
+        )));
+    }
+    doh_kind(value, &url, true, "/dns-query")
+}
+
+/// Shared DoH authority, path, and credential validation.
+fn doh_kind(
+    value: &str,
+    url: &Url,
+    h3: bool,
+    default_path: &str,
+) -> Result<NameserverKind, DnsError> {
     if !url.username().is_empty() || url.password().is_some() {
         return Err(DnsError::Config(format!(
             "DNS server `{value}` must not contain credentials"
@@ -571,7 +598,7 @@ fn parse_https(value: &str, h3: bool) -> Result<NameserverKind, DnsError> {
     }
     let port = url.port_or_known_default().unwrap_or(443);
     let path = if url.path().is_empty() {
-        "/".to_string()
+        default_path.to_string()
     } else {
         url.path().to_string()
     };
