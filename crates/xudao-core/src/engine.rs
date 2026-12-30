@@ -192,6 +192,8 @@ pub(crate) struct EngineState {
     /// True when any load-balance group hashes flows; ordinary flows then skip
     /// building balance keys entirely.
     has_hashed_balance: bool,
+    /// Sticky pins belong to the newest build; a retired snapshot may not write.
+    balance_generation: u64,
     member_aliases: HashMap<String, String>,
     /// Selectors whose configured members are all direct proxy leaves. Cached
     /// at build time so a routing decision never rescans a large selector.
@@ -354,9 +356,6 @@ struct GroupCounters {
     filtered_udp: AtomicU64,
     /// Sticky-session pins, retained across reloads and bounded per group.
     sticky: Mutex<balance::StickySessions>,
-    /// Membership the retained pins were recorded for. A replacement clears
-    /// them so repeated provider updates cannot accumulate stale state.
-    members: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -388,6 +387,8 @@ pub(crate) struct SharedState {
     process_resolver: Arc<dyn ProcessResolver>,
     /// Round-robin counters for load-balance groups.
     group_counters: RwLock<HashMap<String, GroupCounters>>,
+    /// Build generation that owns sticky pins; only the newest build may write.
+    balance_generation: AtomicU64,
     #[cfg(test)]
     health_task_peak: std::sync::atomic::AtomicUsize,
 }
@@ -417,6 +418,7 @@ impl SharedState {
             process_name_workers: Arc::new(Semaphore::new(PROCESS_NAME_WORKERS)),
             process_resolver: xudao_datapath::process::platform_process_resolver(),
             group_counters: RwLock::new(HashMap::new()),
+            balance_generation: AtomicU64::new(0),
             #[cfg(test)]
             health_task_peak: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -431,7 +433,7 @@ impl SharedState {
         }
     }
 
-    fn update_group_counters(&self, groups: &BTreeMap<String, ProxyGroup>) {
+    fn update_group_counters(&self, groups: &BTreeMap<String, ProxyGroup>, generation: u64) {
         let mut counters = self
             .group_counters
             .write()
@@ -445,41 +447,13 @@ impl SharedState {
             if group.kind != GroupKind::LoadBalance {
                 continue;
             }
-            match counters.entry(name.clone()) {
-                std::collections::hash_map::Entry::Occupied(mut entry) => {
-                    let counters = entry.get_mut();
-                    if counters.members != group.members {
-                        counters.members.clone_from(&group.members);
-                        counters
-                            .sticky
-                            .get_mut()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .clear();
-                    }
-                }
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(GroupCounters {
-                        members: group.members.clone(),
-                        ..GroupCounters::default()
-                    });
-                }
-            }
+            let counters = counters.entry(name.clone()).or_default();
+            counters
+                .sticky
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .adopt(group, generation);
         }
-    }
-
-    /// Run one bounded operation over the sticky pins of a load-balance group.
-    fn with_sticky<R>(
-        &self,
-        canonical: &str,
-        work: impl FnOnce(&mut balance::StickySessions) -> R,
-    ) -> Option<R> {
-        let counters = self.group_counters.read().ok()?;
-        let group = counters.get(canonical)?;
-        let mut sticky = group
-            .sticky
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Some(work(&mut sticky))
     }
 
     /// Drop runtime health state for proxies and groups that no longer exist.
@@ -2460,6 +2434,7 @@ impl EngineState {
         let has_hashed_balance = groups
             .values()
             .any(|group| group.kind == GroupKind::LoadBalance && group.strategy.hashes());
+        let balance_generation = shared.balance_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let member_aliases = member_aliases(&config);
         let outbound_mark = outbound_mark_for(&config);
         #[cfg(not(target_os = "linux"))]
@@ -2512,6 +2487,7 @@ impl EngineState {
             groups,
             has_udp_disabled,
             has_hashed_balance,
+            balance_generation,
             member_aliases,
             direct_selectors: BTreeSet::new(),
             group_selection: ArcSwap::default(),
@@ -2647,7 +2623,8 @@ impl EngineState {
     fn initialize_groups(&self, previous: &Selections) {
         self.group_selection
             .store(Arc::new(previous.for_groups(&self.groups)));
-        self.shared.update_group_counters(&self.groups);
+        self.shared
+            .update_group_counters(&self.groups, self.balance_generation);
     }
 
     /// On a successful provider publication, drop the saved automatic winner
@@ -3385,15 +3362,21 @@ impl EngineState {
         keys: Option<balance::Keys>,
     ) -> Option<Route<'_>> {
         let mut groups = Vec::new();
+        let mut commits = Vec::new();
         let selected = self.group_selection.load();
         let walk = TcpWalk {
             purpose,
             align_udp: true,
             keys,
         };
-        let (outbound_name, outbound) = self.walk_tcp(name, 0, &selected, walk, &mut |group| {
-            groups.push(group.to_owned())
-        })?;
+        let (outbound_name, outbound) =
+            self.walk_tcp(name, 0, &selected, walk, &mut commits, &mut |group| {
+                groups.push(group.to_owned())
+            })?;
+        // The route is final; only now may it own sticky pins.
+        for commit in commits {
+            self.commit_sticky(commit);
+        }
         Some(Route {
             outbound_name,
             outbound,
@@ -3428,7 +3411,7 @@ impl EngineState {
             align_udp: false,
             keys: None,
         };
-        self.walk_tcp(name, depth, selected, walk, on_group)
+        self.walk_tcp(name, depth, selected, walk, &mut Vec::new(), on_group)
     }
 
     fn walk_tcp<'a>(
@@ -3437,6 +3420,7 @@ impl EngineState {
         depth: usize,
         selected: &Selections,
         walk: TcpWalk,
+        commits: &mut Vec<balance::StickyCommit>,
         on_group: &mut impl FnMut(&str),
     ) -> Option<(&'a str, &'a ProxyOutbound)> {
         let purpose = walk.purpose;
@@ -3455,7 +3439,8 @@ impl EngineState {
             return Some(outbound);
         }
         let (canonical, group) = self.find_group(name)?;
-        let choice = self.choose_member_resolved(canonical, group, purpose, walk.keys, selected)?;
+        let choice =
+            self.choose_member_resolved(canonical, group, purpose, walk.keys, selected, commits)?;
         on_group(canonical);
         let member = match choice {
             MemberChoice::Member(member) => member,
@@ -3496,6 +3481,7 @@ impl EngineState {
                 align_udp: allow_udp_alignment,
                 keys: walk.keys,
             },
+            commits,
             on_group,
         )
     }
@@ -3508,7 +3494,7 @@ impl EngineState {
         purpose: RoutePurpose,
         selected: &Selections,
     ) -> Option<String> {
-        self.choose_member_resolved(canonical, group, purpose, None, selected)
+        self.choose_member_resolved(canonical, group, purpose, None, selected, &mut Vec::new())
             .map(MemberChoice::into_member)
     }
 
@@ -3519,6 +3505,7 @@ impl EngineState {
         purpose: RoutePurpose,
         keys: Option<balance::Keys>,
         selected: &Selections,
+        commits: &mut Vec<balance::StickyCommit>,
     ) -> Option<MemberChoice<'a>> {
         let first = group.members.first()?;
         if !purpose.is_preview() {
@@ -3636,17 +3623,24 @@ impl EngineState {
             GroupKind::LoadBalance => {
                 let advance = !purpose.is_preview();
                 let flags: Vec<bool> = group.members.iter().map(|member| alive(member)).collect();
-                let candidates: Vec<&String> = if flags.iter().any(|alive| *alive) {
-                    group
-                        .members
-                        .iter()
-                        .zip(&flags)
-                        .filter(|(_, alive)| **alive)
-                        .map(|(member, _)| member)
-                        .collect()
-                } else {
-                    group.members.iter().collect()
-                };
+                let (candidates, candidate_members): (Vec<&String>, Vec<usize>) =
+                    if flags.iter().any(|alive| *alive) {
+                        let mut candidates = Vec::new();
+                        let mut members = Vec::new();
+                        for (index, (member, alive)) in group.members.iter().zip(&flags).enumerate()
+                        {
+                            if *alive {
+                                candidates.push(member);
+                                members.push(index);
+                            }
+                        }
+                        (candidates, members)
+                    } else {
+                        (
+                            group.members.iter().collect(),
+                            (0..group.members.len()).collect(),
+                        )
+                    };
                 // A walk without a key (preview, infrastructure, retry, or a
                 // destination with no usable key) keeps the existing
                 // round-robin cursor, which is also the native default.
@@ -3674,7 +3668,16 @@ impl EngineState {
                                 .unwrap_or(first)
                         }
                         LoadBalanceStrategy::StickySessions => {
-                            self.sticky_member(canonical, key, &candidates)?
+                            let (position, fresh) = self.sticky_index(canonical, key, &candidates);
+                            let index = candidate_members[position];
+                            if fresh {
+                                commits.push(balance::StickyCommit {
+                                    group: canonical.to_owned(),
+                                    key,
+                                    member: index,
+                                });
+                            }
+                            &group.members[index]
                         }
                         LoadBalanceStrategy::RoundRobin => first,
                     };
@@ -3688,34 +3691,33 @@ impl EngineState {
         }
     }
 
-    /// Sticky pin over an already filtered candidate list. A cached member is
-    /// reused while it stays a candidate; otherwise the key is re-seeded and
-    /// the pin refreshed. Bounded by the per-group cache capacity.
-    fn sticky_member<'g>(
-        &self,
-        canonical: &str,
-        key: u64,
-        candidates: &[&'g String],
-    ) -> Option<&'g String> {
-        let cached = self
-            .shared
-            .with_sticky(canonical, |sticky| {
-                sticky.get(key).and_then(|member| {
-                    candidates
-                        .iter()
-                        .position(|candidate| candidate.eq_ignore_ascii_case(member))
-                })
-            })
-            .flatten();
-        if let Some(position) = cached {
-            return Some(candidates[position]);
+    /// Read-only sticky choice over the current candidates. A live pin that
+    /// still names a configured member wins; otherwise the deterministic seeded
+    /// member is reported as fresh so the committed walk can publish it. A pin
+    /// that is merely ineligible for this flow is retained, not rewritten.
+    fn sticky_index(&self, canonical: &str, key: u64, candidates: &[&String]) -> (usize, bool) {
+        let seeded = balance::jump_hash(key, candidates.len());
+        let pinned = balance::with_pins(&self.shared, canonical, |pins| {
+            let member = pins.live(key, self.balance_generation)?;
+            Some(
+                candidates
+                    .iter()
+                    .position(|candidate| candidate.eq_ignore_ascii_case(member)),
+            )
+        })
+        .flatten();
+        match pinned {
+            Some(Some(position)) => (position, false),
+            // A configured pin that is not currently selectable stays pinned;
+            // this flow uses the seeded member without rewriting the pin.
+            Some(None) => (seeded, false),
+            None => (seeded, true),
         }
-        let position = balance::jump_hash(key.wrapping_add(balance::entropy()), candidates.len());
-        let member = candidates[position];
-        let _ = self
-            .shared
-            .with_sticky(canonical, |sticky| sticky.insert(key, member));
-        Some(member)
+    }
+
+    /// Publish sticky decisions only after the walked route is final.
+    fn commit_sticky(&self, commit: balance::StickyCommit) {
+        balance::publish(&self.shared, self.balance_generation, &self.groups, commit);
     }
 
     /// Resolve a configured group reference without `find_group`'s linear
@@ -4444,8 +4446,14 @@ impl EngineState {
         group: &'a ProxyGroup,
         selected: &'a Selections,
     ) -> Option<MemberChoice<'a>> {
-        let choice =
-            self.choose_member_resolved(canonical, group, RoutePurpose::Preview, None, selected)?;
+        let choice = self.choose_member_resolved(
+            canonical,
+            group,
+            RoutePurpose::Preview,
+            None,
+            selected,
+            &mut Vec::new(),
+        )?;
         Some(match choice {
             MemberChoice::Member(member) => {
                 let member = self
@@ -4506,6 +4514,7 @@ impl EngineState {
                         align_udp: !group.disable_udp,
                         keys: None,
                     },
+                    &mut Vec::new(),
                     &mut |_| {},
                 )
                 .and_then(|(leaf, _)| self.shared.health.get(leaf)),

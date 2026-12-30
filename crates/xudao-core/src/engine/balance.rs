@@ -12,10 +12,12 @@ use std::collections::VecDeque;
 use std::collections::hash_map::HashMap;
 use std::fmt::{self, Write as _};
 use std::net::IpAddr;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use xudao_common::net::IpFamily;
-use xudao_config::{LoadBalanceHashKey, LoadBalanceStrategy};
+use xudao_config::{LoadBalanceHashKey, LoadBalanceStrategy, ProxyGroup};
+
+use super::SharedState;
 
 /// Buckets tried before a consistent-hash selection falls back to a scan.
 pub(super) const HASH_ATTEMPTS: usize = 5;
@@ -139,12 +141,33 @@ pub(super) fn jump_hash(mut key: u64, buckets: usize) -> usize {
     bucket as usize
 }
 
-/// Spread a fresh sticky pin. Like the reference, the value only has to vary
-/// between selections of a new key, so wall-clock nanoseconds are enough.
-pub(super) fn entropy() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_nanos() as u64)
+/// One committed sticky decision. Walks collect these and publish them only
+/// after the route they describe is final.
+#[derive(Clone)]
+pub(super) struct StickyCommit {
+    /// Canonical group name the pin belongs to.
+    pub(super) group: String,
+    pub(super) key: u64,
+    /// Index into the group's configured members.
+    pub(super) member: usize,
+}
+
+/// The members, strategy and hash key the retained pins were chosen for.
+#[derive(Clone, PartialEq, Eq)]
+struct Definition {
+    members: Vec<String>,
+    strategy: LoadBalanceStrategy,
+    hash_key: LoadBalanceHashKey,
+}
+
+impl Definition {
+    fn of(group: &ProxyGroup) -> Self {
+        Self {
+            members: group.members.clone(),
+            strategy: group.strategy,
+            hash_key: group.hash_key,
+        }
+    }
 }
 
 /// Bounded sticky pins for one group. Keys expire and the oldest entry is
@@ -153,6 +176,9 @@ pub(super) fn entropy() -> u64 {
 pub(super) struct StickySessions {
     entries: HashMap<u64, StickyEntry>,
     order: VecDeque<(u64, u64)>,
+    sequence: u64,
+    definition: Option<Definition>,
+    /// Build generation that owns the retained pins.
     generation: u64,
 }
 
@@ -163,54 +189,116 @@ struct StickyEntry {
 }
 
 impl StickySessions {
-    /// The pinned member of `key`, when the pin is still inside its lifetime.
-    pub(super) fn get(&mut self, key: u64) -> Option<&str> {
-        let entry = self.entries.get(&key)?;
-        if entry.at.elapsed() <= STICKY_TTL {
-            return Some(&entry.member);
+    /// Read one pin without mutating the cache. Only the owning build
+    /// generation may read, and an expired pin is not authoritative even
+    /// before the next publish replaces it.
+    pub(super) fn live(&self, key: u64, generation: u64) -> Option<&str> {
+        if generation != self.generation {
+            return None;
         }
-        self.entries.remove(&key);
-        None
+        let entry = self.entries.get(&key)?;
+        (entry.at.elapsed() <= STICKY_TTL).then_some(entry.member.as_ref())
     }
 
-    /// Drop every pin. A replaced member list is the only caller today.
-    pub(super) fn clear(&mut self) {
+    /// Transfer cache ownership to a new build. A changed definition discards
+    /// pins, while an unchanged reload keeps them. Runs once per group per
+    /// build, so a retired snapshot can never write into newer state.
+    pub(super) fn adopt(&mut self, group: &ProxyGroup, generation: u64) {
+        if generation <= self.generation {
+            return;
+        }
+        let definition = Definition::of(group);
+        if self.definition.as_ref() != Some(&definition) {
+            self.clear();
+        }
+        self.definition = Some(definition);
+        self.generation = generation;
+    }
+
+    /// Whether this build may publish into the cache.
+    fn claim(&mut self, group: &ProxyGroup, generation: u64) -> bool {
+        if generation < self.generation {
+            return false;
+        }
+        if generation == self.generation {
+            return true;
+        }
+        self.adopt(group, generation);
+        true
+    }
+
+    fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
     }
 
-    pub(super) fn insert(&mut self, key: u64, member: &str) {
-        self.generation = self.generation.wrapping_add(1);
-        let generation = self.generation;
+    fn insert(&mut self, key: u64, member: &str) {
+        self.sequence = self.sequence.wrapping_add(1);
+        let sequence = self.sequence;
         self.entries.insert(
             key,
             StickyEntry {
                 member: member.into(),
-                generation,
+                generation: sequence,
                 at: Instant::now(),
             },
         );
-        self.order.push_back((key, generation));
+        self.order.push_back((key, sequence));
         while self.entries.len() > STICKY_CAPACITY {
-            let Some((evicted, generation)) = self.order.pop_front() else {
+            let Some((evicted, sequence)) = self.order.pop_front() else {
                 break;
             };
             let stale = self
                 .entries
                 .get(&evicted)
-                .is_some_and(|entry| entry.generation == generation && evicted != key);
+                .is_some_and(|entry| entry.generation == sequence && evicted != key);
             if stale {
                 self.entries.remove(&evicted);
             }
         }
         if self.order.len() > STICKY_CAPACITY * 2 {
-            self.order.retain(|(key, generation)| {
+            self.order.retain(|(key, sequence)| {
                 self.entries
                     .get(key)
-                    .is_some_and(|entry| entry.generation == *generation)
+                    .is_some_and(|entry| entry.generation == *sequence)
             });
         }
     }
+}
+
+/// Run one read-only or fenced operation over the pins of a group.
+pub(super) fn with_pins<R>(
+    shared: &SharedState,
+    canonical: &str,
+    work: impl FnOnce(&mut StickySessions) -> R,
+) -> Option<R> {
+    let counters = shared.group_counters.read().ok()?;
+    let group = counters.get(canonical)?;
+    let mut sticky = group
+        .sticky
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Some(work(&mut sticky))
+}
+
+/// Publish one decision chosen by a committed route walk.
+pub(super) fn publish(
+    shared: &SharedState,
+    generation: u64,
+    groups: &std::collections::BTreeMap<String, ProxyGroup>,
+    commit: StickyCommit,
+) {
+    let Some(group) = groups.get(&commit.group) else {
+        return;
+    };
+    let Some(member) = group.members.get(commit.member) else {
+        return;
+    };
+    let _ = with_pins(shared, &commit.group, |pins| {
+        if pins.claim(group, generation) {
+            pins.insert(commit.key, member);
+        }
+    });
 }
 
 /// FNV-1a state that also accepts formatted text, so IP literals hash without
