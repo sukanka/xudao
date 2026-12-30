@@ -288,13 +288,14 @@ pub type Options = ResolverOptions;
 struct FakeIpState {
     ranges: [Option<IpNet>; 2],
     range6_configured: bool,
+    missing_interface: bool,
     filter: DomainSet,
     filter_mode: FakeIpFilterMode,
     answer_ttl: u32,
 }
 
-fn fake_ipv6_enabled(options: &ResolverOptions) -> bool {
-    if !options.ipv6 || options.fake_ip_range6.is_none() {
+fn fake_ipv6_available(options: &ResolverOptions) -> bool {
+    if options.fake_ip_range6.is_none() {
         return false;
     }
     #[cfg(target_os = "linux")]
@@ -598,10 +599,16 @@ impl Resolver {
                     })?),
                 };
                 let answer_ttl = options.fake_ip_answer_ttl.clamp(1, 60);
+                let ipv6_available = fake_ipv6_available(&options);
+                if range.is_none() && !options.ipv6 && !options.fake_ip_check_ipv6 {
+                    return Err(DnsError::Config(
+                        "IPv6-only fake-IP requires dns.ipv6".into(),
+                    ));
+                }
                 pools = FakeIpPools::new(
                     range,
                     options.fake_ip_range6,
-                    fake_ipv6_enabled(&options),
+                    options.ipv6 && ipv6_available,
                     options.max_fake_ip_entries,
                     options.fake_ip_mapping_ttl,
                     Duration::from_secs(answer_ttl.into()),
@@ -624,6 +631,7 @@ impl Resolver {
                 Some(FakeIpState {
                     ranges: pools.ranges(),
                     range6_configured: options.fake_ip_range6.is_some(),
+                    missing_interface: range.is_none() && !ipv6_available,
                     filter,
                     filter_mode: options.fake_ip_filter_mode,
                     answer_ttl,
@@ -1307,6 +1315,21 @@ impl Resolver {
     /// Complete active networks in IPv4, IPv6 order, fixed for this generation.
     pub fn fake_ip_ranges(&self) -> [Option<IpNet>; 2] {
         self.fake.as_ref().map_or([None, None], |fake| fake.ranges)
+    }
+
+    /// Check the live namespace before startup or publication. Offline config
+    /// validation must not depend on addresses assigned to the current host.
+    pub fn validate_live_fake_ip(&self) -> Result<(), DnsError> {
+        if self
+            .fake
+            .as_ref()
+            .is_some_and(|fake| fake.missing_interface)
+        {
+            return Err(DnsError::Config(
+                "IPv6-only fake-IP requires an assigned IPv6 unicast address".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Membership stays fail-closed independently of the mutable reverse index.

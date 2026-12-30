@@ -1080,6 +1080,10 @@ impl RunningGeneration {
         _previous: &EngineState,
         _state: &EngineState,
     ) -> Result<KernelStage, CoreError> {
+        _state
+            .resolver
+            .validate_live_fake_ip()
+            .map_err(|source| CoreError::Dns { source })?;
         if self.embedded {
             return Ok(KernelStage::default());
         }
@@ -1937,24 +1941,11 @@ fn compile_fast_path_plan(
 
 /// Destination prefixes the kernel must never treat directly.
 ///
-/// A prefix list, not a single IPv4 network: an active Fake-IP pool may be IPv4
-/// or IPv6, and the boundary keeps room for more than one range without
-/// changing the compiler or its proof. The list is empty when Fake-IP is
-/// inactive.
+/// Both families must reach userspace for reverse ownership checks, including
+/// addresses in the active prefixes that have no live mapping.
 fn fast_path_exclusions(resolver: &Resolver) -> Option<Vec<FastPathPrefix>> {
-    let range = match resolver.fake_ip_range() {
-        Ok(range) => range,
-        Err(error) => {
-            tracing::warn!(
-                code = "ebpf.plan.fake-ip-range",
-                %error,
-                "eBPF fast path unavailable: the active Fake-IP pool is unknown"
-            );
-            return None;
-        }
-    };
     let mut excluded = Vec::new();
-    if let Some(range) = range {
+    for range in resolver.fake_ip_ranges().into_iter().flatten() {
         let Some(prefix) = fast_path_prefix(range) else {
             tracing::warn!(
                 code = "ebpf.plan.fake-ip-range",
@@ -2471,6 +2462,10 @@ async fn start_dns(
     if !state.config.dns.enable {
         return Ok(None);
     }
+    state
+        .resolver
+        .validate_live_fake_ip()
+        .map_err(|source| CoreError::Dns { source })?;
     let options = ListenerOptions {
         listen,
         resolver: Arc::clone(state),
@@ -6434,6 +6429,9 @@ fn build_resolver(
             .map(|(name, matcher)| (name.clone(), Arc::clone(matcher)))
             .collect(),
         fake_ip_range: dns.fake_ip_range,
+        fake_ip_disable_v4: dns.fake_ip_disable_v4,
+        fake_ip_range6: dns.fake_ip_range6,
+        fake_ip_check_ipv6: dns.fake_ip_check_ipv6,
         fake_ip_filter_mode: match dns.fake_ip_filter_mode {
             ConfigFakeIpFilterMode::Blacklist => xudao_dns::FakeIpFilterMode::Blacklist,
             ConfigFakeIpFilterMode::Whitelist => xudao_dns::FakeIpFilterMode::Whitelist,
