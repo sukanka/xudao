@@ -18,6 +18,7 @@ enum PolicyBreak {
 }
 
 struct PolicyState<'a> {
+    ingress: xudao_rules::IngressFacts<'a>,
     skipped: &'a mut bool,
     admission: Option<&'a Selections>,
 }
@@ -300,6 +301,13 @@ impl EngineState {
             .then(|| self.group_selection.load_full());
         let mut skipped_any = false;
         let mut policy_state = PolicyState {
+            ingress: xudao_rules::IngressFacts {
+                inbound_type: (ingress.inbound_type != InboundType::Unknown)
+                    .then(|| ingress.inbound_type.as_str()),
+                in_user: ingress.user(),
+                dscp: ingress.dscp,
+                mac: ingress.mac,
+            },
             skipped: &mut skipped_any,
             admission: udp_admission.as_deref(),
         };
@@ -488,7 +496,10 @@ impl EngineState {
         policy: &mut PolicyState<'_>,
     ) -> ControlFlow<PolicyBreak, Option<(&'a str, String)>> {
         let flow = &lookup.flow;
-        let mut tuple = rule_flow(&flow.target, flow.host.as_deref(), meta, network);
+        let mut tuple = Flow {
+            ingress: policy.ingress,
+            ..rule_flow(&flow.target, flow.host.as_deref(), meta, network)
+        };
         // Ordinary HTTP/TLS overrides match the same domain-only tuple as the dialer.
         if lookup.rewrite {
             tuple.dst_ip = None;
@@ -590,7 +601,10 @@ impl EngineState {
                 return self.ordinary_policy(lookup, meta, network, defer, ordered, policy);
             }
         };
-        let tuple = rule_flow(&flow.target, None, meta, network);
+        let tuple = Flow {
+            ingress: policy.ingress,
+            ..rule_flow(&flow.target, None, meta, network)
+        };
         let skip_udp = policy.admission.is_some();
         let decision = if skip_udp {
             match &lookup.dns {
