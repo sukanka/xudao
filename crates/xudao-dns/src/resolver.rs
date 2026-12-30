@@ -1431,8 +1431,14 @@ impl Resolver {
         let by_rules = !direct_only
             && (!protected || self.strict)
             && (server.explicit_rules() || (self.respect_rules && server.proxy.is_none()));
-        let pinned = !direct_only
-            && (by_rules || ((self.strict || protected) && server.effective_proxy().is_some()));
+        // UDP setup can fail before a session reports its leaf. Resolve an
+        // explicit selector now so HTTP/1.1 fallback cannot reselect the group.
+        let h3_fallback = self.prefer_h3
+            && self.quic_doh3.is_ok()
+            && matches!(endpoint, NameserverKind::Https { h3: false, .. });
+        let pin_selector = self.strict || protected || h3_fallback;
+        let pinned =
+            !direct_only && (by_rules || (pin_selector && server.effective_proxy().is_some()));
         if (self.strict || protected) && !direct_only && !pinned {
             return Err(DnsError::Policy("a proxied upstream is required"));
         }
@@ -1752,30 +1758,21 @@ impl Resolver {
                 // HTTP/3. The global preference only tries HTTP/3 first and
                 // keeps the ordinary HTTPS transport as the fallback.
                 if *h3 {
-                    let mut leaf = None;
-                    return self
-                        .query_doh3(host, *port, path, route, request, &mut leaf)
-                        .await;
+                    return self.query_doh3(host, *port, path, route, request).await;
                 }
-                let mut leaf = None;
                 // A TLS configuration that cannot build a QUIC client is a
                 // local capability limit, so skip the H3 attempt entirely.
                 if self.prefer_h3 && self.quic_doh3.is_ok() {
-                    match self
-                        .query_doh3(host, *port, path, route, request, &mut leaf)
-                        .await
-                    {
+                    match self.query_doh3(host, *port, path, route, request).await {
                         Ok(response) => return Ok(response),
                         Err(error) if !may_fall_back_from_h3(&error) => return Err(error),
                         // A transport failure falls through to HTTP/1.1.
                         Err(_) => {}
                     }
                 }
-                // Reuse the leaf the failed UDP attempt actually selected, so a
-                // non-strict group or rule route cannot resolve to another
-                // member, or to DIRECT, on the fallback.
-                let proxy = leaf.as_deref().or(nameserver.proxy.as_deref());
-                let stream = self.connect_host(host, *port, proxy, nameserver).await?;
+                let stream = self
+                    .connect_host(host, *port, nameserver.proxy.as_deref(), nameserver)
+                    .await?;
                 let mut tls = self
                     .tls_connect(host, stream, Arc::clone(&self.tls_doh), nameserver)
                     .await?;
@@ -1947,7 +1944,6 @@ impl Resolver {
         path: &str,
         route: &UpstreamRoute,
         request: &[u8],
-        leaf: &mut Option<String>,
     ) -> Result<Vec<u8>, DnsError> {
         let label = &route.server;
         let config = self.quic_doh3.as_ref().map_err(|error| {
@@ -1978,7 +1974,6 @@ impl Resolver {
         } else {
             None
         };
-        *leaf = pinned_proxy.clone();
         for ip in addresses {
             let address = SocketAddr::new(ip, port);
             let started = tokio::time::Instant::now();
@@ -1993,7 +1988,6 @@ impl Resolver {
                     route.check_session(session.as_ref())?;
                     if pinned_proxy.is_none() {
                         pinned_proxy = session.tcp_proxy().map(str::to_owned);
-                        *leaf = pinned_proxy.clone();
                     }
                     let (endpoint, relay) = Relay::endpoint(address, session)?;
                     return Ok((endpoint, Some(relay)));
