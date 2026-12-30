@@ -1,10 +1,10 @@
-//! Raw IP transport for a single isolated Linux application namespace.
+//! Raw IP transport shared by the Linux TUN and isolated namespaces.
 
 use std::fs::File;
 use std::future::pending;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
@@ -15,10 +15,11 @@ use xudao_netstack::{
     FlowId, NetStack, PacketDisposition, SmoltcpNetStack, TcpFlow, TcpLimits, TcpStream,
 };
 use xudao_proxy::{
-    ConnectionMeta, InboundType, PeekableStream, Target, TargetHost, TcpAdmission, TrafficHandler,
+    ConnectionMeta, Dialer, InboundType, PeekableStream, Target, TargetHost, TcpAdmission,
+    TrafficHandler,
 };
 
-use super::{DEFAULT_MTU, MAX_IP_PACKET, UdpRelay, WriterReplies, parse_udp};
+use super::{DEFAULT_MTU, MAX_IP_PACKET, UdpRelay, WriterReplies, parse_udp, tun_io};
 
 const MTU: usize = DEFAULT_MTU as usize;
 
@@ -38,22 +39,39 @@ pub fn start_isolated(
     // SAFETY: AsyncFd owns the File and its stable, nonblocking descriptor
     // until deregistration. No handler receives a copy of the descriptor.
     let tun = unsafe { AsyncFd::register(tun) }?;
+    let tun = Arc::new(tun);
+    let (udp, replies) = UdpRelay::new("exec".into(), 0, None, handler);
+    let pump = start_pump(Arc::downgrade(&tun), MTU, udp, replies, None)?;
+    Ok(async move {
+        let _owner = tun;
+        pump.await
+    })
+}
+
+pub(super) fn start_pump(
+    tun: Weak<AsyncFd<File>>,
+    mtu: usize,
+    udp: UdpRelay,
+    replies: WriterReplies,
+    dns: Option<std::net::SocketAddr>,
+) -> io::Result<impl Future<Output = io::Result<()>> + Send + 'static> {
     let limits = TcpLimits::default();
-    let stack = SmoltcpNetStack::new(MTU, limits, Instant::now()).map_err(io::Error::other)?;
-    let inbound: Arc<str> = "exec".into();
-    let (udp, replies) = UdpRelay::new(Arc::clone(&inbound), 0, None, Arc::clone(&handler));
+    let stack = SmoltcpNetStack::new(mtu, limits, Instant::now()).map_err(io::Error::other)?;
     let tcp = TcpHandlers {
         tasks: JoinSet::new(),
         limit: limits.max_flows,
-        admission: handler.tcp_admission(),
-        handler,
-        inbound,
+        admission: udp.handler.tcp_admission(),
+        handler: Arc::clone(&udp.handler),
+        inbound: Arc::clone(&udp.inbound),
+        inbound_port: udp.tcp_port,
+        dns,
     };
-    Ok(pump(tun, stack, tcp, udp, replies))
+    Ok(pump(tun, mtu, stack, tcp, udp, replies))
 }
 
 async fn pump(
-    tun: AsyncFd<File>,
+    tun: Weak<AsyncFd<File>>,
+    mtu: usize,
     mut stack: SmoltcpNetStack,
     mut tcp: TcpHandlers,
     udp: UdpRelay,
@@ -61,7 +79,7 @@ async fn pump(
 ) -> io::Result<()> {
     let wake = stack.wake_source();
     let mut deadline = None;
-    let mut ingress = vec![0; MTU + 1];
+    let mut ingress = vec![0; mtu + 1];
     let mut held = 0;
     let mut encoded = vec![0; MAX_IP_PACKET];
     let mut udp_len = 0;
@@ -74,14 +92,16 @@ async fn pump(
             _ => (&encoded[..udp_len], true),
         };
         tokio::select! {
-            read = tun.async_io(Interest::READABLE, |fd| {
+            read = tun_io(&tun, Interest::READABLE, |fd| {
                 retry_on_intr(|| read(fd, &mut ingress[..])).map_err(io::Error::from)
             }), if held == 0 => {
+                let Some(read) = read else { return Ok(()) };
+                if matches!(&read, Err(e) if e.kind() == io::ErrorKind::WouldBlock) { continue; }
                 let n = read?;
                 if n == 0 {
                     return Err(io::ErrorKind::UnexpectedEof.into());
                 }
-                if n > MTU {
+                if n > mtu {
                     continue;
                 }
                 if let Some(packet) = parse_udp(&ingress[..n]) {
@@ -90,11 +110,13 @@ async fn pump(
                 }
                 held = n;
             }
-            written = tun.async_io(Interest::WRITABLE, |fd| {
+            written = tun_io(&tun, Interest::WRITABLE, |fd| {
                 retry_on_intr(|| write(fd, out)).map_err(io::Error::from)
             }), if !out.is_empty() => {
+                let Some(written) = written else { return Ok(()) };
+                if matches!(&written, Err(e) if e.kind() == io::ErrorKind::WouldBlock) { continue; }
                 if written? != out.len() {
-                    return Err(io::Error::new(io::ErrorKind::WriteZero, "short isolated TUN write"));
+                    return Err(io::Error::new(io::ErrorKind::WriteZero, "short TUN write"));
                 }
                 prefer_udp = !writing_udp;
                 if writing_udp {
@@ -139,6 +161,8 @@ struct TcpHandlers {
     admission: Option<Arc<TcpAdmission>>,
     handler: Arc<dyn TrafficHandler>,
     inbound: Arc<str>,
+    inbound_port: u16,
+    dns: Option<std::net::SocketAddr>,
 }
 
 impl TcpHandlers {
@@ -162,16 +186,28 @@ impl TcpHandlers {
         let handler = Arc::clone(&self.handler);
         let meta = ConnectionMeta {
             inbound: Arc::clone(&self.inbound),
-            inbound_port: 0,
+            inbound_port: self.inbound_port,
             source: flow.client,
             client_remote: Some(dst),
             process: None,
         };
+        let dns = self.dns.filter(|_| dst.port() == 53);
         self.tasks.spawn(async move {
             let _permit = permit;
-            let stream = Box::new(PeekableTcp(flow.stream));
-            let service =
-                handler.handle_tcp_with_inbound_type(target, stream, meta, InboundType::Tun);
+            let service = async move {
+                if let Some(listener) = dns {
+                    let mut upstream = Dialer::new(Some(crate::OUTBOUND_MARK), None)
+                        .connect_addr(listener)
+                        .await?;
+                    let mut stream = flow.stream;
+                    tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+                    return Ok(());
+                }
+                let stream = Box::new(PeekableTcp(flow.stream));
+                handler
+                    .handle_tcp_with_inbound_type(target, stream, meta, InboundType::Tun)
+                    .await
+            };
             let success = tokio::select! {
                 biased;
                 _ = flow.cancelled => false,
