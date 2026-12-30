@@ -6,18 +6,22 @@
 //! SIGHUP reloads and provider updates. Nothing here writes the configuration
 //! file or accepts a client-supplied path or payload.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use thiserror::Error;
-use xudao_config::{ApiConfig, FindProcessMode, LogLevel, Mode};
+use xudao_config::{ApiConfig, FindProcessMode, LogLevel, Mode, SnifferConfig};
 
 #[cfg(target_os = "linux")]
 use xudao_config::{Config, GeoDatabase, GeoFetcher, MAX_GEO_FILE_BYTES};
 #[cfg(target_os = "linux")]
 use xudao_proxy::http_download::get_geo_via;
 
-use super::{CoreError, Engine, EngineState, ReloadPolicy, validate_reload_topology};
+use super::{
+    CoreError, Engine, EngineState, ReloadPolicy, ReloadToken, RunningGeneration,
+    validate_reload_topology,
+};
 
 /// Stable failure classes for the control API. Messages contain no operator
 /// input, paths, URLs or credentials.
@@ -45,6 +49,8 @@ pub enum DashboardError {
     GeoUnsupported,
     #[error("managed geo auto-update is not enabled")]
     GeoDisabled,
+    #[error("{0} has no effect with the current configuration")]
+    NoEffect(&'static str),
     #[error("geo database download failed [{0}]")]
     GeoDownload(&'static str),
     #[error("geo database update failed")]
@@ -61,6 +67,16 @@ pub struct DashboardRuntimeStatus {
     pub tproxy_port: Option<u16>,
     pub tun_active: Option<bool>,
     pub tun_device: Option<String>,
+    /// Actual bound ports keyed by listener name, including ephemeral ports.
+    pub listener_ports: BTreeMap<String, u16>,
+}
+
+/// One coherent published generation for the configuration view.
+#[derive(Debug, Clone)]
+pub struct DashboardView {
+    pub config: Arc<Config>,
+    pub mode: Mode,
+    pub runtime: DashboardRuntimeStatus,
 }
 
 /// Settings that a dashboard may change without a configuration reload.
@@ -100,7 +116,7 @@ pub struct DashboardControl {
     filter_log_level: LogLevel,
     /// Serialize snapshot publications with each other without holding the
     /// generation lock across preparation or network downloads.
-    operations: tokio::sync::Mutex<()>,
+    operations: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl DashboardControl {
@@ -108,6 +124,15 @@ impl DashboardControl {
     /// reload only for this exact path.
     pub fn profile_path(&self) -> &Path {
         &self.profile
+    }
+
+    /// Take one controller operation without waiting on the async runtime. The
+    /// owned guard is moved into the blocking worker so cancellation cannot
+    /// release it early.
+    fn try_operation(&self) -> Result<tokio::sync::OwnedMutexGuard<()>, DashboardError> {
+        Arc::clone(&self.operations)
+            .try_lock_owned()
+            .map_err(|_| DashboardError::Busy)
     }
 
     /// Read the bound transparent listener and TUN truth without blocking on a
@@ -122,39 +147,30 @@ impl DashboardControl {
         let Ok(live) = generation.try_lock() else {
             return DashboardRuntimeStatus::default();
         };
-        let mut status = DashboardRuntimeStatus {
-            available: true,
-            ..DashboardRuntimeStatus::default()
-        };
-        #[cfg(target_os = "linux")]
+        runtime_status_from(&live)
+    }
+
+    /// Read the configuration, effective mode and runtime evidence from one
+    /// coherent generation. A busy generation still returns one snapshot, with
+    /// runtime evidence marked unknown.
+    pub fn view(&self) -> Option<DashboardView> {
+        let engine = self.engine.upgrade()?;
+        if let Some(generation) = engine.running()
+            && let Ok(live) = generation.try_lock()
         {
-            let port = live
-                ._hybrid
-                .as_ref()
-                .map(|hybrid| hybrid.local_addr().port())
-                .or_else(|| {
-                    live._tproxy
-                        .first()
-                        .map(|server| server.local_addr().port())
-                })
-                .unwrap_or(0);
-            status.redir_port = Some(port);
-            status.tproxy_port = Some(port);
-            if let Some(hybrid) = &live._hybrid {
-                let device = hybrid.device();
-                status.tun_active = Some(!device.is_empty());
-                status.tun_device = (!device.is_empty()).then(|| device.to_string());
-            } else {
-                status.tun_active = Some(false);
-            }
+            let state = live.engine.current();
+            return Some(DashboardView {
+                config: Arc::clone(&state.config),
+                mode: state.mode(),
+                runtime: runtime_status_from(&live),
+            });
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            status.redir_port = Some(0);
-            status.tproxy_port = Some(0);
-            status.tun_active = Some(false);
-        }
-        status
+        let (config, mode) = engine.config_and_mode();
+        Some(DashboardView {
+            config,
+            mode,
+            runtime: DashboardRuntimeStatus::default(),
+        })
     }
 
     /// Reload the installed profile with the normal preparation, validation and
@@ -162,12 +178,9 @@ impl DashboardControl {
     #[cfg(target_os = "linux")]
     pub async fn reload(self: &Arc<Self>) -> Result<(), DashboardError> {
         let engine = self.engine.upgrade().ok_or(DashboardError::Unavailable)?;
-        let _operation = self
-            .operations
-            .try_lock()
-            .map_err(|_| DashboardError::Busy)?;
-        let prepared = engine
-            .prepare_config_for_reload(self.profile.clone(), self.base.clone())
+        let operation = self.try_operation()?;
+        let (prepared, token) = engine
+            .prepare_config_for_reload_with_token(self.profile.clone(), self.base.clone())
             .await
             .map_err(reload_failure)?;
         // The API socket and credentials are bound once at startup.
@@ -175,26 +188,15 @@ impl DashboardControl {
             return Err(DashboardError::RestartRequired("API"));
         }
         let next_log_level = prepared.loaded.config.log_level;
-        let generation = engine.running().ok_or(DashboardError::Unavailable)?;
-        {
-            let weak = Arc::downgrade(&generation);
-            let mut live = generation
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if live.refresh.is_none() {
-                return Err(DashboardError::Unavailable);
-            }
-            live.reload_prepared_locked(prepared, &weak)
-                .map_err(reload_failure)?;
-        }
-        if next_log_level != self.filter_log_level {
-            tracing::warn!(
-                "log-level changes require a process restart; keeping the current filter"
-            );
-        }
-        if let Err(error) = engine.checkpoint_profile().await {
-            tracing::warn!(%error, "cannot save reloaded profile [profile-write-failed]");
-        }
+        let filter_log_level = self.filter_log_level;
+        // Publication, checkpoint and profile I/O stay off async workers. The
+        // owned operation guard lives in this worker, not in the HTTP future.
+        tokio::task::spawn_blocking(move || {
+            let _operation = operation;
+            reload_blocking(&engine, prepared, &token, next_log_level, filter_log_level)
+        })
+        .await
+        .map_err(|_| DashboardError::ReloadFailed)??;
         tracing::info!(cause = "dashboard", "configuration reloaded");
         Ok(())
     }
@@ -210,13 +212,13 @@ impl DashboardControl {
     #[cfg(target_os = "linux")]
     pub async fn refresh_geo(self: &Arc<Self>) -> Result<bool, DashboardError> {
         let engine = self.engine.upgrade().ok_or(DashboardError::Unavailable)?;
-        let _operation = self
-            .operations
-            .try_lock()
-            .map_err(|_| DashboardError::Busy)?;
-        let result = tokio::task::spawn_blocking(move || refresh_geo_blocking(&engine))
-            .await
-            .map_err(|_| DashboardError::GeoFailed)?;
+        let operation = self.try_operation()?;
+        let result = tokio::task::spawn_blocking(move || {
+            let _operation = operation;
+            refresh_geo_blocking(&engine)
+        })
+        .await
+        .map_err(|_| DashboardError::GeoFailed)?;
         match &result {
             Ok(true) => tracing::info!(
                 code = "dashboard-geo-updated",
@@ -250,65 +252,179 @@ impl DashboardControl {
             return Err(DashboardError::InvalidSettings);
         }
         let engine = self.engine.upgrade().ok_or(DashboardError::Unavailable)?;
-        let _operation = self
-            .operations
-            .try_lock()
-            .map_err(|_| DashboardError::Busy)?;
-        let current = engine.current();
-        let mut next = (*current.config).clone();
-        if let Some(enable) = settings.sniffing {
-            next.sniffer.enable = enable;
-        }
-        if let Some(concurrent) = settings.tcp_concurrent {
-            next.tcp_concurrent = Some(concurrent);
-        }
-        if let Some(unified) = settings.unified_delay {
-            next.unified_delay = Some(unified);
-        }
-        if let Some(mode) = settings.find_process_mode {
-            next.find_process_mode = Some(mode);
-        }
-        if let Some(interface) = settings.interface_name {
-            next.interface_name = (!interface.trim().is_empty()).then_some(interface);
-        }
-        let next_mode = settings.mode.unwrap_or_else(|| current.mode());
-        if *current.config == next && next_mode == current.mode() {
-            return Ok(false);
-        }
+        let operation = self.try_operation()?;
+        // Snapshot rebuild and kernel staging are blocking work. The owned
+        // operation guard lives in the worker until it exits.
+        tokio::task::spawn_blocking(move || {
+            let _operation = operation;
+            apply_settings_blocking(&engine, settings)
+        })
+        .await
+        .map_err(|_| DashboardError::SettingsFailed)?
+    }
+}
 
-        let generation = engine.running().ok_or(DashboardError::Unavailable)?;
+fn apply_settings_blocking(
+    engine: &Arc<Engine>,
+    settings: RuntimeSettings,
+) -> Result<bool, DashboardError> {
+    let current = engine.current();
+    let mut next = (*current.config).clone();
+    if let Some(enable) = settings.sniffing {
+        next.sniffer.enable = enable;
+    }
+    if let Some(concurrent) = settings.tcp_concurrent {
+        next.tcp_concurrent = Some(concurrent);
+    }
+    if let Some(unified) = settings.unified_delay {
+        next.unified_delay = Some(unified);
+    }
+    if let Some(mode) = settings.find_process_mode {
+        next.find_process_mode = Some(mode);
+    }
+    if let Some(interface) = settings.interface_name {
+        if !interface.trim().is_empty() && !valid_interface_name(&interface) {
+            return Err(DashboardError::InvalidSettings);
+        }
+        next.interface_name = (!interface.trim().is_empty()).then_some(interface);
+    }
+    // A sniffer without protocols or pure-IP parsing cannot inspect anything.
+    if settings.sniffing == Some(true)
+        && !current.config.sniffer.enable
+        && !sniffer_effective(&next.sniffer)
+    {
+        return Err(DashboardError::NoEffect("sniffing"));
+    }
+    let config_changed = *current.config != next;
+
+    let generation = engine.running().ok_or(DashboardError::Unavailable)?;
+    let mut live = generation
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !Arc::ptr_eq(&current, &live.engine.current()) {
+        return Err(DashboardError::GenerationChanged);
+    }
+    if live.refresh.is_none() {
+        return Err(DashboardError::Unavailable);
+    }
+    // A mode-only mutation changes this snapshot in place, so inherit the
+    // effective mode only while holding the generation lock.
+    let current_mode = current.mode();
+    let next_mode = settings.mode.unwrap_or(current_mode);
+    if !config_changed && next_mode == current_mode {
+        return Ok(false);
+    }
+
+    // The published snapshot drained Config.rules into its matcher. Restore the
+    // complete ordered list, including suspended geo and provider ranges, only
+    // after the no-op decision.
+    next.rules = current.rules_for_update().into_owned();
+    validate_reload_topology(&current.config, &next, live.embedded).map_err(
+        |error| match error {
+            CoreError::RestartRequired(name) => DashboardError::RestartRequired(name),
+            _ => DashboardError::InvalidSettings,
+        },
+    )?;
+    let state = EngineState::build(next, Arc::clone(&current.shared), Some(current.as_ref()))
+        .map_err(classify_settings)?;
+    // The runtime mode can differ from the file's last reloaded mode.
+    if state.mode() != next_mode {
+        state
+            .set_mode(next_mode, None)
+            .map_err(|_| DashboardError::ModeConflict)?;
+    }
+    let staged = live
+        .prepare_kernel(&current, &state)
+        .map_err(classify_settings)?;
+    RunningGeneration::retire_and_inherit_health(&current, &state);
+    live.install_state(&current, &state, staged, ReloadPolicy::Standard);
+    drop(live);
+    tracing::info!(cause = "dashboard", "runtime settings applied");
+    Ok(true)
+}
+
+fn sniffer_effective(config: &SnifferConfig) -> bool {
+    config.parse_pure_ip && !config.protocols.is_empty()
+}
+
+/// Mirror the configuration loader's Linux outbound-interface validation so
+/// direct controller callers cannot bypass it.
+fn valid_interface_name(name: &str) -> bool {
+    name.len() <= 15
+        && !matches!(name, "." | "..")
+        && !name
+            .bytes()
+            .any(|byte| matches!(byte, 0 | b'/' | b':' | b' ' | b'\t'..=b'\r'))
+}
+
+fn runtime_status_from(live: &RunningGeneration) -> DashboardRuntimeStatus {
+    let mut status = DashboardRuntimeStatus {
+        available: true,
+        listener_ports: live
+            .listeners
+            .iter()
+            .map(|(name, address)| (name.clone(), address.port()))
+            .collect(),
+        ..DashboardRuntimeStatus::default()
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let port = live
+            ._hybrid
+            .as_ref()
+            .map(|hybrid| hybrid.local_addr().port())
+            .or_else(|| {
+                live._tproxy
+                    .first()
+                    .map(|server| server.local_addr().port())
+            })
+            .unwrap_or(0);
+        status.redir_port = Some(port);
+        status.tproxy_port = Some(port);
+        if let Some(hybrid) = &live._hybrid {
+            let device = hybrid.device();
+            status.tun_active = Some(!device.is_empty());
+            status.tun_device = (!device.is_empty()).then(|| device.to_string());
+        } else {
+            status.tun_active = Some(false);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        status.redir_port = Some(0);
+        status.tproxy_port = Some(0);
+        status.tun_active = Some(false);
+    }
+    status
+}
+
+#[cfg(target_os = "linux")]
+fn reload_blocking(
+    engine: &Arc<Engine>,
+    prepared: xudao_config::PreparedConfig,
+    token: &ReloadToken,
+    next_log_level: LogLevel,
+    filter_log_level: LogLevel,
+) -> Result<(), DashboardError> {
+    let generation = engine.running().ok_or(DashboardError::Unavailable)?;
+    let weak = Arc::downgrade(&generation);
+    {
         let mut live = generation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !Arc::ptr_eq(&current, &live.engine.current()) {
-            return Err(DashboardError::GenerationChanged);
-        }
         if live.refresh.is_none() {
             return Err(DashboardError::Unavailable);
         }
-        validate_reload_topology(&current.config, &next, live.embedded).map_err(
-            |error| match error {
-                CoreError::RestartRequired(name) => DashboardError::RestartRequired(name),
-                _ => DashboardError::InvalidSettings,
-            },
-        )?;
-        let state = EngineState::build(next, Arc::clone(&current.shared), None)
-            .map_err(classify_settings)?;
-        // The runtime mode can differ from the file's last reloaded mode.
-        if state.mode() != next_mode {
-            state
-                .set_mode(next_mode, None)
-                .map_err(|_| DashboardError::ModeConflict)?;
-        }
-        let staged = live
-            .prepare_kernel(&current, &state)
-            .map_err(classify_settings)?;
-        current.retire();
-        live.install_state(&current, &state, staged, ReloadPolicy::Standard);
-        drop(live);
-        tracing::info!(cause = "dashboard", "runtime settings applied");
-        Ok(true)
+        live.reload_prepared_locked(prepared, &weak, Some(token))
+            .map_err(reload_failure)?;
     }
+    if next_log_level != filter_log_level {
+        tracing::warn!("log-level changes require a process restart; keeping the current filter");
+    }
+    if let Err(error) = tokio::runtime::Handle::current().block_on(engine.checkpoint_profile()) {
+        tracing::warn!(%error, "cannot save reloaded profile [profile-write-failed]");
+    }
+    Ok(())
 }
 
 impl Engine {
@@ -327,7 +443,7 @@ impl Engine {
             base,
             api,
             filter_log_level,
-            operations: tokio::sync::Mutex::new(()),
+            operations: Arc::new(tokio::sync::Mutex::new(())),
         });
         let mut running = self
             .running
@@ -356,6 +472,7 @@ fn classify_reload(error: CoreError) -> DashboardError {
 
     match error {
         CoreError::RestartRequired(name) => DashboardError::RestartRequired(name),
+        CoreError::StaleReload => DashboardError::GenerationChanged,
         CoreError::Config(
             ConfigError::Read { .. }
             | ConfigError::TooLarge { .. }

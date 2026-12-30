@@ -445,10 +445,10 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
                 break;
             }
             _ = terminate.recv() => break,
-            next = engine.prepare_config_for_reload(path.clone(), base.clone()) => next,
+            next = engine.prepare_config_for_reload_with_token(path.clone(), base.clone()) => next,
         };
         match next.map_err(config_load_error) {
-            Ok(prepared) => {
+            Ok((prepared, reload_token)) => {
                 let loaded = &prepared.loaded;
                 if loaded.config.api != api_config {
                     tracing::error!(
@@ -462,7 +462,7 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
                     tracing::warn!("{warning}");
                 }
                 let next_log_level = loaded.config.log_level;
-                match server.reload_prepared(prepared) {
+                match server.reload_prepared_from(prepared, &reload_token) {
                     Ok(()) => {
                         if writer.is_none() {
                             writer = engine

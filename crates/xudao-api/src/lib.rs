@@ -520,7 +520,19 @@ async fn configs(
     headers: HeaderMap,
 ) -> Result<Json<Value>, StatusCode> {
     authorize(&state, &headers)?;
-    let config = state.engine.config();
+    // One published generation supplies the configuration, mode and runtime
+    // evidence so a reload cannot mix two snapshots in one response.
+    let view = state
+        .engine
+        .dashboard()
+        .and_then(|dashboard| dashboard.view());
+    let (config, mode, runtime) = match view {
+        Some(view) => (view.config, view.mode, Some(view.runtime)),
+        None => {
+            let (config, mode) = state.engine.config_and_mode();
+            (config, mode, None)
+        }
+    };
     let mut mixed_port = 0;
     let mut socks_port = 0;
     let mut http_port = 0;
@@ -528,21 +540,23 @@ async fn configs(
         if inbound.transparent {
             continue;
         }
+        // Prefer the actual bound port; a configured 0 may have bound an
+        // ephemeral address.
+        let port = runtime
+            .as_ref()
+            .and_then(|runtime| runtime.listener_ports.get(&inbound.name).copied())
+            .unwrap_or_else(|| inbound.listen.port());
         if inbound.protocols.socks && inbound.protocols.http {
-            mixed_port = inbound.listen.port();
+            mixed_port = port;
         } else if inbound.protocols.socks {
-            socks_port = inbound.listen.port();
+            socks_port = port;
         } else if inbound.protocols.http {
-            http_port = inbound.listen.port();
+            http_port = port;
         }
     }
 
-    let runtime = state
-        .engine
-        .dashboard()
-        .map(|dashboard| dashboard.runtime_status());
     let mut value = json!({
-        "mode": state.engine.mode().as_str(),
+        "mode": mode.as_str(),
         "log-level": config.log_level.as_filter(),
         "mixed-port": mixed_port,
         "socks-port": socks_port,
@@ -712,6 +726,11 @@ fn dashboard_error(error: DashboardError) -> mutation::Error {
             "E_API_GEO_FAILED",
             "Geo database update failed",
         ),
+        DashboardError::NoEffect(setting) => mutation::error(
+            StatusCode::CONFLICT,
+            "E_API_SETTING_UNSUPPORTED",
+            &format!("{setting} has no effect with the current configuration"),
+        ),
     }
 }
 
@@ -762,8 +781,10 @@ async fn reload_configs(
             "Only the active configuration path can be reloaded",
         ));
     }
-    let _slot = mutation::slot(&state)?;
-    dashboard.reload().await.map_err(dashboard_error)?;
+    mutation::run_async(&state, async move {
+        dashboard.reload().await.map_err(dashboard_error)
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -911,12 +932,14 @@ async fn update_configs(
         .map(|()| StatusCode::NO_CONTENT);
     }
     let dashboard = state.engine.dashboard().ok_or_else(control_unavailable)?;
-    let _slot = mutation::slot(&state)?;
-    dashboard
-        .apply_settings(settings)
-        .await
-        .map_err(dashboard_error)?;
-    Ok(StatusCode::NO_CONTENT)
+    mutation::run_async(&state, async move {
+        dashboard
+            .apply_settings(settings)
+            .await
+            .map(|_| StatusCode::NO_CONTENT)
+            .map_err(dashboard_error)
+    })
+    .await
 }
 
 /// Apply a managed geo refresh through the same serialized transaction as the
@@ -927,9 +950,14 @@ async fn update_geo(
 ) -> Result<StatusCode, mutation::Error> {
     mutation::authorize(&state, &headers)?;
     let dashboard = state.engine.dashboard().ok_or_else(control_unavailable)?;
-    let _slot = mutation::slot(&state)?;
-    dashboard.refresh_geo().await.map_err(dashboard_error)?;
-    Ok(StatusCode::NO_CONTENT)
+    mutation::run_async(&state, async move {
+        dashboard
+            .refresh_geo()
+            .await
+            .map(|_| StatusCode::NO_CONTENT)
+            .map_err(dashboard_error)
+    })
+    .await
 }
 
 const GLOBAL: &str = "GLOBAL";

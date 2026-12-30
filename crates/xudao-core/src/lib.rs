@@ -11,11 +11,11 @@ mod sniffer;
 pub mod tracker;
 
 pub use engine::dashboard::{
-    DashboardControl, DashboardError, DashboardRuntimeStatus, RuntimeSettings,
+    DashboardControl, DashboardError, DashboardRuntimeStatus, DashboardView, RuntimeSettings,
 };
 #[cfg(target_os = "linux")]
 pub use engine::profile::{ProfileStore, ProfileWriter};
-pub use engine::{CoreError, Engine, ProxyView, QuicFallbackSnapshot, RunningServer};
+pub use engine::{CoreError, Engine, ProxyView, QuicFallbackSnapshot, ReloadToken, RunningServer};
 pub use provider_refresh::ReloadNotifier;
 pub use xudao_config::ProviderSource;
 
@@ -71,7 +71,22 @@ impl Engine {
         path: std::path::PathBuf,
         base: std::path::PathBuf,
     ) -> Result<xudao_config::PreparedConfig, CoreError> {
-        prepare_config_inner(path, base, ConfigLoad::Reload(Some(self.current()))).await
+        self.prepare_config_for_reload_with_token(path, base)
+            .await
+            .map(|(prepared, _)| prepared)
+    }
+
+    /// Prepare a reload and pin the generation it was based on. Publication can
+    /// then reject a stale candidate instead of overwriting a newer one.
+    pub async fn prepare_config_for_reload_with_token(
+        &self,
+        path: std::path::PathBuf,
+        base: std::path::PathBuf,
+    ) -> Result<(xudao_config::PreparedConfig, engine::ReloadToken), CoreError> {
+        let token = self.reload_token();
+        let prepared =
+            prepare_config_inner(path, base, ConfigLoad::Reload(Some(token.state()))).await?;
+        Ok((prepared, token))
     }
 }
 

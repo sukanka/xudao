@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::sync::Arc;
 
 use axum::extract::{DefaultBodyLimit, FromRequest, Request};
@@ -43,6 +44,28 @@ pub(super) async fn run(
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         update(&state.engine)
+    })
+    .await
+    .map_err(|_| {
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "E_API_MUTATION_FAILED",
+            "Could not complete the dashboard update",
+        )
+    })?
+}
+
+/// Run an asynchronous mutation in a detached task so its mutation slot is
+/// held until the operation exits, even when the HTTP future is cancelled.
+pub(super) async fn run_async<T, F>(state: &ApiState, operation: F) -> Result<T, Error>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<T, Error>> + Send + 'static,
+{
+    let permit = slot(state)?;
+    tokio::spawn(async move {
+        let _permit = permit;
+        operation.await
     })
     .await
     .map_err(|_| {
