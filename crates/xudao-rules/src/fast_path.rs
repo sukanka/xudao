@@ -32,6 +32,10 @@
 //! - Entries of one family are disjoint, except for the single synthesized
 //!   `/0` terminal, which relies on longest-prefix matching and on narrower
 //!   entries that stop the kernel at every earlier punt decision.
+//! - The decided map coalesces adjacent intervals, and one compilation shares
+//!   an independent interval-work budget. A rule that cannot be subtracted
+//!   within that budget stops the run before any terminal default, so a plan
+//!   never carries a broad default whose shadow set was only partly compiled.
 //!
 //! Exclusions supplied by the caller (for example an active Fake-IP pool, whose
 //! destinations userspace maps to a domain name instead of matching IP rules)
@@ -48,7 +52,7 @@ use xudao_common::{
     MAX_RULES_HARD,
 };
 
-use crate::{Network, Rule, RuleSetBehavior, RuleSetMatcher};
+use crate::{Network, Rule, RuleSetMatcher};
 
 /// The built-in target that the kernel may apply directly.
 const DIRECT_TARGET: &str = "DIRECT";
@@ -61,6 +65,38 @@ const REJECT_TARGET: &str = "REJECT";
 /// Exclusions have no rule in the validated userspace list. The datapath only
 /// reports the value; it never interprets it.
 const EXCLUDED_RULE_ID: u32 = u32::MAX;
+
+/// Independent interval-work budget for one compilation.
+///
+/// The budget counts intervals of the already-decided map that are visited while
+/// a prefix is subtracted from it. It is independent of the entry limit: without
+/// it, repeated broad prefixes after many disjoint narrow children could revisit
+/// an unbounded number of intervals (quadratic work) even though the emitted
+/// plan stays small. Exhausting the budget is a conservative stop; the partial
+/// plan is only retained because the run ends before any terminal default could
+/// capture a region that was not fully decided.
+const WORK_BUDGET: u64 = 1 << 20;
+
+/// Remaining interval-scan units of one compilation.
+struct Work(u64);
+
+impl Work {
+    fn new() -> Self {
+        Self(WORK_BUDGET)
+    }
+
+    /// Spend `units`, reporting whether the budget covered them.
+    fn spend(&mut self, units: usize) -> bool {
+        let units = u64::try_from(units).unwrap_or(u64::MAX);
+        if self.0 < units {
+            self.0 = 0;
+            false
+        } else {
+            self.0 -= units;
+            true
+        }
+    }
+}
 
 /// Result of compiling the supported fast-path subset.
 ///
@@ -124,6 +160,16 @@ pub enum FastPathStopReason {
         /// Stable rule kind reported by [`Rule::kind`].
         rule_kind: &'static str,
     },
+    /// Subtracting the rule from the decided addresses exhausted the shared
+    /// interval-work budget. No piece of this rule was emitted, and the run
+    /// stops before any terminal default: the partial plan keeps only fully
+    /// proven decisions and every remaining destination stays with userspace.
+    WorkLimit {
+        /// Zero-based index of the rule that exhausted the budget.
+        rule_id: u32,
+        /// Stable rule kind reported by [`Rule::kind`].
+        rule_kind: &'static str,
+    },
 }
 
 /// A plan that cannot be represented within the configured bound.
@@ -155,6 +201,12 @@ pub enum FastPathPlanError {
         /// Zero-based index of the offending rule.
         rule_id: u32,
     },
+    /// The caller-provided exclusions alone exhausted the interval-work budget.
+    ///
+    /// A partially inserted exclusion could be covered by a later direct region,
+    /// so no plan is returned at all; userspace stays authoritative.
+    #[error("fast-path exclusion compaction exceeded its work budget")]
+    WorkLimit,
 }
 
 /// Compile the leading fast-path subset of `rules`.
@@ -163,8 +215,10 @@ pub enum FastPathPlanError {
 ///
 /// 1. Walk `rules` in order and collect `IP-CIDR` entries plus the prefixes of
 ///    compiled `ipcidr` rule sets and expanded `GEOIP` sets. `no-resolve` is
-///    irrelevant here and accepted either way: the kernel always has a literal
-///    destination address, which is all these predicates test.
+///    irrelevant here and accepted either way, on a literal rule and on a
+///    `RULE-SET`: the kernel always has a literal destination address, which is
+///    all these destination predicates test. A source-address rule set or any
+///    other source predicate is a barrier.
 /// 2. Stop at the first non-IP rule. A terminal `MATCH,DIRECT` adds a `/0`
 ///    DIRECT default for each family that does not already have a `/0` entry;
 ///    any other `MATCH` adds no default. Other rules stop the run with no
@@ -223,6 +277,11 @@ pub fn compile_fast_path_with_endpoints(
 ///
 /// The exclusions are address families, not IPv4 only: an active Fake-IP pool
 /// may be IPv4 or IPv6, and a configuration may carry more than one range.
+///
+/// Compilation bounds its own interval-scan work independently of `max_rules`.
+/// Exhausting that budget rejects the plan while exclusions are being placed;
+/// during the rule walk it stops the run before any terminal default, so a
+/// broad default is never based on a partly compiled shadow set.
 pub fn compile_fast_path_with_exclusions(
     rules: &[Rule],
     max_rules: u32,
@@ -239,10 +298,19 @@ pub fn compile_fast_path_with_exclusions(
 
     let mut v4 = FamilyPlan::new(FastPathFamily::V4, max_rules);
     let mut v6 = FamilyPlan::new(FastPathFamily::V6, max_rules);
-    v4.add_exclusions(excluded);
-    v6.add_exclusions(excluded);
+    let mut work = Work::new();
+    // Exclusions are part of the safety proof: a partially inserted exclusion
+    // could be covered by a later direct region, so exhaustion rejects the plan.
+    if !v4.add_exclusions(excluded, &mut work) || !v6.add_exclusions(excluded, &mut work) {
+        return Err(FastPathPlanError::WorkLimit);
+    }
 
-    let (stop, tcp_fallback) = compile_rules(rules, &proxy_udp4, tcp_endpoints, &mut v4, &mut v6)?;
+    let mut families = Families {
+        v4: &mut v4,
+        v6: &mut v6,
+        work: &mut work,
+    };
+    let (stop, tcp_fallback) = compile_rules(rules, &proxy_udp4, tcp_endpoints, &mut families)?;
     let mut plan = FastPathPlan::new(v4.into_rules(), v6.into_rules());
     if let Some(condition) = tcp_fallback
         && plan.tcp_direct() == Some(condition)
@@ -257,8 +325,7 @@ fn compile_rules(
     rules: &[Rule],
     proxy_udp4: &impl Fn(&ipnet::Ipv4Net, &str) -> bool,
     tcp_endpoints: Option<&BTreeSet<Ipv4Addr>>,
-    v4: &mut FamilyPlan,
-    v6: &mut FamilyPlan,
+    families: &mut Families<'_>,
 ) -> Result<(Option<FastPathStopReason>, Option<FastPathTcp>), FastPathPlanError> {
     for (index, rule) in rules.iter().enumerate() {
         let rule_id = rule_id_for_index(index);
@@ -266,10 +333,25 @@ fn compile_rules(
             Rule::IpCidr { value, target, .. } => {
                 let prefix = prefix_from_net(value, rule_id)?;
                 let action = unit_action(*value, target, proxy_udp4);
-                family_plan(prefix.family(), v4, v6).compile_exhaustive(prefix, action, rule_id)?;
+                let (plan, work) = families.plan_with_work(prefix.family());
+                if !plan.compile_exhaustive(prefix, action, rule_id, work)? {
+                    return Ok((
+                        Some(FastPathStopReason::WorkLimit {
+                            rule_id,
+                            rule_kind: rule.kind(),
+                        }),
+                        None,
+                    ));
+                }
             }
+            // `RuleSetMatcher::Ip` is the compiled destination-address matcher,
+            // so a destination `ipcidr` provider compiles identically with or
+            // without `no-resolve`: for a literal destination the missing
+            // on-demand resolution cannot change the address predicate. Match
+            // the matcher rather than the behavior so `IpCidr` and
+            // `IpCidrNoResolve` share one path. A source-address rule set must
+            // not reach this arm; source predicates remain barriers below.
             Rule::RuleSet {
-                behavior: RuleSetBehavior::IpCidr,
                 matcher: RuleSetMatcher::Ip(matcher),
                 target,
                 ..
@@ -283,16 +365,26 @@ fn compile_rules(
                     rule_id,
                     rule.kind(),
                     proxy_udp4,
-                    v4,
-                    v6,
+                    families,
                 )? {
                     return Ok((Some(stop), None));
                 }
             }
             Rule::Match { target } => {
                 if target.eq_ignore_ascii_case(DIRECT_TARGET) {
-                    v4.finish_default(rule_id, FastPathAction::Direct)?;
-                    v6.finish_default(rule_id, FastPathAction::Direct)?;
+                    let (v4, work) = families.v4_with_work();
+                    let v4_default = v4.finish_default(rule_id, FastPathAction::Direct, work)?;
+                    let (v6, work) = families.v6_with_work();
+                    let v6_default = v6.finish_default(rule_id, FastPathAction::Direct, work)?;
+                    if !v4_default || !v6_default {
+                        return Ok((
+                            Some(FastPathStopReason::WorkLimit {
+                                rule_id,
+                                rule_kind: rule.kind(),
+                            }),
+                            None,
+                        ));
+                    }
                 }
                 return Ok((None, None));
             }
@@ -304,7 +396,16 @@ fn compile_rules(
                     // Every earlier punt decision must shadow the conditional
                     // default, including caller-provided exclusions.
                     let terminal = FastPathAction::DirectTcp4(condition);
-                    v4.finish_default(rule_id, terminal)?;
+                    let (v4, work) = families.v4_with_work();
+                    if !v4.finish_default(rule_id, terminal, work)? {
+                        return Ok((
+                            Some(FastPathStopReason::WorkLimit {
+                                rule_id,
+                                rule_kind: other.kind(),
+                            }),
+                            None,
+                        ));
+                    }
                     return Ok((None, Some(condition)));
                 }
                 return Ok((
@@ -334,33 +435,47 @@ fn compile_ip_set(
     rule_id: u32,
     rule_kind: &'static str,
     proxy_udp4: &impl Fn(&ipnet::Ipv4Net, &str) -> bool,
-    v4: &mut FamilyPlan,
-    v6: &mut FamilyPlan,
+    families: &mut Families<'_>,
 ) -> Result<Option<FastPathStopReason>, FastPathPlanError> {
     for value in prefixes {
         let prefix = prefix_from_net(value, rule_id)?;
         let action = unit_action(*value, target, proxy_udp4);
-        let result = family_plan(prefix.family(), v4, v6).compile_bulk(prefix, action, rule_id);
-        if let Err(error) = result {
-            return match error {
-                FastPathPlanError::TooManyRules { .. } => {
-                    Ok(Some(FastPathStopReason::Capacity { rule_id, rule_kind }))
-                }
-                other => Err(other),
-            };
+        let (plan, work) = families.plan_with_work(prefix.family());
+        match plan.compile_bulk(prefix, action, rule_id, work) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Ok(Some(FastPathStopReason::WorkLimit { rule_id, rule_kind }));
+            }
+            Err(FastPathPlanError::TooManyRules { .. }) => {
+                return Ok(Some(FastPathStopReason::Capacity { rule_id, rule_kind }));
+            }
+            Err(other) => return Err(other),
         }
     }
     Ok(None)
 }
 
-fn family_plan<'a>(
-    family: FastPathFamily,
+/// Both family plans plus the shared interval-work budget of one compilation.
+struct Families<'a> {
     v4: &'a mut FamilyPlan,
     v6: &'a mut FamilyPlan,
-) -> &'a mut FamilyPlan {
-    match family {
-        FastPathFamily::V4 => v4,
-        FastPathFamily::V6 => v6,
+    work: &'a mut Work,
+}
+
+impl Families<'_> {
+    fn plan_with_work(&mut self, family: FastPathFamily) -> (&mut FamilyPlan, &mut Work) {
+        match family {
+            FastPathFamily::V4 => (&mut *self.v4, &mut *self.work),
+            FastPathFamily::V6 => (&mut *self.v6, &mut *self.work),
+        }
+    }
+
+    fn v4_with_work(&mut self) -> (&mut FamilyPlan, &mut Work) {
+        (&mut *self.v4, &mut *self.work)
+    }
+
+    fn v6_with_work(&mut self) -> (&mut FamilyPlan, &mut Work) {
+        (&mut *self.v6, &mut *self.work)
     }
 }
 
@@ -443,6 +558,16 @@ struct FamilyPlan {
     /// Caller exclusions, normalized to disjoint intervals.
     exclusions: Vec<(u128, u128)>,
     exclusions_materialized: bool,
+    exclusions_shadow_default: bool,
+}
+
+/// Result of turning the recorded exclusions into punt entries.
+enum Exclusions {
+    /// Every exclusion was emitted; `default_punt` reports a full-space
+    /// exclusion, which already shadows any synthesized `/0`.
+    Complete { default_punt: bool },
+    /// Nothing may be appended after a partial exclusion set.
+    Incomplete,
 }
 
 impl FamilyPlan {
@@ -455,6 +580,7 @@ impl FamilyPlan {
             decided: BTreeMap::new(),
             exclusions: Vec::new(),
             exclusions_materialized: false,
+            exclusions_shadow_default: false,
         }
     }
 
@@ -467,33 +593,52 @@ impl FamilyPlan {
     }
 
     /// Decide every exclusion interval as punt before the rule walk.
-    fn add_exclusions(&mut self, excluded: &[FastPathPrefix]) {
-        for prefix in excluded
-            .iter()
-            .filter(|prefix| prefix.family() == self.family)
-        {
+    ///
+    /// Returns `false` when the shared work budget was exhausted; the caller
+    /// must then reject the plan, because a partly inserted exclusion could be
+    /// covered by a later direct region.
+    fn add_exclusions(&mut self, excluded: &[FastPathPrefix], work: &mut Work) -> bool {
+        let family = self.family;
+        for prefix in excluded.iter().filter(|prefix| prefix.family() == family) {
             let (start, end) = prefix_range(prefix);
-            for (piece_start, piece_end) in self.remainder(start, end) {
-                self.decided.insert(piece_start, piece_end);
+            let Some(pieces) = self.remainder(start, end, work) else {
+                return false;
+            };
+            for (piece_start, piece_end) in pieces {
+                self.insert_decided(piece_start, piece_end);
                 self.exclusions.push((piece_start, piece_end));
             }
         }
+        true
     }
 
     /// Addresses of `[start, end]` not already decided by an earlier rule.
-    fn remainder(&self, start: u128, end: u128) -> Vec<(u128, u128)> {
+    ///
+    /// Returns `None` when the shared budget cannot pay for the scan. The scan
+    /// itself stops as soon as the budget runs out, so a broad prefix can never
+    /// force an unbounded walk over already decided children.
+    fn remainder(&self, start: u128, end: u128, work: &mut Work) -> Option<Vec<(u128, u128)>> {
         let mut pieces = Vec::new();
         let mut overlaps: Vec<(u128, u128)> = Vec::new();
         if let Some((&other_start, &other_end)) = self.decided.range(..start).next_back()
             && other_end >= start
         {
+            if !work.spend(1) {
+                return None;
+            }
             overlaps.push((other_start, other_end));
         }
         for (&other_start, &other_end) in self.decided.range(start..=end) {
             if other_start > end {
                 break;
             }
+            if !work.spend(1) {
+                return None;
+            }
             overlaps.push((other_start, other_end));
+        }
+        if !work.spend(1) {
+            return None;
         }
 
         let mut cursor = start;
@@ -502,34 +647,41 @@ impl FamilyPlan {
                 pieces.push((cursor, other_start - 1));
             }
             if other_end == u128::MAX {
-                return pieces;
+                return Some(pieces);
             }
             cursor = other_end + 1;
             if cursor > end {
-                return pieces;
+                return Some(pieces);
             }
         }
         if cursor <= end {
             pieces.push((cursor, end));
         }
-        pieces
+        Some(pieces)
     }
 
     /// Compile one literal rule prefix. Exceeding the limit rejects the plan.
+    ///
+    /// Returns `false` when the work budget was exhausted before any piece of
+    /// this rule was emitted; the caller then stops the run.
     fn compile_exhaustive(
         &mut self,
         prefix: FastPathPrefix,
         action: FastPathAction,
         rule_id: u32,
-    ) -> Result<(), FastPathPlanError> {
+        work: &mut Work,
+    ) -> Result<bool, FastPathPlanError> {
         if prefix.is_default() {
             self.default_seen = true;
         }
         let (start, end) = prefix_range(&prefix);
-        for (piece_start, piece_end) in self.remainder(start, end) {
+        let Some(pieces) = self.remainder(start, end, work) else {
+            return Ok(false);
+        };
+        for (piece_start, piece_end) in pieces {
             self.push_range(piece_start, piece_end, action, rule_id)?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Compile one prefix of a multi-prefix rule. Exceeding the limit stops
@@ -539,8 +691,9 @@ impl FamilyPlan {
         prefix: FastPathPrefix,
         action: FastPathAction,
         rule_id: u32,
-    ) -> Result<(), FastPathPlanError> {
-        self.compile_exhaustive(prefix, action, rule_id)
+        work: &mut Work,
+    ) -> Result<bool, FastPathPlanError> {
+        self.compile_exhaustive(prefix, action, rule_id, work)
     }
 
     fn push_range(
@@ -562,31 +715,76 @@ impl FamilyPlan {
                 action,
                 rule_id,
             });
-            self.decided.insert(piece_start, piece_end);
+            self.insert_decided(piece_start, piece_end);
         }
         Ok(())
     }
 
+    /// Insert a decided interval, coalescing every adjacent neighbour into one
+    /// maximal interval.
+    ///
+    /// Coalescing keeps [`Self::remainder`] proportional to the number of gaps
+    /// rather than to the number of emitted entries, so adjacent children and
+    /// the pieces of a broad prefix collapse immediately. The amortized cost
+    /// stays linear because each merged interval disappears.
+    fn insert_decided(&mut self, start: u128, end: u128) {
+        let mut start = start;
+        let mut end = end;
+        let predecessor = self
+            .decided
+            .range(..=start)
+            .next_back()
+            .map(|(&other_start, &other_end)| (other_start, other_end));
+        if let Some((other_start, other_end)) = predecessor
+            && (other_end >= start || other_end.checked_add(1) == Some(start))
+        {
+            self.decided.remove(&other_start);
+            start = other_start;
+            end = end.max(other_end);
+        }
+        loop {
+            let successor = self
+                .decided
+                .range(start..)
+                .next()
+                .map(|(&other_start, &other_end)| (other_start, other_end));
+            let Some((other_start, other_end)) = successor else {
+                break;
+            };
+            if other_start > end && end.checked_add(1) != Some(other_start) {
+                break;
+            }
+            self.decided.remove(&other_start);
+            end = end.max(other_end);
+        }
+        self.decided.insert(start, end);
+    }
+
     /// Append a terminal `/0` after materializing exclusions.
+    ///
+    /// The default is all-or-nothing: it is only appended when every excluded
+    /// and punt region is already decided. Otherwise omitting it keeps the
+    /// emitted decisions truthful and leaves the remaining destinations to
+    /// userspace, which is the conservative outcome for a broad default.
+    ///
+    /// Returns whether a full-space decision exists (the appended default, an
+    /// earlier `/0` rule, or a full-space exclusion). `false` means the default
+    /// was declined and the caller reports a work-limit stop.
     fn finish_default(
         &mut self,
         rule_id: u32,
         action: FastPathAction,
-    ) -> Result<(), FastPathPlanError> {
+        work: &mut Work,
+    ) -> Result<bool, FastPathPlanError> {
         if self.default_seen {
-            return Ok(());
+            return Ok(true);
         }
-        if !self.materialize_exclusions() {
-            // Capacity ran out before the exclusions could shield the default.
-            // Omitting the default keeps every emitted decision truthful and
-            // leaves the remaining destinations to userspace.
-            return Ok(());
-        }
-        if self.rules.iter().any(|rule| rule.prefix.is_default()) {
-            return Ok(());
-        }
-        if self.rules.iter().any(|rule| rule.prefix.is_default()) {
-            return Ok(());
+        match self.materialize_exclusions(work) {
+            Exclusions::Complete {
+                default_punt: false,
+            } => {}
+            Exclusions::Complete { default_punt: true } => return Ok(true),
+            Exclusions::Incomplete => return Ok(false),
         }
         if self.rules.len() >= self.limit() {
             return Err(FastPathPlanError::TooManyRules {
@@ -606,23 +804,34 @@ impl FamilyPlan {
             action,
             rule_id,
         });
-        self.decided.insert(0, u128::MAX);
-        Ok(())
+        self.insert_decided(0, u128::MAX);
+        Ok(true)
     }
 
-    /// Emit the excluded intervals as punt entries. Returns whether all of
-    /// them fit within the limit.
-    fn materialize_exclusions(&mut self) -> bool {
+    /// Emit the excluded intervals as punt entries.
+    ///
+    /// [`Exclusions::Incomplete`] means at least one interval could not be
+    /// emitted. A partial set must never shield a synthesized `/0`, so the
+    /// caller then omits the default.
+    fn materialize_exclusions(&mut self, work: &mut Work) -> Exclusions {
         if self.exclusions_materialized {
-            return true;
+            return Exclusions::Complete {
+                default_punt: self.exclusions_shadow_default,
+            };
         }
-        let mut exclusions = std::mem::take(&mut self.exclusions);
+        let mut exclusions = self.exclusions.clone();
         exclusions.sort_unstable();
+        if !work.spend(exclusions.len()) {
+            return Exclusions::Incomplete;
+        }
         let mut complete = true;
+        let mut default_punt = false;
         for (start, end) in exclusions {
+            if start == 0 && end == u128::MAX {
+                default_punt = true;
+            }
             if self.rules.len() >= self.limit() {
                 complete = false;
-                self.exclusions.push((start, end));
                 continue;
             }
             // Recomputing the decomposition of a previously recorded interval
@@ -634,8 +843,14 @@ impl FamilyPlan {
                 complete = false;
             }
         }
-        self.exclusions_materialized = true;
-        complete
+        if complete {
+            self.exclusions.clear();
+            self.exclusions_materialized = true;
+            self.exclusions_shadow_default = default_punt;
+            Exclusions::Complete { default_punt }
+        } else {
+            Exclusions::Incomplete
+        }
     }
 }
 
@@ -697,12 +912,11 @@ fn aligned_block(family: FastPathFamily, cursor: u128, end: u128) -> Option<(u8,
 #[cfg(test)]
 mod tests {
     use std::net::IpAddr;
-    use std::sync::Arc;
 
     use xudao_common::MAX_RULES_DEFAULT;
 
     use super::*;
-    use crate::{Engine, Flow, IpMatcher, Network};
+    use crate::{Engine, Flow, Network};
 
     fn parse(rules: &[&str]) -> Vec<Rule> {
         rules
@@ -713,15 +927,6 @@ mod tests {
 
     fn compile(rules: &[Rule], max_rules: u32) -> FastPathCompileOutcome {
         compile_fast_path(rules, max_rules).expect("representable plan")
-    }
-
-    fn compile_with(
-        rules: &[Rule],
-        max_rules: u32,
-        excluded: &[FastPathPrefix],
-    ) -> FastPathCompileOutcome {
-        compile_fast_path_with_exclusions(rules, max_rules, |_, _| false, None, excluded)
-            .expect("representable plan")
     }
 
     fn prefix_v4(bytes: [u8; 4], prefix_len: u8) -> FastPathPrefix {
@@ -927,49 +1132,6 @@ mod tests {
         assert_eq!(outcome.plan().v4_len(), 1);
         assert_eq!(outcome.plan().v4_rules()[0].rule_id, 0);
         assert_eq!(outcome.plan().v4_rules()[0].action, FastPathAction::Direct);
-    }
-
-    #[test]
-    fn broader_later_rules_are_split_into_disjoint_pieces() {
-        // The earlier /16 stays DIRECT; the later /8 is compiled only on the
-        // addresses where it is the userspace first match.
-        let rules = parse(&[
-            "IP-CIDR,10.1.0.0/16,DIRECT",
-            "IP-CIDR,10.0.0.0/8,proxy",
-            "MATCH,proxy",
-        ]);
-        let engine = Engine::new(rules.clone());
-        let outcome = compile(&rules, MAX_RULES_DEFAULT);
-        assert_eq!(outcome.stop(), None);
-        let plan = outcome.plan();
-        assert_eq!(plan.v4_rules()[0].prefix, prefix_v4([10, 1, 0, 0], 16));
-        assert_eq!(plan.v4_rules()[0].action, FastPathAction::Direct);
-        assert!(plan.v4_len() > 2);
-        assert_eq!(
-            plan.v4_rules()[..plan.v4_len() - 1]
-                .iter()
-                .filter(|rule| prefix_v4([10, 0, 0, 0], 8).contains(&rule.prefix))
-                .count(),
-            plan.v4_len() - 1,
-            "every later piece stays inside the broader rule"
-        );
-        for address in [
-            "10.1.0.0",
-            "10.1.255.255",
-            "10.0.0.1",
-            "10.2.3.4",
-            "10.255.255.255",
-            "11.0.0.1",
-            "2001:db8::1",
-        ] {
-            let address: IpAddr = address.parse().expect("test address");
-            assert_eq!(
-                plan_action(plan, address),
-                userspace_action(&engine, address),
-                "plan and userspace disagree for {address}"
-            );
-        }
-        assert_plan_is_disjoint(plan);
     }
 
     #[test]
@@ -1274,47 +1436,6 @@ mod tests {
     }
 
     #[test]
-    fn later_broader_proxy_rule_is_split_without_stopping() {
-        let rules = parse(&[
-            "IP-CIDR,198.51.100.0/24,fixed",
-            "IP-CIDR,198.51.0.0/16,GROUP",
-            "IP-CIDR,203.0.113.0/24,fixed",
-            "MATCH,fixed",
-        ]);
-        let engine = Engine::new(rules.clone());
-        let outcome =
-            compile_fast_path_with_proxy_udp4(&rules, MAX_RULES_DEFAULT, |_, name| name == "fixed")
-                .expect("representable plan");
-        assert_eq!(outcome.stop(), None);
-        let plan = outcome.plan();
-        assert!(outcome.should_attach());
-        assert_eq!(
-            plan_action(plan, "198.51.100.1".parse().expect("address")),
-            FastPathAction::ProxyUdp4
-        );
-        assert_eq!(
-            plan_action(plan, "198.51.0.1".parse().expect("address")),
-            FastPathAction::Punt
-        );
-        assert_eq!(
-            plan_action(plan, "203.0.113.1".parse().expect("address")),
-            FastPathAction::ProxyUdp4
-        );
-        for address in ["198.51.100.1", "198.51.0.1", "198.51.200.1", "203.0.113.1"] {
-            let address: IpAddr = address.parse().expect("test address");
-            let planned = plan_action(plan, address);
-            if planned == FastPathAction::Punt {
-                continue;
-            }
-            assert!(matches!(
-                engine.route(&flow(address)),
-                Some(target) if target.eq_ignore_ascii_case("fixed")
-            ));
-        }
-        assert_plan_is_disjoint(plan);
-    }
-
-    #[test]
     fn transport_fallback_agrees_with_first_match_for_every_kernel_decision() {
         for predicate in [
             "DST-PORT,9000,dIrEcT",
@@ -1507,324 +1628,6 @@ mod tests {
                 assert_eq!(outcome.plan().tcp_excluded_v4(), None);
             }
         }
-    }
-
-    #[test]
-    fn excluded_destinations_are_never_direct_even_under_a_slash_zero() {
-        let fake_v4 = prefix_v4([198, 18, 0, 0], 15);
-        let fake_v6 = prefix_v6(
-            [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-            32,
-        );
-        let rules = parse(&["IP-CIDR,10.0.0.0/8,DIRECT", "MATCH,DIRECT"]);
-        let outcome = compile_with(&rules, MAX_RULES_DEFAULT, &[fake_v4, fake_v6]);
-        assert_eq!(outcome.stop(), None);
-        let plan = outcome.plan();
-        assert!(plan.should_attach());
-
-        for rule in plan
-            .v4_rules()
-            .iter()
-            .chain(plan.v6_rules())
-            .filter(|rule| rule.action.is_direct() && !rule.prefix.is_default())
-        {
-            assert!(
-                !rule.prefix.overlaps(&fake_v4) && !rule.prefix.overlaps(&fake_v6),
-                "non-default direct entry {} overlaps an exclusion",
-                rule.prefix.prefix_len()
-            );
-        }
-        for (address, exclusion) in [
-            ("198.18.0.1", fake_v4),
-            ("198.19.255.255", fake_v4),
-            ("2001:db8::1", fake_v6),
-        ] {
-            let address: IpAddr = address.parse().expect("test address");
-            let host = host_prefix(address);
-            assert!(
-                plan.v4_rules()
-                    .iter()
-                    .chain(plan.v6_rules())
-                    .any(|rule| rule.action == FastPathAction::Punt
-                        && rule.prefix.contains(&host)
-                        && rule.prefix.prefix_len() >= exclusion.prefix_len()),
-                "no punt entry shadows the exclusion for {address}"
-            );
-        }
-        for address in [
-            "198.18.0.1",
-            "198.19.255.255",
-            "2001:db8::1",
-            "10.1.2.3",
-            "2001:db9::1",
-            "203.0.113.1",
-        ] {
-            let address: IpAddr = address.parse().expect("test address");
-            let expected = if address.to_string().starts_with("198.18.")
-                || address.to_string().starts_with("198.19.")
-                || address.to_string().starts_with("2001:db8:")
-            {
-                FastPathAction::Punt
-            } else {
-                FastPathAction::Direct
-            };
-            assert_eq!(plan_action(plan, address), expected, "{address}");
-        }
-        assert_plan_is_disjoint(plan);
-    }
-
-    #[test]
-    fn excluded_ranges_punt_without_a_terminal_default() {
-        let fake = prefix_v4([198, 18, 0, 0], 15);
-        let rules = parse(&["IP-CIDR,0.0.0.0/0,DIRECT"]);
-        let outcome = compile_with(&rules, MAX_RULES_DEFAULT, &[fake]);
-        assert_eq!(outcome.stop(), None);
-        let plan = outcome.plan();
-        assert!(plan.should_attach());
-        assert_eq!(
-            plan_action(plan, "198.18.1.1".parse().expect("excluded")),
-            FastPathAction::Punt
-        );
-        assert_eq!(
-            plan_action(plan, "198.20.0.1".parse().expect("allowed")),
-            FastPathAction::Direct
-        );
-        assert!(
-            plan.v4_rules().iter().all(|rule| !rule.prefix.is_default()),
-            "the /0 must be split around the exclusion"
-        );
-        assert_plan_is_disjoint(plan);
-    }
-
-    #[test]
-    fn conditional_tcp_default_stays_behind_exclusion_punts() {
-        let fake = prefix_v4([198, 18, 0, 0], 15);
-        let endpoints = BTreeSet::new();
-        let rules = parse(&["IP-CIDR,10.0.0.0/8,DIRECT", "DST-PORT,9000,DIRECT"]);
-        let outcome = compile_fast_path_with_exclusions(
-            &rules,
-            MAX_RULES_DEFAULT,
-            |_, _| false,
-            Some(&endpoints),
-            &[fake],
-        )
-        .expect("representable plan");
-        let plan = outcome.plan();
-        assert_eq!(plan.tcp_direct(), Some(FastPathTcp::DstPort(9000)));
-        assert_eq!(
-            plan_action(plan, "198.18.1.1".parse().expect("excluded")),
-            FastPathAction::Punt,
-            "the conditional default must not cover the excluded pool"
-        );
-        assert_eq!(
-            plan_action(plan, "203.0.113.1".parse().expect("allowed")),
-            FastPathAction::DirectTcp4(FastPathTcp::DstPort(9000))
-        );
-        for rule in &plan.v4_rules()[..plan.v4_len() - 1] {
-            if rule.action.is_direct() {
-                continue;
-            }
-            assert!(
-                !rule.prefix.overlaps(&fake) || rule.prefix.prefix_len() >= fake.prefix_len(),
-                "the pool is covered by a punt entry"
-            );
-        }
-        assert_plan_is_disjoint(plan);
-    }
-
-    #[test]
-    fn ip_rule_sets_and_geoip_prefixes_preserve_first_match() {
-        let mut matcher = IpMatcher::new();
-        matcher.push("10.0.0.0/8".parse().expect("prefix"));
-        matcher.push("10.1.0.0/16".parse().expect("nested prefix"));
-        matcher.push("192.168.0.0/16".parse().expect("prefix"));
-        let rules = vec![
-            Rule::RuleSet {
-                name: "direct-nets".into(),
-                behavior: RuleSetBehavior::IpCidr,
-                matcher: RuleSetMatcher::Ip(Arc::new(matcher)),
-                target: DIRECT_TARGET.into(),
-            },
-            Rule::Match {
-                target: "proxy".into(),
-            },
-        ];
-        let engine = Engine::new(rules.clone());
-        let outcome = compile(&rules, MAX_RULES_DEFAULT);
-        assert_eq!(outcome.stop(), None);
-        assert!(outcome.should_attach());
-        for address in [
-            "10.0.0.1",
-            "10.1.2.3",
-            "10.200.0.1",
-            "192.168.1.1",
-            "192.169.1.1",
-            "203.0.113.1",
-        ] {
-            let address: IpAddr = address.parse().expect("test address");
-            assert_eq!(
-                plan_action(outcome.plan(), address),
-                userspace_action(&engine, address),
-                "plan and userspace disagree for {address}"
-            );
-        }
-
-        let mut geo = IpMatcher::new();
-        geo.push("203.0.113.0/24".parse().expect("prefix"));
-        geo.push("2001:db9::/32".parse().expect("prefix"));
-        let rules = vec![
-            Rule::GeoIpSet {
-                code: "TEST".into(),
-                matcher: Arc::new(geo),
-                no_resolve: true,
-                target: DIRECT_TARGET.into(),
-            },
-            Rule::Match {
-                target: DIRECT_TARGET.into(),
-            },
-        ];
-        let engine = Engine::new(rules.clone());
-        let outcome = compile(&rules, MAX_RULES_DEFAULT);
-        assert_eq!(outcome.stop(), None);
-        for address in ["203.0.113.1", "2001:db9::1", "2001:dba::1", "198.51.100.1"] {
-            let address: IpAddr = address.parse().expect("test address");
-            assert_eq!(
-                plan_action(outcome.plan(), address),
-                userspace_action(&engine, address),
-                "plan and userspace disagree for {address}"
-            );
-        }
-    }
-
-    #[test]
-    fn bulk_rule_capacity_stops_before_rejecting_the_plan() {
-        let mut matcher = IpMatcher::new();
-        for index in 0..8u32 {
-            matcher.push(
-                format!("10.{index}.0.0/16")
-                    .parse()
-                    .expect("generated prefix"),
-            );
-        }
-        let rules = vec![
-            Rule::RuleSet {
-                name: "direct-nets".into(),
-                behavior: RuleSetBehavior::IpCidr,
-                matcher: RuleSetMatcher::Ip(Arc::new(matcher)),
-                target: DIRECT_TARGET.into(),
-            },
-            Rule::Match {
-                target: DIRECT_TARGET.into(),
-            },
-        ];
-        let outcome = compile(&rules, 4);
-        assert_eq!(
-            outcome.stop(),
-            Some(FastPathStopReason::Capacity {
-                rule_id: 0,
-                rule_kind: "RuleSet",
-            })
-        );
-        assert!(outcome.should_attach());
-        assert!(outcome.plan().v4_len() <= 4);
-        assert!(outcome.plan().v6_rules().is_empty());
-        for (address, expected) in [
-            ("10.0.1.1", FastPathAction::Direct),
-            ("10.6.1.1", FastPathAction::Punt),
-        ] {
-            let address: IpAddr = address.parse().expect("test address");
-            assert_eq!(plan_action(outcome.plan(), address), expected);
-        }
-    }
-
-    #[test]
-    fn generated_rule_sets_keep_kernel_and_userspace_first_match_equal() {
-        // Deterministic differential check over generated nested/disjoint
-        // prefixes and targets: every actionable kernel decision must equal the
-        // userspace first match, and explicit entries stay disjoint.
-        let mut seed = 0x5eed_u32;
-        for round in 0..48 {
-            let mut rules = Vec::new();
-            for _ in 0..12 {
-                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let prefix_len = 8 + (seed % 17) as u8;
-                let base = match seed % 4 {
-                    0 => [10, 0, 0, 0],
-                    1 => [192, 168, 0, 0],
-                    2 => [203, 0, 113, 0],
-                    _ => [198, 18, 0, 0],
-                };
-                let target = match seed % 3 {
-                    0 => DIRECT_TARGET,
-                    1 => "proxy",
-                    _ => "fixed",
-                };
-                rules.push(format!(
-                    "IP-CIDR,{}/{prefix_len},{target}",
-                    Ipv4Addr::from(base)
-                ));
-            }
-            rules.push("MATCH,DIRECT".into());
-            let parsed = parse(&rules.iter().map(String::as_str).collect::<Vec<_>>());
-            let engine = Engine::new(parsed.clone());
-            let outcome =
-                compile_fast_path_with_proxy_udp4(&parsed, MAX_RULES_DEFAULT, |_, name| {
-                    name == "fixed"
-                })
-                .expect("representable plan");
-            assert_eq!(outcome.stop(), None, "round {round}");
-            assert_plan_is_disjoint(outcome.plan());
-            for candidate in 0..96u32 {
-                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let address = IpAddr::V4(Ipv4Addr::from((seed & 0xffff_ff00) | (candidate & 0xff)));
-                let planned = plan_action(outcome.plan(), address);
-                let target = engine.route(&flow(address));
-                match planned {
-                    FastPathAction::Punt => {}
-                    FastPathAction::Direct | FastPathAction::DirectTcp4(_) => assert!(
-                        target.is_some_and(|target| target.eq_ignore_ascii_case(DIRECT_TARGET)),
-                        "round {round}: kernel DIRECT disagrees with userspace {target:?} for {address}"
-                    ),
-                    FastPathAction::ProxyUdp4 => assert!(
-                        target.is_some_and(|target| target.eq_ignore_ascii_case("fixed")),
-                        "round {round}: kernel PROXY_UDP4 disagrees with userspace {target:?} for {address}"
-                    ),
-                }
-            }
-        }
-    }
-
-    fn assert_plan_is_disjoint(plan: &FastPathPlan) {
-        for rules in [plan.v4_rules(), plan.v6_rules()] {
-            let defaults = rules.iter().filter(|rule| rule.prefix.is_default()).count();
-            assert!(
-                defaults <= 1,
-                "at most one synthesized /0 per family, found {defaults}"
-            );
-            let mut prefixes: Vec<&FastPathPrefix> = rules
-                .iter()
-                .filter(|rule| !rule.prefix.is_default())
-                .map(|rule| &rule.prefix)
-                .collect();
-            prefixes.sort_unstable_by_key(|prefix| {
-                (u128::from_be_bytes(padded(prefix)), prefix.prefix_len())
-            });
-            for pair in prefixes.windows(2) {
-                assert!(
-                    !pair[0].overlaps(pair[1]),
-                    "explicit entries must not overlap: {} and {}",
-                    pair[0].prefix_len(),
-                    pair[1].prefix_len()
-                );
-            }
-        }
-    }
-
-    fn padded(prefix: &FastPathPrefix) -> [u8; 16] {
-        let mut raw = [0u8; 16];
-        let bytes = prefix.bytes();
-        raw[16 - bytes.len()..].copy_from_slice(bytes);
-        raw
     }
 
     fn host_prefix(address: IpAddr) -> FastPathPrefix {

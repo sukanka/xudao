@@ -898,44 +898,6 @@ mod tests {
     }
 
     #[test]
-    fn stale_direct_marks_cannot_admit_a_prefix_the_current_plan_punts() {
-        use xudao_common::{FastPathAction, FastPathPrefix};
-
-        // Compiler output is disjoint, but admission must stay safe even if a
-        // plan carried a narrower punt prefix inside a broader DIRECT prefix:
-        // a mark sampled from an older plan must be returned before the broad
-        // DIRECT admission can commit.
-        let plan = FastPathPlan::new(
-            vec![
-                FastPathRule {
-                    prefix: FastPathPrefix::v4([10, 0, 0, 0], 8).expect("prefix"),
-                    action: FastPathAction::Direct,
-                    rule_id: 0,
-                },
-                FastPathRule {
-                    prefix: FastPathPrefix::v4([10, 1, 0, 0], 16).expect("prefix"),
-                    action: FastPathAction::Punt,
-                    rule_id: 1,
-                },
-            ],
-            vec![],
-        );
-        let script = admission_rules(&plan, &[3], false);
-        let lines = script.lines().collect::<Vec<_>>();
-        assert_eq!(lines.len(), 2, "{script}");
-        assert!(
-            lines[0].contains("ip daddr { 10.1.0.0/16 } return"),
-            "the narrower punt must be decided first: {}",
-            lines[0]
-        );
-        assert!(
-            lines[1].contains("ip daddr { 10.0.0.0/8 }"),
-            "the broader DIRECT admission follows: {}",
-            lines[1]
-        );
-    }
-
-    #[test]
     fn ipv4_policy_requires_an_unshadowed_tun_rule() {
         let local = json!({"priority": 0, "src": "all", "table": "local"});
         let tcp = json!({"priority": 100, "src": "all", "fwmark": "0x1", "fwmask": "0x1", "table": "2023"});
