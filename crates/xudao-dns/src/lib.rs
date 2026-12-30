@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod cache;
+mod doh3;
 #[cfg(not(target_os = "linux"))]
 mod domain_map;
 #[cfg(target_os = "linux")]

@@ -8,7 +8,11 @@ rust-version.workspace = true
 [dependencies]
 arc-swap.workspace = true
 async-trait.workspace = true
+bytes.workspace = true
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
 hickory-proto.workspace = true
+http.workspace = true
 ipnet.workspace = true
 libc.workspace = true
 quinn.workspace = true

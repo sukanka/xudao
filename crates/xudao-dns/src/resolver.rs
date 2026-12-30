@@ -27,6 +27,7 @@ use xudao_common::net::{
 use xudao_rules::DomainMatcher;
 
 use crate::cache::{CacheAlgorithm, CacheKey, ResponseCache};
+use crate::doh3;
 use crate::domain_map::DomainMap;
 use crate::doq;
 use crate::doq_relay::Relay;
@@ -53,8 +54,8 @@ const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_DNS_DATAGRAM_BYTES: usize = u16::MAX as usize;
 const MAX_DOH_BODY_BYTES: usize = 64 * 1024;
 const MAX_TRAILER_LINES: usize = 64;
-const MAX_CONCURRENT_PROXIED_DOQ: usize = 64;
-const DOQ_CLOSE_GRACE: Duration = Duration::from_millis(100);
+const MAX_CONCURRENT_PROXIED_QUIC: usize = 64;
+const QUIC_CLOSE_GRACE: Duration = Duration::from_millis(100);
 
 static NEXT_ID: AtomicU16 = AtomicU16::new(1);
 
@@ -377,7 +378,8 @@ pub struct Resolver {
     tls_dot: Arc<ClientConfig>,
     tls_doh: Arc<ClientConfig>,
     quic_doq: Result<quinn::ClientConfig, quinn::crypto::rustls::NoInitialCipherSuite>,
-    proxied_doq_slots: Arc<Semaphore>,
+    quic_doh3: Result<quinn::ClientConfig, quinn::crypto::rustls::NoInitialCipherSuite>,
+    proxied_quic_slots: Arc<Semaphore>,
     dialer: Option<Arc<dyn DnsDialer>>,
     warnings: Vec<String>,
 }
@@ -505,6 +507,7 @@ impl Resolver {
         let tls_dot = with_alpn(&base_tls, b"dot");
         let tls_doh = with_alpn(&base_tls, b"http/1.1");
         let quic_doq = doq::client_config(with_alpn(&base_tls, b"doq"));
+        let quic_doh3 = doh3::client_config(with_alpn(&base_tls, b"h3"));
 
         for warning in &warnings {
             tracing::warn!(target: "xudao_dns", "{warning}");
@@ -537,7 +540,8 @@ impl Resolver {
             tls_dot,
             tls_doh,
             quic_doq,
-            proxied_doq_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_PROXIED_DOQ)),
+            quic_doh3,
+            proxied_quic_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_PROXIED_QUIC)),
             dialer: options.dialer,
             warnings,
         })
@@ -1731,7 +1735,16 @@ impl Resolver {
                     .await?;
                 self.exchange_stream(&mut tls, request).await
             }
-            NameserverKind::Https { host, port, path } => {
+            NameserverKind::Https {
+                host,
+                port,
+                path,
+                h3,
+            } => {
+                // An explicit `#h3=true` commits the upstream to HTTP/3.
+                if *h3 {
+                    return self.query_doh3(host, *port, path, route, request).await;
+                }
                 let stream = self
                     .connect_host(host, *port, nameserver.proxy.as_deref(), nameserver)
                     .await?;
@@ -1762,7 +1775,7 @@ impl Resolver {
         })?;
         let (proxy_route, slot) = if let Some(proxy) = label.effective_proxy() {
             let dialer = self.require_dialer(proxy, label)?;
-            let slot = Arc::clone(&self.proxied_doq_slots)
+            let slot = Arc::clone(&self.proxied_quic_slots)
                 .try_acquire_owned()
                 .map_err(|_| DnsError::Resolve("too many concurrent proxied DoQ queries".into()))?;
             (Some((proxy, dialer)), Some(slot))
@@ -1882,7 +1895,161 @@ impl Resolver {
                             let _slot = slot;
                             tokio::select! {
                                 _ = relay => {},
-                                _ = timeout(DOQ_CLOSE_GRACE, endpoint.wait_idle()) => {},
+                                _ = timeout(QUIC_CLOSE_GRACE, endpoint.wait_idle()) => {},
+                            }
+                        });
+                    }
+                    return result;
+                }
+                Err(error) if !can_retry => return Err(error),
+                Err(error) => remember_dns_error(&mut last_error, error),
+            }
+        }
+        Err(last_error
+            .unwrap_or_else(|| DnsError::Resolve(format!("no addresses available for {label}"))))
+    }
+
+    /// Exchange one query over HTTP/3 DoH. The transport mirrors proxied DoQ:
+    /// a selected outbound carries the QUIC datagrams, TLS still verifies the
+    /// configured name, and each uncached query opens one connection.
+    async fn query_doh3(
+        &self,
+        host: &str,
+        port: u16,
+        path: &str,
+        route: &UpstreamRoute,
+        request: &[u8],
+    ) -> Result<Vec<u8>, DnsError> {
+        let label = &route.server;
+        let config = self.quic_doh3.as_ref().map_err(|error| {
+            DnsError::Config(format!(
+                "TLS configuration for {label} cannot use HTTP/3: {error}"
+            ))
+        })?;
+        let (proxy_route, slot) = if let Some(proxy) = label.effective_proxy() {
+            let dialer = self.require_dialer(proxy, label)?;
+            let slot = Arc::clone(&self.proxied_quic_slots)
+                .try_acquire_owned()
+                .map_err(|_| {
+                    DnsError::Resolve("too many concurrent proxied HTTP/3 queries".into())
+                })?;
+            (Some((proxy, dialer)), Some(slot))
+        } else {
+            (None, None)
+        };
+        let addresses = match host.parse::<IpAddr>() {
+            Ok(address) => vec![address],
+            Err(_) => self.bootstrap_host(host).await?,
+        };
+        let authority = host_header(host, port);
+
+        let mut last_error = None;
+        let mut pinned_proxy = if route.pinned {
+            label.effective_proxy().map(str::to_owned)
+        } else {
+            None
+        };
+        for ip in addresses {
+            let address = SocketAddr::new(ip, port);
+            let started = tokio::time::Instant::now();
+            let connect_timeout =
+                || DnsError::Unavailable(format!("timeout connecting to {label} at {address}"));
+            let open_endpoint = async {
+                if let Some((proxy, dialer)) = proxy_route {
+                    let selector = pinned_proxy.as_deref().unwrap_or(proxy);
+                    self.sockets
+                        .check_delegate(|| dialer.supports_socket_protection(selector))?;
+                    let session = dialer.dial_udp(selector, &ip.to_string(), port).await?;
+                    route.check_session(session.as_ref())?;
+                    if pinned_proxy.is_none() {
+                        pinned_proxy = session.tcp_proxy().map(str::to_owned);
+                    }
+                    let (endpoint, relay) = Relay::endpoint(address, session)?;
+                    return Ok((endpoint, Some(relay)));
+                }
+                let socket = bind_udp_socket(address, self.mark, &self.sockets)?.into();
+                let endpoint = if self.sockets.requires_protection() {
+                    doq::protected_endpoint(socket)?
+                } else {
+                    quinn::Endpoint::new(
+                        quinn::EndpointConfig::default(),
+                        None,
+                        socket,
+                        Arc::new(quinn::TokioRuntime),
+                    )?
+                };
+                Ok((endpoint, None))
+            };
+            let opened = timeout(self.connect_timeout, open_endpoint)
+                .await
+                .map_err(|_| connect_timeout())
+                .and_then(|result| result);
+            let can_retry = proxy_route.is_none() || pinned_proxy.is_some();
+            let (endpoint, relay) = match opened {
+                Ok(opened) => opened,
+                Err(error) if error.is_socket_policy_error() => return Err(error),
+                Err(error) if !can_retry => return Err(error),
+                Err(error) => {
+                    remember_dns_error(&mut last_error, error);
+                    continue;
+                }
+            };
+            let attempt = async {
+                let connecting = endpoint
+                    .connect_with(config.clone(), address, host)
+                    .map_err(|error| {
+                        DnsError::Resolve(format!(
+                            "connecting to {label} at {address} failed: {error}"
+                        ))
+                    })?;
+                let remaining = self.connect_timeout.saturating_sub(started.elapsed());
+                let connection = timeout(remaining, connecting)
+                    .await
+                    .map_err(|_| connect_timeout())?
+                    .map_err(|error| {
+                        let temporary = matches!(
+                            error,
+                            quinn::ConnectionError::TimedOut | quinn::ConnectionError::Reset
+                        );
+                        DnsError::Upstream {
+                            context: format!("QUIC handshake with {label} at {address} failed"),
+                            source: Box::new(error),
+                            temporary,
+                        }
+                    })?;
+                // As with direct DoQ, only connection failures allow another address attempt.
+                let result = timeout(
+                    self.read_timeout,
+                    doh3::exchange(&connection, &authority, path, request),
+                )
+                .await
+                .map_err(|_| {
+                    DnsError::Unavailable(format!("timeout reading DoH3 response from {label}"))
+                })
+                .and_then(|result| result);
+                connection.close(doq::NO_ERROR, b"");
+                Ok(result)
+            };
+            let mut relay = relay.map(|relay| Box::pin(relay.run()));
+            let result = if let Some(relay) = &mut relay {
+                tokio::select! {
+                    biased;
+                    result = attempt => result,
+                    error = relay => return Err(error),
+                }
+            } else {
+                attempt.await
+            };
+            match result {
+                Ok(result) => {
+                    if let Some(relay) = relay {
+                        // Keep the same relay future alive to send the QUIC close, even if a
+                        // proxy write is in progress. The grace period is outside the query budget.
+                        tokio::spawn(async move {
+                            let _slot = slot;
+                            tokio::select! {
+                                _ = relay => {},
+                                _ = timeout(QUIC_CLOSE_GRACE, endpoint.wait_idle()) => {},
                             }
                         });
                     }
@@ -2332,28 +2499,31 @@ fn build_nameserver_set(
 ) -> Result<Option<Arc<NameserverSet>>, DnsError> {
     let mut servers = Vec::with_capacity(values.len());
     for value in values {
-        // A fragment parameter is a hint, never a proxy selector. Report only
-        // the bounded parameter name, and never the configured value.
-        if let Some((_, fragment)) = value.rsplit_once('#') {
-            // `hints` is a bounded count, so the warning never carries a key,
-            // a host, or any other configured text.
-            let scan = scan_fragment(Some(fragment))?;
-            // One bounded, name-free warning per category. The categories are
-            // independent, so the order of entries cannot suppress one.
-            let mut kinds = Vec::with_capacity(2);
-            if scan.h3 {
-                kinds.push("DNS server HTTP/3 (h3) hint is not supported; the hint is ignored");
-            }
-            if scan.other {
-                kinds.push("DNS server fragment has unsupported parameters; they are ignored");
-            }
-            for kind in kinds {
-                if !warnings.iter().any(|existing| existing == kind) {
-                    warnings.push(kind.to_string());
-                }
+        // A fragment parameter is a hint, never a proxy selector. The hints are
+        // a bounded count, so a warning never carries a key, a host, or any
+        // other configured text.
+        let scan = match value.rsplit_once('#') {
+            Some((_, fragment)) => scan_fragment(Some(fragment))?,
+            None => Default::default(),
+        };
+        let server = Nameserver::parse_with_rules(value, respect_rules)?;
+        // One bounded, name-free warning per category. The categories are
+        // independent, so the order of entries cannot suppress one.
+        let mut kinds = Vec::with_capacity(2);
+        if scan.h3 && !matches!(server.kind, NameserverKind::Https { .. }) {
+            kinds.push(
+                "DNS server HTTP/3 (h3) hint is only supported on https DoH upstreams; the hint is ignored",
+            );
+        }
+        if scan.other {
+            kinds.push("DNS server fragment has unsupported parameters; they are ignored");
+        }
+        for kind in kinds {
+            if !warnings.iter().any(|existing| existing == kind) {
+                warnings.push(kind.to_string());
             }
         }
-        servers.push(Nameserver::parse_with_rules(value, respect_rules)?);
+        servers.push(server);
     }
     Ok((!servers.is_empty()).then(|| NameserverSet::new(servers)))
 }
