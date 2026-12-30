@@ -404,6 +404,9 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
     for (name, address) in server.addresses() {
         tracing::info!(inbound = %name, %address, "listening");
     }
+    engine
+        .install_dashboard(path.clone(), base.clone(), api_config.clone())
+        .context("failed to install dashboard controller")?;
     let api = if let Some(config) = api_config.clone() {
         let api = xudao_api::start(Arc::clone(&engine), config)
             .await
@@ -442,10 +445,10 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
                 break;
             }
             _ = terminate.recv() => break,
-            next = engine.prepare_config_for_reload(path.clone(), base.clone()) => next,
+            next = engine.prepare_config_for_reload_with_token(path.clone(), base.clone()) => next,
         };
         match next.map_err(config_load_error) {
-            Ok(prepared) => {
+            Ok((prepared, reload_token)) => {
                 let loaded = &prepared.loaded;
                 if loaded.config.api != api_config {
                     tracing::error!(
@@ -459,7 +462,7 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
                     tracing::warn!("{warning}");
                 }
                 let next_log_level = loaded.config.log_level;
-                match server.reload_prepared(prepared) {
+                match server.reload_prepared_from(prepared, &reload_token) {
                     Ok(()) => {
                         if writer.is_none() {
                             writer = engine

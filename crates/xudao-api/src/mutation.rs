@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::sync::Arc;
 
 use axum::extract::{DefaultBodyLimit, FromRequest, Request};
@@ -7,6 +8,7 @@ use axum::response::Json;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use tokio::sync::OwnedSemaphorePermit;
 use xudao_core::Engine;
 
 use crate::ApiState;
@@ -20,11 +22,8 @@ pub(super) fn error(status: StatusCode, code: &'static str, message: &str) -> Er
     (status, Json(json!({ "code": code, "message": message })))
 }
 
-pub(super) async fn run(
-    state: Arc<ApiState>,
-    update: impl FnOnce(&Engine) -> Result<(), Error> + Send + 'static,
-) -> Result<(), Error> {
-    let permit = Arc::clone(&state.mutation_slots)
+pub(super) fn slot(state: &ApiState) -> Result<OwnedSemaphorePermit, Error> {
+    Arc::clone(&state.mutation_slots)
         .try_acquire_owned()
         .map_err(|_| {
             error(
@@ -32,12 +31,41 @@ pub(super) async fn run(
                 "E_API_MUTATION_BUSY",
                 "Too many concurrent dashboard updates",
             )
-        })?;
+        })
+}
+
+pub(super) async fn run(
+    state: Arc<ApiState>,
+    update: impl FnOnce(&Engine) -> Result<(), Error> + Send + 'static,
+) -> Result<(), Error> {
+    let permit = slot(&state)?;
     // Dashboard writes take the generation lock. Keep queued and running work counted
     // even if the HTTP request is cancelled before the worker finishes.
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         update(&state.engine)
+    })
+    .await
+    .map_err(|_| {
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "E_API_MUTATION_FAILED",
+            "Could not complete the dashboard update",
+        )
+    })?
+}
+
+/// Run an asynchronous mutation in a detached task so its mutation slot is
+/// held until the operation exits, even when the HTTP future is cancelled.
+pub(super) async fn run_async<T, F>(state: &ApiState, operation: F) -> Result<T, Error>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<T, Error>> + Send + 'static,
+{
+    let permit = slot(state)?;
+    tokio::spawn(async move {
+        let _permit = permit;
+        operation.await
     })
     .await
     .map_err(|_| {

@@ -71,6 +71,7 @@ use crate::tracker::{ConnectionInfo, ConnectionNetwork, MAX_TRACKED_CONNECTIONS,
 
 mod access;
 mod backup;
+pub(crate) mod dashboard;
 mod domain;
 #[cfg(all(test, target_os = "linux"))]
 mod domain_tests;
@@ -155,6 +156,8 @@ pub enum CoreError {
     InvalidConfig(String),
     #[error("{0} changes require a process restart")]
     RestartRequired(&'static str),
+    #[error("the configuration changed while the reload was being prepared")]
+    StaleReload,
 }
 
 /// Stable handle to the running configuration.
@@ -559,6 +562,16 @@ pub struct RunningServer {
     _start_guard: OwnedMutexGuard<()>,
 }
 
+/// Pin the published snapshot a reload was prepared from. Publication refuses
+/// the candidate when another generation was published in the meantime.
+pub struct ReloadToken(Arc<EngineState>);
+
+impl ReloadToken {
+    pub(crate) fn state(&self) -> Arc<EngineState> {
+        Arc::clone(&self.0)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReloadPolicy {
     Standard,
@@ -570,6 +583,7 @@ enum ReloadPolicy {
 struct RunningControl {
     generation: Weak<Mutex<RunningGeneration>>,
     updates: ProviderUpdates,
+    dashboard: Option<Arc<dashboard::DashboardControl>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -617,6 +631,8 @@ enum KernelScope {
 /// Traffic handlers never take this lock.
 pub(crate) struct RunningGeneration {
     engine: Arc<Engine>,
+    /// Actual bound listener addresses, including ephemeral ports.
+    listeners: Vec<(String, SocketAddr)>,
     health_handles: Vec<JoinHandle<()>>,
     embedded: bool,
     // Declared before the datapath fields so its `Drop` runs after packet tasks
@@ -648,9 +664,10 @@ impl RunningServer {
     fn new(
         addresses: Vec<(String, SocketAddr)>,
         handles: Vec<JoinHandle<()>>,
-        live: RunningGeneration,
+        mut live: RunningGeneration,
         start_guard: OwnedMutexGuard<()>,
     ) -> Self {
+        live.listeners = addresses.clone();
         let config = live.engine.config();
         let generation = Arc::new(Mutex::new(live));
         generation
@@ -725,14 +742,31 @@ impl RunningServer {
 
     /// Install a prepared load and its staged caches as one generation.
     pub fn reload_prepared(&mut self, prepared: PreparedConfig) -> Result<(), CoreError> {
-        let config = prepared.loaded.config.clone();
-        self.reload_with(config, || {
-            let publication = prepared.begin_publication()?;
-            publication.publish(prepared)?;
-            Ok(publication)
-        })
+        let generation = Arc::downgrade(&self.generation);
+        let mut live = self
+            .generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        live.reload_prepared_locked(prepared, &generation, None)
     }
 
+    /// Install a prepared load only when the caller's [`ReloadToken`] still
+    /// matches the published generation. A newer publication wins instead of
+    /// being overwritten by a stale candidate.
+    pub fn reload_prepared_from(
+        &mut self,
+        prepared: PreparedConfig,
+        token: &ReloadToken,
+    ) -> Result<(), CoreError> {
+        let generation = Arc::downgrade(&self.generation);
+        let mut live = self
+            .generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        live.reload_prepared_locked(prepared, &generation, Some(token))
+    }
+
+    #[cfg(test)]
     fn reload_with(
         &mut self,
         config: Config,
@@ -747,33 +781,12 @@ impl RunningServer {
         policy: ReloadPolicy,
         publish: impl FnOnce() -> Result<ProviderCachePublication, ConfigError>,
     ) -> Result<(), CoreError> {
+        let generation = Arc::downgrade(&self.generation);
         let mut live = self
             .generation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current = live.engine.current();
-        validate_reload_topology(&current.config, &config, live.embedded)?;
-        if live.embedded {
-            validate_embedded_config(&config)?;
-            require_embedded_socket_protection(&live.engine.shared.sockets)?;
-        } else if policy != ReloadPolicy::Standard {
-            return Err(CoreError::Unsupported(
-                "profile reload requires an embedded server".into(),
-            ));
-        }
-        let state = EngineState::build(config, Arc::clone(&live.engine.shared), None)?;
-        if policy == ReloadPolicy::RefreshProfile {
-            let mode = current.mode();
-            if mode != current.profile_mode {
-                state.set_mode(mode, None).map_err(CoreError::Unsupported)?;
-            }
-        }
-        let staged = live.prepare_kernel(&current, &state)?;
-        let _publication = live.publish_reload(&current, staged, publish)?;
-        current.retire();
-        live.install_state(&current, &state, staged, policy);
-        live.start_updates(&state.config, Arc::downgrade(&self.generation));
-        Ok(())
+        live.reload_locked(config, policy, publish, &generation, None)
     }
 
     /// Only live Linux capture or guarded acceleration needs a periodic check.
@@ -837,6 +850,65 @@ impl RunningServer {
 }
 
 impl RunningGeneration {
+    /// The reload transaction. The caller holds the generation lock.
+    fn reload_locked(
+        &mut self,
+        config: Config,
+        policy: ReloadPolicy,
+        publish: impl FnOnce() -> Result<ProviderCachePublication, ConfigError>,
+        generation: &Weak<Mutex<Self>>,
+        token: Option<&ReloadToken>,
+    ) -> Result<(), CoreError> {
+        let current = self.engine.current();
+        if token.is_some_and(|token| !Arc::ptr_eq(&token.0, &current)) {
+            return Err(CoreError::StaleReload);
+        }
+        validate_reload_topology(&current.config, &config, self.embedded)?;
+        if self.embedded {
+            validate_embedded_config(&config)?;
+            require_embedded_socket_protection(&self.engine.shared.sockets)?;
+        } else if policy != ReloadPolicy::Standard {
+            return Err(CoreError::Unsupported(
+                "profile reload requires an embedded server".into(),
+            ));
+        }
+        let state = EngineState::build(config, Arc::clone(&self.engine.shared), None)?;
+        if policy == ReloadPolicy::RefreshProfile {
+            let mode = current.mode();
+            if mode != current.profile_mode {
+                state.set_mode(mode, None).map_err(CoreError::Unsupported)?;
+            }
+        }
+        let staged = self.prepare_kernel(&current, &state)?;
+        let _publication = self.publish_reload(&current, staged, publish)?;
+        current.retire();
+        self.install_state(&current, &state, staged, policy);
+        self.start_updates(&state.config, generation.clone());
+        Ok(())
+    }
+
+    /// Install a prepared configuration while the caller already holds the
+    /// generation lock, for dashboard reloads.
+    pub(crate) fn reload_prepared_locked(
+        &mut self,
+        prepared: PreparedConfig,
+        generation: &Weak<Mutex<Self>>,
+        token: Option<&ReloadToken>,
+    ) -> Result<(), CoreError> {
+        let config = prepared.loaded.config.clone();
+        self.reload_locked(
+            config,
+            ReloadPolicy::Standard,
+            || {
+                let publication = prepared.begin_publication()?;
+                publication.publish(prepared)?;
+                Ok(publication)
+            },
+            generation,
+            token,
+        )
+    }
+
     fn start_updates(&mut self, config: &Config, generation: Weak<Mutex<Self>>) {
         let task = ProviderRefreshTask::spawn(
             config,
@@ -844,6 +916,14 @@ impl RunningGeneration {
             generation.clone(),
             self.observer.clone(),
         );
+        // A dashboard controller survives reloads and provider refreshes.
+        let dashboard = self
+            .engine
+            .running
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|control| control.dashboard.clone());
         // Enqueueing a PUT must not block a Tokio thread on fsync or reload.
         *self
             .engine
@@ -852,6 +932,7 @@ impl RunningGeneration {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(RunningControl {
             generation: generation.clone(),
             updates: task.updates(),
+            dashboard,
         });
         self.refresh = Some(task);
         #[cfg(target_os = "linux")]
@@ -2040,6 +2121,7 @@ impl Engine {
             Vec::new(),
             RunningGeneration {
                 engine: self,
+                listeners: Vec::new(),
                 health_handles: spawn_health_loops(&state),
                 embedded: true,
                 #[cfg(all(target_os = "linux", feature = "ebpf"))]
@@ -2251,6 +2333,7 @@ impl Engine {
             handles,
             RunningGeneration {
                 engine: self,
+                listeners: Vec::new(),
                 health_handles: spawn_health_loops(&state),
                 embedded: false,
                 #[cfg(feature = "ebpf")]
@@ -4941,6 +5024,18 @@ impl Engine {
             .and_then(|control| control.generation.upgrade())
     }
 
+    /// Pin the current generation for a reload candidate. Passing the token to
+    /// [`RunningServer::reload_prepared_from`] refuses stale publication.
+    pub fn reload_token(&self) -> ReloadToken {
+        ReloadToken(self.current())
+    }
+
+    /// Read the configuration and effective mode from one published snapshot.
+    pub fn config_and_mode(&self) -> (Arc<Config>, Mode) {
+        let state = self.current();
+        (Arc::clone(&state.config), state.mode())
+    }
+
     /// Refresh a provider through the running server and await its commit.
     pub async fn refresh_provider(
         &self,
@@ -6415,6 +6510,7 @@ mod tests {
     fn running_generation(engine: Arc<Engine>) -> RunningGeneration {
         RunningGeneration {
             engine,
+            listeners: Vec::new(),
             health_handles: Vec::new(),
             embedded: false,
             #[cfg(feature = "ebpf")]
