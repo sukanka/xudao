@@ -43,6 +43,108 @@ const MAX_PROVIDER_HOST_LABELS: usize = 128;
 const MAX_PROVIDER_TRIE_NODES: usize = 262_144;
 const MAX_PROVIDER_TRIE_PATTERNS: usize = 131_072;
 const MAX_PROVIDER_MATCH_VISITS: u32 = 16_384;
+const MAX_RANGE_SEGMENTS: usize = 28;
+
+/// Bounded inclusive integer ranges using mihomo's range syntax.
+///
+/// `-` spans an inclusive range and `/` or `,` separates entries. The original
+/// text is retained for `/rules` payloads. Matching scans at most
+/// [`MAX_RANGE_SEGMENTS`] entries and never allocates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntRanges<T> {
+    text: Box<str>,
+    segments: Box<[(T, T)]>,
+}
+
+impl<T: Copy + Ord> IntRanges<T> {
+    fn parse(
+        text: &str,
+        parse_value: impl Fn(&str) -> Option<T>,
+        error: impl Fn(&str) -> RuleParseError,
+    ) -> Result<Self, RuleParseError> {
+        let text = text.trim();
+        let mut segments = Vec::new();
+        for entry in text.split(['/', ',']) {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            if segments.len() >= MAX_RANGE_SEGMENTS {
+                return Err(error(text));
+            }
+            let mut bounds = entry.split('-');
+            let (start, end) = match (bounds.next(), bounds.next(), bounds.next()) {
+                (Some(start), None, None) => (start, start),
+                (Some(start), Some(end), None) => (start, end),
+                _ => return Err(error(text)),
+            };
+            let (Some(start), Some(end)) = (parse_value(start.trim()), parse_value(end.trim()))
+            else {
+                return Err(error(text));
+            };
+            segments.push(if start <= end {
+                (start, end)
+            } else {
+                (end, start)
+            });
+        }
+        if segments.is_empty() {
+            return Err(error(text));
+        }
+        Ok(Self {
+            text: text.into(),
+            segments: segments.into_boxed_slice(),
+        })
+    }
+
+    /// Original range text, used for the configured-rule payload.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn contains(&self, value: T) -> bool {
+        self.segments
+            .iter()
+            .any(|(start, end)| *start <= value && value <= *end)
+    }
+
+    /// The single value when the range set contains exactly one value.
+    pub fn single(&self) -> Option<T> {
+        match self.segments.as_ref() {
+            [(start, end)] if start == end => Some(*start),
+            _ => None,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.segments.is_empty()
+    }
+}
+
+impl IntRanges<u16> {
+    /// Parse port ranges. Port zero keeps the existing positive-port rule.
+    pub fn ports(text: &str) -> Result<Self, RuleParseError> {
+        let ranges = Self::parse(
+            text,
+            |value| value.parse::<u16>().ok(),
+            |text| RuleParseError::InvalidPort(text.to_string()),
+        )?;
+        if ranges.segments.iter().any(|(start, _)| *start == 0) {
+            return Err(RuleParseError::InvalidPort(ranges.text.to_string()));
+        }
+        Ok(ranges)
+    }
+}
+
+impl IntRanges<u32> {
+    pub fn uids(text: &str) -> Result<Self, RuleParseError> {
+        Self::parse(
+            text,
+            |value| value.parse::<u32>().ok(),
+            |text| RuleParseError::Invalid(format!("invalid UID: {text}")),
+        )
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum DomainRegexError {
@@ -854,15 +956,15 @@ pub enum Rule {
         target: String,
     },
     DstPort {
-        value: u16,
+        value: IntRanges<u16>,
         target: String,
     },
     SrcPort {
-        value: u16,
+        value: IntRanges<u16>,
         target: String,
     },
     InPort {
-        value: u16,
+        value: IntRanges<u16>,
         target: String,
     },
     InName {
@@ -922,7 +1024,7 @@ pub enum Rule {
         target: String,
     },
     Uid {
-        value: u32,
+        value: IntRanges<u32>,
         target: String,
     },
     And {
@@ -1017,7 +1119,7 @@ impl Rule {
             Self::RuleSet { name, .. } => name.clone(),
             Self::DstPort { value, .. }
             | Self::SrcPort { value, .. }
-            | Self::InPort { value, .. } => value.to_string(),
+            | Self::InPort { value, .. } => value.text().to_string(),
             Self::Network { value, .. } => match value {
                 Network::Tcp => "tcp".to_string(),
                 Network::Udp => "udp".to_string(),
@@ -1031,7 +1133,7 @@ impl Rule {
             | Self::SrcIpAsn { asn, .. }
             | Self::SrcIpAsnSet { asn, .. } => asn.to_string(),
             Self::ProcessName { value, .. } | Self::ProcessPath { value, .. } => value.clone(),
-            Self::Uid { value, .. } => value.to_string(),
+            Self::Uid { value, .. } => value.text().to_string(),
             Self::And { rules, .. } | Self::Or { rules, .. } | Self::Not { rules, .. } => {
                 join_conditions(rules)
             }
@@ -1229,21 +1331,21 @@ impl Rule {
             "DST-PORT" => {
                 require_len(&fields, 3)?;
                 Ok(Self::DstPort {
-                    value: parse_port(fields[1])?,
+                    value: IntRanges::ports(fields[1])?,
                     target: require_target(fields[2])?,
                 })
             }
             "SRC-PORT" => {
                 require_len(&fields, 3)?;
                 Ok(Self::SrcPort {
-                    value: parse_port(fields[1])?,
+                    value: IntRanges::ports(fields[1])?,
                     target: require_target(fields[2])?,
                 })
             }
             "IN-PORT" => {
                 require_len(&fields, 3)?;
                 Ok(Self::InPort {
-                    value: parse_port(fields[1])?,
+                    value: IntRanges::ports(fields[1])?,
                     target: require_target(fields[2])?,
                 })
             }
@@ -1307,11 +1409,8 @@ impl Rule {
             }
             "UID" => {
                 require_len(&fields, 3)?;
-                let value = fields[1]
-                    .parse::<u32>()
-                    .map_err(|_| RuleParseError::Invalid(format!("invalid UID: {}", fields[1])))?;
                 Ok(Self::Uid {
-                    value,
+                    value: IntRanges::uids(fields[1])?,
                     target: require_target(fields[2])?,
                 })
             }
@@ -1395,7 +1494,7 @@ impl Rule {
                 if !context.process_ready && flow.uid.is_none() {
                     return Eval::NeedsProcess;
                 }
-                Eval::Decided(flow.uid.is_some_and(|uid| uid == *value))
+                Eval::Decided(flow.uid.is_some_and(|uid| value.contains(uid)))
             }
             Self::And { rules, .. } => {
                 let mut unknown = false;
@@ -1472,9 +1571,9 @@ impl Rule {
             Self::SrcIpCidr { value, .. } => {
                 flow.src_ip.is_some_and(|address| value.contains(&address))
             }
-            Self::DstPort { value, .. } => flow.dst_port == *value,
-            Self::SrcPort { value, .. } => flow.src_port == *value,
-            Self::InPort { value, .. } => flow.inbound_port == *value,
+            Self::DstPort { value, .. } => value.contains(flow.dst_port),
+            Self::SrcPort { value, .. } => value.contains(flow.src_port),
+            Self::InPort { value, .. } => value.contains(flow.inbound_port),
             Self::InName { value, .. } => flow
                 .inbound
                 .is_some_and(|name| name.eq_ignore_ascii_case(value)),
@@ -1505,7 +1604,7 @@ impl Rule {
             }
             Self::Uid { value, .. } => {
                 find_process();
-                flow.uid.is_some_and(|uid| uid == *value)
+                flow.uid.is_some_and(|uid| value.contains(uid))
             }
             Self::And { rules, .. } => {
                 !rules.is_empty()
@@ -1914,21 +2013,21 @@ fn parse_condition(input: &str, depth: usize) -> Result<Rule, RuleParseError> {
         "DST-PORT" => {
             require_len(&fields, 2)?;
             Ok(Rule::DstPort {
-                value: parse_port(fields[1])?,
+                value: IntRanges::ports(fields[1])?,
                 target,
             })
         }
         "SRC-PORT" => {
             require_len(&fields, 2)?;
             Ok(Rule::SrcPort {
-                value: parse_port(fields[1])?,
+                value: IntRanges::ports(fields[1])?,
                 target,
             })
         }
         "IN-PORT" => {
             require_len(&fields, 2)?;
             Ok(Rule::InPort {
-                value: parse_port(fields[1])?,
+                value: IntRanges::ports(fields[1])?,
                 target,
             })
         }
@@ -1992,10 +2091,10 @@ fn parse_condition(input: &str, depth: usize) -> Result<Rule, RuleParseError> {
         }
         "UID" => {
             require_len(&fields, 2)?;
-            let value = fields[1]
-                .parse::<u32>()
-                .map_err(|_| RuleParseError::Invalid(format!("invalid UID: {}", fields[1])))?;
-            Ok(Rule::Uid { value, target })
+            Ok(Rule::Uid {
+                value: IntRanges::uids(fields[1])?,
+                target,
+            })
         }
         "MATCH" => Err(RuleParseError::Invalid(
             "MATCH is not allowed inside logical rules".to_string(),
@@ -2310,16 +2409,6 @@ fn require_target(value: &str) -> Result<String, RuleParseError> {
     } else {
         Ok(value.to_string())
     }
-}
-
-fn parse_port(value: &str) -> Result<u16, RuleParseError> {
-    let port = value
-        .parse::<u16>()
-        .map_err(|_| RuleParseError::InvalidPort(value.to_string()))?;
-    if port == 0 {
-        return Err(RuleParseError::InvalidPort(value.to_string()));
-    }
-    Ok(port)
 }
 
 fn domain_suffix_matches(domain: &str, suffix: &str) -> bool {
@@ -2652,7 +2741,7 @@ mod tests {
                     target: String::new(),
                 },
                 Rule::Uid {
-                    value: 1000,
+                    value: IntRanges::uids("1000").expect("uids"),
                     target: String::new(),
                 },
             ],

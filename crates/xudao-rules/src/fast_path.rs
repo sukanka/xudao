@@ -289,9 +289,10 @@ fn tcp_condition(rule: &Rule) -> Option<FastPathTcp> {
         return None;
     }
     match rule {
-        Rule::DstPort { value, .. } if !matches!(value, 0 | 53) => {
-            Some(FastPathTcp::DstPort(*value))
-        }
+        Rule::DstPort { value, .. } => value
+            .single()
+            .filter(|port| !matches!(port, 0 | 53))
+            .map(FastPathTcp::DstPort),
         Rule::Network {
             value: Network::Tcp,
             ..

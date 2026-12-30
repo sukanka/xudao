@@ -5262,7 +5262,7 @@ rules:
         match &result.config.rules[0] {
             Rule::And { rules, target } => {
                 assert_eq!(target, "DIRECT");
-                assert!(matches!(&rules[0], Rule::DstPort { value: 443, .. }));
+                assert!(matches!(&rules[0], Rule::DstPort { value, .. } if value.contains(443)));
                 assert!(matches!(&rules[1], Rule::RuleSet { .. }));
                 assert!(rules[1].no_resolve());
             }

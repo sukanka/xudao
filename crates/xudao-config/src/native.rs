@@ -6,7 +6,7 @@ use indexmap::IndexMap;
 use ipnet::IpNet;
 use serde::Deserialize;
 use xudao_common::vless::VlessUdpMode;
-use xudao_rules::{Network, Rule};
+use xudao_rules::{IntRanges, Network, Rule};
 
 use crate::BuildResult;
 use crate::dns_conf::{
@@ -482,6 +482,33 @@ pub(crate) struct NativeRuleProvider {
     extra: BTreeMap<String, toml::Value>,
 }
 
+/// A single integer or a bounded range string (`80`, `"8000-9000/443"`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum NativeRange {
+    Integer(u64),
+    Text(String),
+}
+
+impl NativeRange {
+    fn as_text(&self) -> String {
+        match self {
+            Self::Integer(value) => value.to_string(),
+            Self::Text(value) => value.clone(),
+        }
+    }
+}
+
+fn port_ranges(value: &NativeRange, field: &str) -> Result<IntRanges<u16>, ConfigError> {
+    IntRanges::ports(&value.as_text())
+        .map_err(|error| ConfigError::Invalid(format!("invalid {field}: {error}")))
+}
+
+fn uid_ranges(value: &NativeRange) -> Result<IntRanges<u32>, ConfigError> {
+    IntRanges::uids(&value.as_text())
+        .map_err(|error| ConfigError::Invalid(format!("invalid UID: {error}")))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub(crate) enum NativeRule {
@@ -522,15 +549,15 @@ pub(crate) enum NativeRule {
         target: String,
     },
     DstPort {
-        value: u16,
+        value: NativeRange,
         target: String,
     },
     SrcPort {
-        value: u16,
+        value: NativeRange,
         target: String,
     },
     InPort {
-        value: u16,
+        value: NativeRange,
         target: String,
     },
     InName {
@@ -550,7 +577,7 @@ pub(crate) enum NativeRule {
         target: String,
     },
     Uid {
-        value: u32,
+        value: NativeRange,
         target: String,
     },
     RuleSet {
@@ -618,13 +645,13 @@ pub(crate) enum NativeCondition {
         value: u32,
     },
     DstPort {
-        value: u16,
+        value: NativeRange,
     },
     SrcPort {
-        value: u16,
+        value: NativeRange,
     },
     InPort {
-        value: u16,
+        value: NativeRange,
     },
     InName {
         value: String,
@@ -639,7 +666,7 @@ pub(crate) enum NativeCondition {
         value: String,
     },
     Uid {
-        value: u32,
+        value: NativeRange,
     },
     #[serde(rename = "geoip")]
     GeoIp {
@@ -1748,17 +1775,17 @@ fn convert_rule(rule: NativeRule) -> Result<Rule, ConfigError> {
             Ok(Rule::SrcIpAsn { asn: value, target })
         }
         NativeRule::DstPort { value, target } => {
-            validate_port(value, "destination port")?;
+            let value = port_ranges(&value, "destination port")?;
             validate_nonempty(&target, "rule target")?;
             Ok(Rule::DstPort { value, target })
         }
         NativeRule::SrcPort { value, target } => {
-            validate_port(value, "source port")?;
+            let value = port_ranges(&value, "source port")?;
             validate_nonempty(&target, "rule target")?;
             Ok(Rule::SrcPort { value, target })
         }
         NativeRule::InPort { value, target } => {
-            validate_port(value, "inbound port")?;
+            let value = port_ranges(&value, "inbound port")?;
             validate_nonempty(&target, "rule target")?;
             Ok(Rule::InPort { value, target })
         }
@@ -1785,6 +1812,7 @@ fn convert_rule(rule: NativeRule) -> Result<Rule, ConfigError> {
             Ok(Rule::ProcessPath { value, target })
         }
         NativeRule::Uid { value, target } => {
+            let value = uid_ranges(&value)?;
             validate_nonempty(&target, "rule target")?;
             Ok(Rule::Uid { value, target })
         }
@@ -1891,18 +1919,18 @@ fn convert_condition(condition: NativeCondition) -> Result<Rule, ConfigError> {
             let value = parse_cidr(&value)?;
             Ok(Rule::SrcIpCidr { value, target })
         }
-        NativeCondition::DstPort { value } => {
-            validate_port(value, "destination port")?;
-            Ok(Rule::DstPort { value, target })
-        }
-        NativeCondition::SrcPort { value } => {
-            validate_port(value, "source port")?;
-            Ok(Rule::SrcPort { value, target })
-        }
-        NativeCondition::InPort { value } => {
-            validate_port(value, "inbound port")?;
-            Ok(Rule::InPort { value, target })
-        }
+        NativeCondition::DstPort { value } => Ok(Rule::DstPort {
+            value: port_ranges(&value, "destination port")?,
+            target,
+        }),
+        NativeCondition::SrcPort { value } => Ok(Rule::SrcPort {
+            value: port_ranges(&value, "source port")?,
+            target,
+        }),
+        NativeCondition::InPort { value } => Ok(Rule::InPort {
+            value: port_ranges(&value, "inbound port")?,
+            target,
+        }),
         NativeCondition::InName { value } => {
             validate_nonempty(&value, "inbound name")?;
             Ok(Rule::InName { value, target })
@@ -1921,7 +1949,10 @@ fn convert_condition(condition: NativeCondition) -> Result<Rule, ConfigError> {
             validate_nonempty(&value, "process path")?;
             Ok(Rule::ProcessPath { value, target })
         }
-        NativeCondition::Uid { value } => Ok(Rule::Uid { value, target }),
+        NativeCondition::Uid { value } => Ok(Rule::Uid {
+            value: uid_ranges(&value)?,
+            target,
+        }),
         NativeCondition::GeoIp { value } | NativeCondition::GeoSite { value } => {
             Err(ConfigError::Unsupported(format!(
                 "GEOIP/GEOSITE condition `{value}` inside logical rules is not supported"
@@ -1969,13 +2000,6 @@ fn parse_cidr(value: &str) -> Result<IpNet, ConfigError> {
     value
         .parse::<IpNet>()
         .map_err(|error| ConfigError::Invalid(format!("invalid IP CIDR `{value}`: {error}")))
-}
-
-fn validate_port(value: u16, field: &str) -> Result<(), ConfigError> {
-    if value == 0 {
-        return Err(ConfigError::Invalid(format!("{field} must not be zero")));
-    }
-    Ok(())
 }
 
 fn convert_dns(dns: NativeDns) -> Result<DnsConfig, ConfigError> {
@@ -3166,7 +3190,7 @@ target = "DIRECT"
         ));
         assert!(matches!(
             &result.config.rules[2],
-            Rule::Uid { value: 1000, target } if target == "REJECT"
+            Rule::Uid { value, target } if target == "REJECT" && value.contains(1000)
         ));
 
         let engine = xudao_rules::Engine::new(result.config.rules);

@@ -819,7 +819,7 @@ rules: ['RULE-SET,feed,REJECT', 'MATCH,DIRECT']
         match &updated.rules[0] {
             Rule::And { rules, target } => {
                 assert_eq!(target, "DIRECT");
-                assert!(matches!(&rules[0], Rule::DstPort { value: 443, .. }));
+                assert!(matches!(&rules[0], Rule::DstPort { value, .. } if value.contains(443)));
                 match &rules[1] {
                     Rule::RuleSet {
                         matcher: xudao_rules::RuleSetMatcher::Ip(matcher),
@@ -873,12 +873,14 @@ rules: ['RULE-SET,feed,REJECT', 'MATCH,DIRECT']
                 match hit.expect("guarded hit rule") {
                     Rule::And { rules, target } => {
                         assert_eq!(target, "REJECT");
-                        assert!(matches!(&rules[0], Rule::DstPort { value: 443, .. }));
+                        assert!(
+                            matches!(&rules[0], Rule::DstPort { value, .. } if value.contains(443))
+                        );
                     }
                     other => panic!("expected guarded rule, got {other:?}"),
                 }
             }
-            assert!(config.rules.iter().any(|rule| matches!(rule, Rule::And { rules, target } if target == "DIRECT" && matches!(&rules[0], Rule::DstPort { value: 80, .. }))));
+            assert!(config.rules.iter().any(|rule| matches!(rule, Rule::And { rules, target } if target == "DIRECT" && matches!(&rules[0], Rule::DstPort { value, .. } if value.contains(80)))));
         }
     }
 
