@@ -3538,9 +3538,13 @@ fn convert_proxy_providers(
                 proxy.udp = Some(udp);
             }
             let udp = proxy.udp;
-            if let Some(outbound) =
+            let outbound = if wrapped_body && subscription::unsupported_constraint(&proxy) {
+                stats.skip("unsupported subscription transport, trust or routing option [proxy-unsupported-option]");
+                None
+            } else {
                 convert_proxy(proxy, None, global_client_fingerprint, stats, warnings)?
-            {
+            };
+            if let Some(outbound) = outbound {
                 files.record_outbound_udp(&final_name, udp);
                 stats.skip_cert_verify += usize::from(outbound.skips_certificate_verification());
                 outbounds.insert(final_name.clone(), outbound);

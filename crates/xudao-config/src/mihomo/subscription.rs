@@ -415,7 +415,7 @@ impl Query {
                 None => (pair, ""),
             };
             let key = percent_decode(key).ok_or("invalid percent-encoding")?;
-            let key = key.replace('_', "-").to_ascii_lowercase();
+            let key = key.trim().replace('_', "-").to_ascii_lowercase();
             if key.is_empty() {
                 continue;
             }
@@ -668,6 +668,72 @@ fn ss_credentials(userinfo: &str) -> Result<(String, String), String> {
     Ok((method.to_owned(), credential.to_owned()))
 }
 
+// URI and VMess exporters use camelCase, kebab-case and snake_case for the
+// same options. Compare them consistently, including during duplicate checks.
+fn folded_key(key: &str) -> String {
+    key.trim().replace(['-', '_'], "").to_ascii_lowercase()
+}
+
+// These fields must be handled by the protocol or the typed proxy schema.
+// An unconsumed spelling cannot be reduced to an ignored compatibility hint.
+fn requires_enforcement(key: &str) -> bool {
+    key.starts_with("cert")
+        || key.starts_with("clientcert")
+        || key.starts_with("pinned")
+        || matches!(
+            key,
+            "tls"
+                | "tlsopts"
+                | "security"
+                | "sni"
+                | "servername"
+                | "disablesni"
+                | "allowinsecure"
+                | "insecure"
+                | "skipcertverify"
+                | "namecertverify"
+                | "fingerprint"
+                | "pin"
+                | "pinsha256"
+                | "ca"
+                | "castr"
+                | "cacert"
+                | "cafile"
+                | "capath"
+                | "clientkey"
+                | "privatekey"
+                | "publickey"
+                | "ech"
+                | "echopts"
+                | "reality"
+                | "realityopts"
+                | "dialerproxy"
+                | "interfacename"
+                | "routingmark"
+                | "ipversion"
+        )
+}
+
+/// Check both URI leftovers and Base64-wrapped YAML after provider filtering.
+/// Only the typed schema can activate a setting that disables verification.
+pub(super) fn unsupported_constraint(proxy: &MihomoProxy) -> bool {
+    if let (Some(sni), Some(servername)) = (&proxy.sni, &proxy.servername)
+        && !sni.eq_ignore_ascii_case(servername)
+    {
+        return true;
+    }
+    proxy.extra.iter().any(|(key, value)| {
+        let key = folded_key(key);
+        match key.as_str() {
+            "headertype" => value.as_str().is_none_or(|header| {
+                !header.trim().is_empty() && !header.trim().eq_ignore_ascii_case("none")
+            }),
+            "tls" | "allowinsecure" | "insecure" | "skipcertverify" => true,
+            _ => requires_enforcement(&key) && super::option_is_active(value),
+        }
+    })
+}
+
 fn node_vmess(rest: &str) -> Result<Node, String> {
     let (body, _) = split_fragment(rest)?;
     let decoded = decode_base64(body.trim()).ok_or("vmess payload is not Base64")?;
@@ -702,41 +768,19 @@ fn node_vmess(rest: &str) -> Result<Node, String> {
         .map(|name| sanitize_name(name.trim()))
         .filter(|name| !name.is_empty());
     node.text("uuid", &uuid);
-    if let Some(cipher) = scalar_alias(&fields, &["scy", "security"])?
+    if let Some(cipher) = scalar_alias(&fields, &["scy", "security", "cipher"])?
         && !cipher.trim().is_empty()
     {
         node.text("cipher", cipher.trim());
     }
-    if let Some(alter_id) =
-        scalar_field(&fields, "aid")?.and_then(|aid| aid.trim().parse::<u32>().ok())
-        && alter_id != 0
+    if let Some(aid) = scalar_alias(&fields, &["aid", "alterid"])?
+        && !aid.trim().is_empty()
     {
-        // The typed converter reports and skips a non-zero alterId.
+        let alter_id = aid
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| "invalid VMess alterId")?;
         node.set("alterId", Value::from(alter_id));
-    }
-
-    // Trust material and security extensions the engine cannot enforce make the
-    // connection silently weaker, so the entry is rejected instead.
-    for key in [
-        "pinnedPeerCertificateChainSha256",
-        "pinned-peer-cert-sha256",
-        "pinned_peer_cert_sha256",
-        "certificate",
-        "ca",
-        "ca-str",
-        "client-cert",
-        "client-key",
-        "private-key",
-        "public-key",
-        "ech",
-        "ech-opts",
-        "reality-opts",
-    ] {
-        if fields.get(key).is_some_and(json_active) {
-            return Err(
-                "vmess entry requests a security option the engine cannot enforce".to_owned(),
-            );
-        }
     }
 
     // A non-null non-scalar TLS field is a declared setting, never an omission.
@@ -751,33 +795,23 @@ fn node_vmess(rest: &str) -> Result<Node, String> {
     if tls {
         node.flag("tls", true);
     }
-    if let Some(insecure) = scalar_alias(
-        &fields,
-        &[
-            "allowInsecure",
-            "allowinsecure",
-            "insecure",
-            "skip-cert-verify",
-        ],
-    )? {
+    if let Some(insecure) = scalar_alias(&fields, &["allowinsecure", "insecure", "skipcertverify"])?
+    {
         node.flag("skip-cert-verify", parse_flag(&insecure)?);
     }
-    if let Some(fingerprint) = scalar_field(&fields, "fp")?
-        .map(|fp| fp.trim().to_owned())
-        .filter(|fp| !fp.is_empty() && !fp.eq_ignore_ascii_case("none"))
-    {
-        node.text("client-fingerprint", &fingerprint);
-    }
-    if let Some(fingerprint) = scalar_field(&fields, "fingerprint")?
+    // Only fp/client-fingerprint denotes a ClientHello profile. A separate
+    // fingerprint is a peer pin, which VMess cannot enforce.
+    if let Some(fingerprint) = scalar_alias(&fields, &["fp", "clientfingerprint"])?
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("none"))
     {
-        if is_hex_pin(&fingerprint) {
+        if valid_sha256_pin(&fingerprint)
+            || decode_base64(&fingerprint).is_some_and(|pin| pin.len() == 32)
+        {
             return Err(
                 "vmess entry requests a certificate pin the engine cannot enforce".to_owned(),
             );
         }
-        // A profile name only shapes the ClientHello and has no pinning effect.
         node.text("client-fingerprint", &fingerprint);
     }
     if let Some(alpn) = text_field(&fields, "alpn")? {
@@ -790,7 +824,7 @@ fn node_vmess(rest: &str) -> Result<Node, String> {
     let path = scalar_field(&fields, "path")?
         .map(|path| path.trim().to_owned())
         .filter(|path| !path.is_empty());
-    let sni = scalar_field(&fields, "sni")?
+    let sni = scalar_alias(&fields, &["sni", "servername", "peer"])?
         .map(|sni| sni.trim().to_owned())
         .filter(|sni| !sni.is_empty());
     let sni = match sni {
@@ -802,13 +836,10 @@ fn node_vmess(rest: &str) -> Result<Node, String> {
         node.text("sni", &sni);
     }
 
-    let network = scalar_field(&fields, "net")?
+    let network = scalar_alias(&fields, &["net", "network"])?
         .map(|net| net.trim().to_ascii_lowercase())
         .unwrap_or_default();
-    let header_type = scalar_alias(
-        &fields,
-        &["type", "headerType", "headertype", "header-type"],
-    )?;
+    let header_type = scalar_alias(&fields, &["type", "headertype"])?;
     match network.as_str() {
         "" | "tcp" => {
             // A TCP header obfuscation mode changes the wire format. The engine
@@ -857,8 +888,13 @@ fn node_vmess(rest: &str) -> Result<Node, String> {
         other => node.text("network", other),
     }
 
-    for key in fields.keys() {
-        if !VMESS_CONSUMED_KEYS.contains(&key.to_ascii_lowercase().as_str()) {
+    for (key, value) in &fields {
+        if !VMESS_CONSUMED_KEYS.contains(&key.as_str()) {
+            if requires_enforcement(key) && json_active(value) {
+                return Err(
+                    "vmess entry requests an unsupported security or routing option".to_owned(),
+                );
+            }
             node.ignore_option(key);
         }
     }
@@ -889,7 +925,7 @@ impl<'de> Deserialize<'de> for VmessFields {
             {
                 let mut fields = BTreeMap::new();
                 while let Some((key, value)) = map.next_entry::<String, Json>()? {
-                    if fields.insert(key, value).is_some() {
+                    if fields.insert(folded_key(&key), value).is_some() {
                         return Err(de::Error::custom("repeated VMess field"));
                     }
                 }
@@ -908,22 +944,26 @@ const VMESS_CONSUMED_KEYS: &[&str] = &[
     "port",
     "id",
     "aid",
+    "alterid",
     "scy",
     "security",
+    "cipher",
     "net",
+    "network",
     "type",
     "headertype",
-    "header-type",
     "host",
     "path",
     "tls",
     "sni",
+    "servername",
+    "peer",
     "alpn",
     "fp",
+    "clientfingerprint",
     "allowinsecure",
     "insecure",
-    "skip-cert-verify",
-    "fingerprint",
+    "skipcertverify",
 ];
 
 /// A scalar field. A present non-scalar value is a declared setting, so it is an
@@ -986,24 +1026,10 @@ fn json_active(value: &Json) -> bool {
         Json::Null => false,
         Json::Bool(flag) => *flag,
         Json::Number(number) => number.as_f64().is_some_and(|value| value != 0.0),
-        Json::String(text) => is_active(text),
+        Json::String(text) => !text.trim().is_empty(),
         Json::Array(items) => !items.is_empty(),
         Json::Object(fields) => !fields.is_empty(),
     }
-}
-
-fn is_hex_pin(value: &str) -> bool {
-    let mut digits = 0;
-    for byte in value.bytes() {
-        if byte == b':' {
-            continue;
-        }
-        if !byte.is_ascii_hexdigit() {
-            return false;
-        }
-        digits += 1;
-    }
-    digits == 64
 }
 
 fn node_vless(rest: &str) -> Result<Node, String> {
