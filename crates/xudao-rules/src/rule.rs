@@ -773,6 +773,14 @@ impl IpMatcher {
         self.networks.len()
     }
 
+    /// The stored prefixes in insertion order.
+    ///
+    /// Read-only view for offline consumers such as the eBPF fast-path
+    /// compiler. Matching behavior is unchanged.
+    pub(crate) fn prefixes(&self) -> &[IpNet] {
+        &self.networks
+    }
+
     #[inline]
     pub fn contains(&self, address: IpAddr) -> bool {
         if self.requires_scan || self.networks.len() <= IP_LINEAR_SCAN_LIMIT {

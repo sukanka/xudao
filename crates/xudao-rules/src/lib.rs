@@ -5,7 +5,8 @@ mod rule;
 
 pub use fast_path::{
     FastPathCompileOutcome, FastPathPlanError, FastPathStopReason, compile_fast_path,
-    compile_fast_path_with_endpoints, compile_fast_path_with_proxy_udp4,
+    compile_fast_path_with_endpoints, compile_fast_path_with_exclusions,
+    compile_fast_path_with_proxy_udp4,
 };
 #[cfg(target_os = "linux")]
 pub use rule::domain::DomainDecision;
