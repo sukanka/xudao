@@ -2894,12 +2894,10 @@ fn lookup_alias(original: &str, host: &str) -> Result<Option<Name>, DnsError> {
 /// HTTP/1.1: only transport-level errors are retryable. Certificate, routing
 /// policy, malformed-body and HTTP-status failures stay terminal.
 fn retryable_h3_transport(error: &DnsError) -> bool {
-    match error {
-        DnsError::Unavailable(_) => true,
-        DnsError::Io(error) => is_transient_connection_error(error.kind()),
-        DnsError::Upstream { temporary, .. } => *temporary,
-        _ => false,
-    }
+    matches!(
+        error,
+        DnsError::Unavailable(_) | DnsError::Io(_) | DnsError::Upstream { .. }
+    ) && crate::error::transient_upstream_failure(error)
 }
 
 /// Whether a QUIC handshake failed because the peer refused the `h3` ALPN.

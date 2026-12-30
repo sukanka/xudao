@@ -515,55 +515,7 @@ async fn resolve_query(
     Err(error)
 }
 
-/// Whether an ordinary listener may answer SERVFAIL for this resolver error.
-///
-/// Only a transient remote outcome qualifies. A pending startup route and a
-/// locally marked Linux egress rejection are local decisions and stay hard,
-/// even when a bootstrap or dialer wrapper hides them in the source chain.
-fn transient_upstream_failure(error: &DnsError) -> bool {
-    error.is_temporary() && !has_local_decision(error)
-}
-
-/// Whether a local decision appears in the bounded resolver error chain.
-///
-/// [`DnsError::Io`] and the proxy I/O variants keep the wrapped [`io::Error`]
-/// as `source()`, so the walk finds a local egress marker through bootstrap and
-/// dialer wrappers. `Bootstrap` boxes its source, so `source()` yields that
-/// `Box`, whose own `source()` already skips the pending-route variant. A
-/// chain deeper than any real wrapper is not trusted to be a transient remote
-/// failure.
-fn has_local_decision(error: &DnsError) -> bool {
-    const MAX_SOURCE_DEPTH: usize = 8;
-    let mut next = Some(error as &(dyn std::error::Error + 'static));
-    for _ in 0..=MAX_SOURCE_DEPTH {
-        let Some(current) = next else {
-            return false;
-        };
-        // A proxy DNS error keeps its source behind `Arc<dyn Error>`, whose
-        // own `source()` already skips the wrapped error, so unwrap it here.
-        let current = match current.downcast_ref::<Arc<dyn std::error::Error + Send + Sync>>() {
-            Some(wrapped) => &**wrapped as &(dyn std::error::Error + 'static),
-            None => current,
-        };
-        let dns = current.downcast_ref::<DnsError>().or_else(|| {
-            current
-                .downcast_ref::<Box<DnsError>>()
-                .map(|error| &**error)
-        });
-        if matches!(dns, Some(DnsError::StartupRoutePending(_))) {
-            return true;
-        }
-        #[cfg(target_os = "linux")]
-        if current
-            .downcast_ref::<io::Error>()
-            .is_some_and(xudao_common::net::is_local_egress_error)
-        {
-            return true;
-        }
-        next = current.source();
-    }
-    true
-}
+use crate::error::transient_upstream_failure;
 
 fn servfail(request: &[u8]) -> Option<Vec<u8>> {
     let query = Message::from_vec(request).ok()?;
