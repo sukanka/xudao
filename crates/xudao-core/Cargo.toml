@@ -15,6 +15,7 @@ ssh = ["xudao-config/ssh", "xudao-proxy/ssh"]
 ipnet.workspace = true
 arc-swap.workspace = true
 async-trait.workspace = true
+psl = "2.1"
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

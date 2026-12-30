@@ -380,8 +380,9 @@ impl EngineState {
             }
             None => None,
         };
+        let keys = self.balance_keys(flow.host.as_deref(), flow.target.ip(), meta);
         let route = self
-            .resolve_policy(mode, &flow.target, network, policy)
+            .resolve_policy_keyed(mode, &flow.target, network, policy, Some(keys))
             .inspect_err(|error| {
                 if network == Network::Tcp {
                     log_tcp_failure(

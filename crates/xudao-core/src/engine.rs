@@ -24,10 +24,10 @@ use xudao_common::vless::VlessUdpMode;
 use xudao_config::{
     CacheAlgorithm as ConfigCacheAlgorithm, Config, ConfigError, DIRECT, DnsConfig,
     DnsMode as ConfigDnsMode, DnsServerSpec, EBPF_MAX_RULES_DEFAULT,
-    FakeIpFilterMode as ConfigFakeIpFilterMode, FindProcessMode, GroupKind, Inbound, Mode,
-    Outbound as ConfigOutbound, PreparedConfig, PreparedProviderUpdate, ProviderCachePublication,
-    ProviderCacheStatus, ProviderRefreshError, ProviderSource, ProxyGroup, ProxyProviderKind,
-    REJECT, StreamTransport as ConfigTransport,
+    FakeIpFilterMode as ConfigFakeIpFilterMode, FindProcessMode, GroupKind, Inbound,
+    LoadBalanceStrategy, Mode, Outbound as ConfigOutbound, PreparedConfig, PreparedProviderUpdate,
+    ProviderCachePublication, ProviderCacheStatus, ProviderRefreshError, ProviderSource,
+    ProxyGroup, ProxyProviderKind, REJECT, StreamTransport as ConfigTransport,
 };
 #[cfg(target_os = "linux")]
 use xudao_config::{GeoDatabase, GeoFetcher, InboundProtocols, PreparedGeoUpdate};
@@ -71,6 +71,7 @@ use crate::tracker::{ConnectionInfo, ConnectionNetwork, MAX_TRACKED_CONNECTIONS,
 
 mod access;
 mod backup;
+mod balance;
 mod domain;
 #[cfg(all(test, target_os = "linux"))]
 mod domain_tests;
@@ -188,6 +189,9 @@ pub(crate) struct EngineState {
     /// True when any configured group rejects application UDP; ordinary
     /// configurations keep the unfiltered rule-evaluation path.
     has_udp_disabled: bool,
+    /// True when any load-balance group hashes flows; ordinary flows then skip
+    /// building balance keys entirely.
+    has_hashed_balance: bool,
     member_aliases: HashMap<String, String>,
     /// Selectors whose configured members are all direct proxy leaves. Cached
     /// at build time so a routing decision never rescans a large selector.
@@ -348,6 +352,11 @@ impl Selections {
 struct GroupCounters {
     shared: AtomicU64,
     filtered_udp: AtomicU64,
+    /// Sticky-session pins, retained across reloads and bounded per group.
+    sticky: Mutex<balance::StickySessions>,
+    /// Membership the retained pins were recorded for. A replacement clears
+    /// them so repeated provider updates cannot accumulate stale state.
+    members: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -433,10 +442,44 @@ impl SharedState {
                 .is_some_and(|group| group.kind == GroupKind::LoadBalance)
         });
         for (name, group) in groups {
-            if group.kind == GroupKind::LoadBalance {
-                counters.entry(name.clone()).or_default();
+            if group.kind != GroupKind::LoadBalance {
+                continue;
+            }
+            match counters.entry(name.clone()) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    let counters = entry.get_mut();
+                    if counters.members != group.members {
+                        counters.members.clone_from(&group.members);
+                        counters
+                            .sticky
+                            .get_mut()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clear();
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(GroupCounters {
+                        members: group.members.clone(),
+                        ..GroupCounters::default()
+                    });
+                }
             }
         }
+    }
+
+    /// Run one bounded operation over the sticky pins of a load-balance group.
+    fn with_sticky<R>(
+        &self,
+        canonical: &str,
+        work: impl FnOnce(&mut balance::StickySessions) -> R,
+    ) -> Option<R> {
+        let counters = self.group_counters.read().ok()?;
+        let group = counters.get(canonical)?;
+        let mut sticky = group
+            .sticky
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(work(&mut sticky))
     }
 
     /// Drop runtime health state for proxies and groups that no longer exist.
@@ -2414,6 +2457,9 @@ impl EngineState {
         let groups = runtime_groups(&config);
         let has_udp_disabled = groups.values().any(|group| group.disable_udp)
             || !config.isolated_udp_disabled.is_empty();
+        let has_hashed_balance = groups
+            .values()
+            .any(|group| group.kind == GroupKind::LoadBalance && group.strategy.hashes());
         let member_aliases = member_aliases(&config);
         let outbound_mark = outbound_mark_for(&config);
         #[cfg(not(target_os = "linux"))]
@@ -2465,6 +2511,7 @@ impl EngineState {
             outbounds,
             groups,
             has_udp_disabled,
+            has_hashed_balance,
             member_aliases,
             direct_selectors: BTreeSet::new(),
             group_selection: ArcSwap::default(),
@@ -2868,6 +2915,16 @@ impl RoutePurpose {
     }
 }
 
+/// Fixed context of one TCP route walk.
+#[derive(Clone, Copy)]
+struct TcpWalk {
+    purpose: RoutePurpose,
+    /// Whether an automatic group on this path may align UDP and TCP exits.
+    align_udp: bool,
+    /// Balance keys of the admitted flow; absent for previews and infrastructure.
+    keys: Option<balance::Keys>,
+}
+
 /// One automatic-group decision. `Secondary` carries the verified URL-test and
 /// its verified current recovered-winner leaf so the walk cannot elect another member.
 enum MemberChoice<'a> {
@@ -3005,12 +3062,46 @@ impl EngineState {
         verdict
     }
 
+    /// Test-only entry point that resolves a policy route without flow keys.
+    #[cfg(test)]
     fn resolve_policy(
         &self,
         mode: Mode,
         target: &Target,
         network: Network,
         policy: Option<(&str, String)>,
+    ) -> Result<Route<'_>, ProxyError> {
+        self.resolve_policy_keyed(mode, target, network, policy, None)
+    }
+
+    /// Balance keys for one admitted flow.
+    ///
+    /// XUD-918 hooks authenticated inbound identity into `inbound_user`; until
+    /// then `hash-key: in-user` keeps the strategy's destination key, exactly
+    /// like an unauthenticated flow in the reference implementation.
+    fn balance_keys(
+        &self,
+        host: Option<&str>,
+        dst_ip: Option<IpAddr>,
+        meta: &ConnectionMeta,
+    ) -> balance::Keys {
+        balance::Keys::new(
+            host,
+            dst_ip,
+            Some(meta.source.ip()),
+            inbound_user(meta),
+            self.has_hashed_balance,
+        )
+    }
+
+    /// Resolve a policy route with the balance keys of the admitted flow.
+    fn resolve_policy_keyed(
+        &self,
+        mode: Mode,
+        target: &Target,
+        network: Network,
+        policy: Option<(&str, String)>,
+        keys: Option<balance::Keys>,
     ) -> Result<Route<'_>, ProxyError> {
         #[cfg(target_os = "linux")]
         if let Some(paths) = self.shared.isolated_policy() {
@@ -3057,10 +3148,10 @@ impl EngineState {
         }
         let resolve = |name: &str| match network {
             Network::Tcp if target.port == 53 => {
-                self.resolve_tcp_route(name, None, RoutePurpose::Infrastructure)
+                self.resolve_tcp_route(name, None, RoutePurpose::Infrastructure, None)
             }
-            Network::Tcp => self.resolve_flow_route(name, None),
-            Network::Udp => self.resolve_udp_route(name, None, target.port),
+            Network::Tcp => self.resolve_tcp_route(name, None, RoutePurpose::Application, keys),
+            Network::Udp => self.resolve_udp_route_keyed(name, None, target.port, keys),
         };
         match mode {
             Mode::Direct => {
@@ -3280,8 +3371,10 @@ impl EngineState {
             })
     }
 
+    /// Test-only entry point that resolves an application route without flow keys.
+    #[cfg(test)]
     fn resolve_flow_route(&self, name: &str, rule: Option<&Rule>) -> Option<Route<'_>> {
-        self.resolve_tcp_route(name, rule, RoutePurpose::Application)
+        self.resolve_tcp_route(name, rule, RoutePurpose::Application, None)
     }
 
     fn resolve_tcp_route(
@@ -3289,13 +3382,18 @@ impl EngineState {
         name: &str,
         rule: Option<&Rule>,
         purpose: RoutePurpose,
+        keys: Option<balance::Keys>,
     ) -> Option<Route<'_>> {
         let mut groups = Vec::new();
         let selected = self.group_selection.load();
-        let (outbound_name, outbound) =
-            self.walk_tcp(name, 0, &selected, purpose, true, &mut |group| {
-                groups.push(group.to_owned())
-            })?;
+        let walk = TcpWalk {
+            purpose,
+            align_udp: true,
+            keys,
+        };
+        let (outbound_name, outbound) = self.walk_tcp(name, 0, &selected, walk, &mut |group| {
+            groups.push(group.to_owned())
+        })?;
         Some(Route {
             outbound_name,
             outbound,
@@ -3325,8 +3423,12 @@ impl EngineState {
         selected: &Selections,
         on_group: &mut impl FnMut(&str),
     ) -> Option<(&'a str, &'a ProxyOutbound)> {
-        let purpose = RoutePurpose::Infrastructure;
-        self.walk_tcp(name, depth, selected, purpose, false, on_group)
+        let walk = TcpWalk {
+            purpose: RoutePurpose::Infrastructure,
+            align_udp: false,
+            keys: None,
+        };
+        self.walk_tcp(name, depth, selected, walk, on_group)
     }
 
     fn walk_tcp<'a>(
@@ -3334,10 +3436,10 @@ impl EngineState {
         name: &str,
         depth: usize,
         selected: &Selections,
-        purpose: RoutePurpose,
-        allow_udp_alignment: bool,
+        walk: TcpWalk,
         on_group: &mut impl FnMut(&str),
     ) -> Option<(&'a str, &'a ProxyOutbound)> {
+        let purpose = walk.purpose;
         if depth > 16 {
             return None;
         }
@@ -3353,7 +3455,7 @@ impl EngineState {
             return Some(outbound);
         }
         let (canonical, group) = self.find_group(name)?;
-        let choice = self.choose_member_resolved(canonical, group, purpose, selected)?;
+        let choice = self.choose_member_resolved(canonical, group, purpose, walk.keys, selected)?;
         on_group(canonical);
         let member = match choice {
             MemberChoice::Member(member) => member,
@@ -3377,7 +3479,7 @@ impl EngineState {
         };
         // A disabled selector rules out alignment for its entire path. Keep
         // ordinary application ranking and setup retries on the TCP route.
-        let allow_udp_alignment = allow_udp_alignment && !group.disable_udp;
+        let allow_udp_alignment = walk.align_udp && !group.disable_udp;
         let next = purpose.below(group);
         let member = if allow_udp_alignment && next != purpose {
             self.udp_alternative(canonical, group, selected, depth + 1, &member)
@@ -3389,8 +3491,11 @@ impl EngineState {
             member,
             depth + 1,
             selected,
-            next,
-            allow_udp_alignment,
+            TcpWalk {
+                purpose: next,
+                align_udp: allow_udp_alignment,
+                keys: walk.keys,
+            },
             on_group,
         )
     }
@@ -3403,7 +3508,7 @@ impl EngineState {
         purpose: RoutePurpose,
         selected: &Selections,
     ) -> Option<String> {
-        self.choose_member_resolved(canonical, group, purpose, selected)
+        self.choose_member_resolved(canonical, group, purpose, None, selected)
             .map(MemberChoice::into_member)
     }
 
@@ -3412,6 +3517,7 @@ impl EngineState {
         canonical: &str,
         group: &'a ProxyGroup,
         purpose: RoutePurpose,
+        keys: Option<balance::Keys>,
         selected: &Selections,
     ) -> Option<MemberChoice<'a>> {
         let first = group.members.first()?;
@@ -3528,23 +3634,88 @@ impl EngineState {
                 )))
             }
             GroupKind::LoadBalance => {
-                let alive: Vec<&String> = group
-                    .members
-                    .iter()
-                    .filter(|member| alive(member))
-                    .collect();
-                let members: Vec<&String> = if alive.is_empty() {
-                    group.members.iter().collect()
-                } else {
-                    alive
-                };
                 let advance = !purpose.is_preview();
+                let flags: Vec<bool> = group.members.iter().map(|member| alive(member)).collect();
+                let candidates: Vec<&String> = if flags.iter().any(|alive| *alive) {
+                    group
+                        .members
+                        .iter()
+                        .zip(&flags)
+                        .filter(|(_, alive)| **alive)
+                        .map(|(member, _)| member)
+                        .collect()
+                } else {
+                    group.members.iter().collect()
+                };
+                // A walk without a key (preview, infrastructure, retry, or a
+                // destination with no usable key) keeps the existing
+                // round-robin cursor, which is also the native default.
+                if let Some(key) = keys.and_then(|keys| keys.hash(group.strategy, group.hash_key)) {
+                    let member = match group.strategy {
+                        LoadBalanceStrategy::ConsistentHashing => {
+                            // Buckets follow the configured membership, so a dead
+                            // member only moves the flows that hashed to it.
+                            let bucket = balance::jump_hash(key, group.members.len());
+                            let mut picked = None;
+                            for attempt in 0..balance::HASH_ATTEMPTS {
+                                let index = (bucket + attempt) % group.members.len();
+                                if flags[index] {
+                                    picked = Some(&group.members[index]);
+                                    break;
+                                }
+                            }
+                            picked
+                                .or_else(|| {
+                                    flags
+                                        .iter()
+                                        .position(|alive| *alive)
+                                        .map(|index| &group.members[index])
+                                })
+                                .unwrap_or(first)
+                        }
+                        LoadBalanceStrategy::StickySessions => {
+                            self.sticky_member(canonical, key, &candidates)?
+                        }
+                        LoadBalanceStrategy::RoundRobin => first,
+                    };
+                    return Some(MemberChoice::Member(member.clone()));
+                }
                 let index = self.balance_index(canonical, Rotation::Shared, advance);
-                members
-                    .get(index % members.len())
+                candidates
+                    .get(index % candidates.len())
                     .map(|member| MemberChoice::Member((*member).clone()))
             }
         }
+    }
+
+    /// Sticky pin over an already filtered candidate list. A cached member is
+    /// reused while it stays a candidate; otherwise the key is re-seeded and
+    /// the pin refreshed. Bounded by the per-group cache capacity.
+    fn sticky_member<'g>(
+        &self,
+        canonical: &str,
+        key: u64,
+        candidates: &[&'g String],
+    ) -> Option<&'g String> {
+        let cached = self
+            .shared
+            .with_sticky(canonical, |sticky| {
+                sticky.get(key).and_then(|member| {
+                    candidates
+                        .iter()
+                        .position(|candidate| candidate.eq_ignore_ascii_case(member))
+                })
+            })
+            .flatten();
+        if let Some(position) = cached {
+            return Some(candidates[position]);
+        }
+        let position = balance::jump_hash(key.wrapping_add(balance::entropy()), candidates.len());
+        let member = candidates[position];
+        let _ = self
+            .shared
+            .with_sticky(canonical, |sticky| sticky.insert(key, member));
+        Some(member)
     }
 
     /// Resolve a configured group reference without `find_group`'s linear
@@ -4274,7 +4445,7 @@ impl EngineState {
         selected: &'a Selections,
     ) -> Option<MemberChoice<'a>> {
         let choice =
-            self.choose_member_resolved(canonical, group, RoutePurpose::Preview, selected)?;
+            self.choose_member_resolved(canonical, group, RoutePurpose::Preview, None, selected)?;
         Some(match choice {
             MemberChoice::Member(member) => {
                 let member = self
@@ -4330,8 +4501,11 @@ impl EngineState {
                     member,
                     root_depth,
                     selected,
-                    RoutePurpose::Preview.below(group),
-                    !group.disable_udp,
+                    TcpWalk {
+                        purpose: RoutePurpose::Preview.below(group),
+                        align_udp: !group.disable_udp,
+                        keys: None,
+                    },
                     &mut |_| {},
                 )
                 .and_then(|(leaf, _)| self.shared.health.get(leaf)),
@@ -5234,6 +5408,14 @@ async fn setup_until<T>(
     timeout_at(deadline, connect)
         .await
         .map_err(|_| ProxyError::Timeout("outbound setup [outbound-setup-timeout]".into()))?
+}
+
+/// Authenticated identity of the inbound client, when the datapath carries it.
+///
+/// XUD-918 supplies this metadata. Wiring it is a one-line change here: return
+/// the authenticated user from `ConnectionMeta`; no selection code changes.
+fn inbound_user(_meta: &ConnectionMeta) -> Option<&str> {
+    None
 }
 
 // A client-supplied domain is not necessarily a hostname. Never print userinfo,
