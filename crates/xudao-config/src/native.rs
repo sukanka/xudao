@@ -670,6 +670,8 @@ pub(crate) struct NativeDns {
     pub(crate) mode: Option<String>,
     pub(crate) nameservers: Option<Vec<String>>,
     pub(crate) fallback: Option<Vec<String>>,
+    #[serde(alias = "fallback-lazy-query")]
+    pub(crate) fallback_lazy_query: Option<bool>,
     #[serde(alias = "fallback-filter")]
     pub(crate) fallback_filter: Option<crate::mihomo::MihomoFallbackFilter>,
     #[serde(
@@ -724,6 +726,7 @@ impl NativeDns {
             || self.mode.is_some()
             || self.nameservers.is_some()
             || self.fallback.is_some()
+            || self.fallback_lazy_query.is_some()
             || self.fallback_filter.is_some()
             || self.default_nameservers.is_some()
             || self.proxy_server_nameservers.is_some()
@@ -2032,6 +2035,7 @@ fn convert_dns(dns: NativeDns, warnings: &mut Vec<String>) -> Result<DnsConfig, 
             "dns.nameservers",
         )?,
         fallback: parse_servers(dns.fallback.as_deref().unwrap_or_default(), "dns.fallback")?,
+        fallback_lazy_query: dns.fallback_lazy_query.unwrap_or(true),
         fallback_filter: dns
             .fallback_filter
             .map(|filter| filter.into_config(warnings))

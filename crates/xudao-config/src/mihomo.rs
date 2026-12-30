@@ -445,6 +445,12 @@ struct MihomoDns {
     nameserver: Vec<String>,
     #[serde(default)]
     fallback: Vec<String>,
+    #[serde(
+        default,
+        alias = "fallback_lazy_query",
+        deserialize_with = "crate::present"
+    )]
+    fallback_lazy_query: Option<bool>,
     #[serde(default)]
     nameserver_policy: IndexMap<String, StringOrList>,
     #[serde(default, deserialize_with = "deserialize_dns_list")]
@@ -762,6 +768,7 @@ impl MihomoConfig {
         if let Some(servers) = dns.fallback {
             yaml.fallback = servers;
         }
+        yaml.fallback_lazy_query = dns.fallback_lazy_query.or(yaml.fallback_lazy_query);
         yaml.fallback_filter = dns.fallback_filter.or(yaml.fallback_filter.take());
         if let Some(servers) = dns.default_nameservers {
             yaml.default_nameserver = servers;
@@ -4354,6 +4361,9 @@ fn convert_dns(
         mode,
         ipv6: dns.ipv6.unwrap_or(false),
         nameservers: parse_servers(&dns.nameserver, "dns.nameserver")?,
+        fallback_lazy_query: dns
+            .fallback_lazy_query
+            .unwrap_or(!yaml_dns || fallback.is_empty()),
         fallback,
         fallback_filter,
         fake_ip_range,

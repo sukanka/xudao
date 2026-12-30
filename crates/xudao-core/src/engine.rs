@@ -6020,6 +6020,8 @@ fn build_resolver(
         },
         nameservers,
         fallback,
+        // Never speculate against implicit infrastructure resolvers.
+        fallback_lazy_query: dns.fallback.is_empty() || dns.fallback_lazy_query,
         fallback_filter,
         default_nameservers: dns_server_values(&dns.default_nameservers),
         proxy_server_nameservers,

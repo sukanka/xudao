@@ -498,6 +498,8 @@ pub struct DnsConfig {
     pub ipv6: bool,
     pub nameservers: Vec<DnsServerSpec>,
     pub fallback: Vec<DnsServerSpec>,
+    /// Defer fallback until the ordinary response fails selection.
+    pub fallback_lazy_query: bool,
     /// Mihomo `fallback-filter`. `None` keeps the ordinary fallback order.
     pub fallback_filter: Option<FallbackFilterConfig>,
     pub fake_ip_range: Option<IpNet>,
@@ -534,6 +536,7 @@ impl Default for DnsConfig {
             ipv6: false,
             nameservers: Vec::new(),
             fallback: Vec::new(),
+            fallback_lazy_query: true,
             fallback_filter: None,
             fake_ip_range: None,
             fake_ip_filter_mode: FakeIpFilterMode::Blacklist,
