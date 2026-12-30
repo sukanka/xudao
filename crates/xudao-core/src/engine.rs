@@ -2169,6 +2169,7 @@ impl Engine {
                 dns: dns_capture,
                 block_quic,
                 route_exclude: tun.route_exclude_address.clone(),
+                strict_route: tun.strict_route.unwrap_or(false),
                 handler,
             };
             let ipv6_only = dns.as_ref().map(DnsService::ipv6_only).unwrap_or_default();
@@ -2190,6 +2191,12 @@ impl Engine {
                 name: name.clone(),
                 source,
             })?;
+            if tun.strict_route == Some(true) {
+                tracing::warn!(
+                    code = "tun.strict_route",
+                    "tun.strict-route is enforced: traffic the hybrid capture cannot take over is rejected unless it is loopback, LAN, excluded or an established/related reply"
+                );
+            }
             egress = pending_egress.map(|pending| pending.start(server.device()));
             addresses.push((name, server.local_addr()));
             hybrid = Some(server);

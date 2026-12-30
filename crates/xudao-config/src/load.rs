@@ -1198,12 +1198,6 @@ pub(crate) fn validate(
                         .to_string(),
                 );
         }
-        if tun.strict_route == Some(true) {
-            warnings.push(
-                    "tun.strict-route is not enforced by the hybrid datapath; traffic can still leave through other routes"
-                        .to_string(),
-                );
-        }
         let mut requests_dns = false;
         for entry in &tun.dns_hijack {
             match dns_hijack_entry(entry) {

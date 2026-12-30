@@ -87,6 +87,8 @@ pub struct HybridOptions {
     pub dns: Option<DnsCapture>,
     pub block_quic: bool,
     pub route_exclude: Vec<IpNet>,
+    /// `tun.strict-route`: reject traffic the capture cannot serve.
+    pub strict_route: bool,
     pub handler: Arc<dyn TrafficHandler>,
 }
 
@@ -320,6 +322,7 @@ struct Capture {
     port: u16,
     dns: Option<nft::DnsRedirect>,
     block_quic: bool,
+    switches: nft::CaptureSwitches,
     families: nft::Families,
     #[cfg(feature = "ebpf")]
     tcp: Option<tproxy::socket::Listeners>,
@@ -338,6 +341,7 @@ impl Capture {
             self.block_quic,
             self.families,
             Some(udp),
+            self.switches,
         )
     }
 
@@ -351,8 +355,14 @@ impl Capture {
             let (guard, link) = self.prepare_tcp(tcp, nft::TcpSocketUdp::Socket(udp))?;
             (guard, Some(link))
         } else {
-            let guard =
-                nft::prepare_udp_socket(self.port, self.dns, self.block_quic, self.families, udp)?;
+            let guard = nft::prepare_udp_socket(
+                self.port,
+                self.dns,
+                self.block_quic,
+                self.families,
+                udp,
+                self.switches,
+            )?;
             (guard, None)
         };
         let (v4, v6) = sockets.listeners();
@@ -378,6 +388,7 @@ impl Capture {
             self.families,
             udp,
             nft::TcpSocketCapture { v4_port, v6_port },
+            self.switches,
         )?;
         // TCX starts consuming requests on attach. Hold the dormant reservation
         // across both attachments, including rollback if the second one fails.
@@ -443,6 +454,9 @@ fn start_inner(
         port: tcp_port,
         dns: dns_redirect,
         block_quic: options.block_quic,
+        switches: nft::CaptureSwitches {
+            strict_route: options.strict_route,
+        },
         families,
         #[cfg(feature = "ebpf")]
         tcp: matches!(mode, CaptureMode::TcpSocket | CaptureMode::BothSockets)
@@ -1984,6 +1998,7 @@ mod tests {
             dns: None,
             block_quic: false,
             route_exclude: Vec::new(),
+            strict_route: false,
             handler: Arc::new(RecordFlow(record)),
         }
     }

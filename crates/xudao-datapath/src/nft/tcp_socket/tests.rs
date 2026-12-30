@@ -214,7 +214,8 @@ fn absent_families_preserve_redirect_and_invalid_ports_fail_without_setup() {
                 false,
                 Families { v4: true, v6: ipv6 },
                 TcpSocketUdp::Tun(tun()),
-                tcp
+                tcp,
+                CaptureSwitches::default()
             )
             .is_err()
         );
@@ -230,7 +231,8 @@ fn absent_families_preserve_redirect_and_invalid_ports_fail_without_setup() {
             false,
             Families::DUAL,
             TcpSocketUdp::Socket(invalid),
-            TCP
+            TCP,
+            CaptureSwitches::default()
         ),
         Err(DataPathError::ZeroPort)
     ));
@@ -362,6 +364,7 @@ fn netns_existing_foreign_connections_keep_their_mark_and_path() {
                 Families::DUAL,
                 TcpSocketUdp::Tun(tun()),
                 TCP,
+                CaptureSwitches::default(),
             )
             .unwrap()
             .activate()
@@ -399,6 +402,7 @@ fn netns_clearing_the_mark_on_syn_ack_preserves_delivery() {
         Families::DUAL,
         TcpSocketUdp::Tun(tun()),
         tcp,
+        CaptureSwitches::default(),
     )
     .unwrap()
     .activate()
@@ -452,6 +456,7 @@ fn netns_pending_syn_cannot_escape_on_legacy_restart() {
         Families::DUAL,
         TcpSocketUdp::Tun(tun()),
         tcp,
+        CaptureSwitches::default(),
     )
     .unwrap();
     let link = crate::ebpf::TcpSocketLink::attach(Some(private.as_fd()), None).unwrap();
@@ -509,6 +514,7 @@ fn netns_pending_syn_cannot_escape_on_legacy_restart() {
             v4_port: Some(replacement.local_addr().unwrap().port()),
             v6_port: None,
         },
+        CaptureSwitches::default(),
     )
     .unwrap()
     .activate()
@@ -553,6 +559,7 @@ fn netns_tcp_socket_conflicts_and_rollback() {
             Families::DUAL,
             TcpSocketUdp::Tun(tun()),
             TCP,
+            CaptureSwitches::default(),
         )
     };
     let clean = || {
@@ -675,10 +682,18 @@ fn netns_health_tracks_foreign_reservations_during_lan_reload() {
             ..sockets()
         }),
     ] {
-        let guard = prepare_tcp_socket(7891, None, false, Families::DUAL, udp, TCP)
-            .unwrap()
-            .activate()
-            .unwrap();
+        let guard = prepare_tcp_socket(
+            7891,
+            None,
+            false,
+            Families::DUAL,
+            udp,
+            TCP,
+            CaptureSwitches::default(),
+        )
+        .unwrap()
+        .activate()
+        .unwrap();
         let tun = matches!(udp, TcpSocketUdp::Tun(_));
         let mut lan = FastPathHook::install(tun.then_some(ingress.as_slice())).unwrap();
         lan.set_admissions(&plan, &ingress, true).unwrap();
@@ -776,6 +791,7 @@ fn netns_foreign_socket_and_policy_loss_fail_closed() {
         Families::V4,
         TcpSocketUdp::Socket(sockets()),
         tcp,
+        CaptureSwitches::default(),
     )
     .unwrap()
     .activate()
