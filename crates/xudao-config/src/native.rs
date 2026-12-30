@@ -3171,6 +3171,7 @@ target = "DIRECT"
 
     fn flow() -> xudao_rules::Flow<'static> {
         xudao_rules::Flow {
+            ingress: Default::default(),
             domain: None,
             dst_ip: None,
             dst_port: 443,

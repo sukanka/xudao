@@ -11,6 +11,7 @@ use xudao_rules::{
 
 fn flow() -> Flow<'static> {
     Flow {
+        ingress: Default::default(),
         domain: None,
         dst_ip: Some("192.0.2.1".parse().expect("ip")),
         dst_port: 443,

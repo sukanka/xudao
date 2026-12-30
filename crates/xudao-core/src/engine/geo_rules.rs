@@ -41,18 +41,20 @@ pub(super) fn take_rules(config: &mut Config) -> Result<(RuleEngine, SuspendedRu
 
 fn should_suspend(rule: &Rule, ip_pending: bool, site_pending: bool) -> Result<bool, CoreError> {
     match rule {
-        Rule::GeoIp { .. } if ip_pending => Ok(true),
+        Rule::GeoIp { .. } | Rule::SrcGeoIp { .. } if ip_pending => Ok(true),
         Rule::GeoSite { .. } if site_pending => Ok(true),
         Rule::IpAsn { .. } | Rule::SrcIpAsn { .. } => Err(CoreError::InvalidConfig(
             "IP-ASN rules were not expanded because a local ASN database is unavailable; \
              reload with ASN.mmdb or asn.mmdb"
                 .to_string(),
         )),
-        Rule::GeoIp { .. } | Rule::GeoSite { .. } => Err(CoreError::InvalidConfig(
-            "GEOIP/GEOSITE rules were not expanded because geo data is unavailable; \
+        Rule::GeoIp { .. } | Rule::SrcGeoIp { .. } | Rule::GeoSite { .. } => {
+            Err(CoreError::InvalidConfig(
+                "GEOIP/GEOSITE rules were not expanded because geo data is unavailable; \
              set general.geoip_path/general.geosite_path or XUDAO_GEOIP_PATH/XUDAO_GEOSITE_PATH"
-                .to_string(),
-        )),
+                    .to_string(),
+            ))
+        }
         Rule::And { rules, .. } | Rule::Or { rules, .. } | Rule::Not { rules, .. } => {
             // A deferred child suspends the entire expression, but every sibling
             // still needs validation against its own database.

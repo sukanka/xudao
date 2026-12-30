@@ -926,6 +926,7 @@ fn geosite_regex_fixture() {
         ("unmatched.example", "DIRECT"),
     ] {
         let flow = Flow {
+            ingress: Default::default(),
             domain: Some(host),
             dst_ip: None,
             dst_port: 443,

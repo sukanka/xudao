@@ -567,6 +567,9 @@ fn unexpand(rule: Rule, changed: [bool; 2]) -> Rule {
             no_resolve,
             target,
         },
+        Rule::SrcGeoIpSet { code, target, .. } if changed[Database::Ip.index()] => {
+            Rule::SrcGeoIp { code, target }
+        }
         Rule::GeoSiteSet { code, target, .. } if changed[Database::Site.index()] => {
             Rule::GeoSite { code, target }
         }

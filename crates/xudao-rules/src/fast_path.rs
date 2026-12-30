@@ -1161,6 +1161,7 @@ mod tests {
 
     fn flow(dst_ip: IpAddr) -> Flow<'static> {
         Flow {
+            ingress: Default::default(),
             domain: None,
             dst_ip: Some(dst_ip),
             dst_port: 443,

@@ -247,6 +247,7 @@ fn rule_flow<'a>(
 ) -> Flow<'a> {
     let process = meta.process.as_deref();
     Flow {
+        ingress: Default::default(),
         domain: domain.or_else(|| target.domain()),
         dst_ip: target.ip(),
         dst_port: target.port,
@@ -3198,6 +3199,7 @@ impl EngineState {
                 let dst_ip = host.trim_matches(['[', ']']).parse().ok();
                 self.rules
                     .route(&Flow {
+                        ingress: Default::default(),
                         domain: dst_ip.is_none().then_some(host),
                         dst_ip,
                         dst_port: port,
@@ -5689,6 +5691,7 @@ fn dns_rule_flow(host: &str, port: u16, network: Network) -> Flow<'_> {
     // re-enter the very DNS policy whose upstream we are selecting.
     let dst_ip = dns_upstream_ip(host);
     Flow {
+        ingress: Default::default(),
         domain: dst_ip.is_none().then_some(host),
         dst_ip,
         dst_port: port,
