@@ -40,7 +40,7 @@ use xudao_datapath::process::{ProcessProtocol, ProcessQuery, ProcessResolver};
 use xudao_datapath::tun::{self, DnsCapture, HybridOptions};
 use xudao_dns::{
     BoxedIo, DnsDatagramSession, DnsDialer, DnsError, DnsMode, DnsService, DomainMap,
-    ListenerOptions, Resolver, ResolverOptions, start_with_resolver,
+    FallbackFilterOptions, ListenerOptions, Resolver, ResolverOptions, start_with_resolver,
 };
 #[cfg(target_os = "linux")]
 use xudao_proxy::TcpAdmission;
@@ -53,7 +53,8 @@ use xudao_proxy::{
     TuicOutbound, UdpCounters, UdpFlow, UdpSession, WsOptions as ProxyWsOptions, udp,
 };
 use xudao_rules::{
-    DomainMatcher, Engine as RuleEngine, Flow, Network, Rule, compile_fast_path_with_endpoints,
+    DomainMatcher, Engine as RuleEngine, Flow, IpMatcher, Network, Rule,
+    compile_fast_path_with_endpoints,
 };
 
 #[cfg(target_os = "linux")]
@@ -5982,6 +5983,7 @@ fn build_resolver(
 ) -> Result<Resolver, CoreError> {
     let dns = &config.dns;
     let geosites = load_dns_geosites(config, rules)?;
+    let fallback_filter = build_dns_fallback_filter(dns, load_dns_fallback_geoip(config)?);
 
     let mut nameservers = dns_server_values(&dns.nameservers);
     let mut proxy_server_nameservers = dns_server_values(&dns.proxy_server_nameservers);
@@ -6014,6 +6016,7 @@ fn build_resolver(
         },
         nameservers,
         fallback,
+        fallback_filter,
         default_nameservers: dns_server_values(&dns.default_nameservers),
         proxy_server_nameservers,
         direct_nameservers: dns_server_values(&dns.direct_nameservers),
@@ -6100,6 +6103,41 @@ fn load_dns_geosites(
         "dns geosite entries are configured but geosite data is unavailable; they will be skipped"
     );
     Ok(HashMap::new())
+}
+
+/// Compile the `dns.fallback-filter` country once per resolver build. A
+/// missing database skips country matching instead of guessing a country.
+fn load_dns_fallback_geoip(config: &Config) -> Result<Option<Arc<IpMatcher>>, CoreError> {
+    let matcher = config
+        .dns_fallback_geoip_matcher()
+        .map_err(|error| match error {
+            ConfigError::Invalid(message) => CoreError::InvalidConfig(message),
+            error => error.into(),
+        })?;
+    if matcher.is_none()
+        && let Some(filter) = config.dns.fallback_filter.as_ref()
+        && filter.geoip
+    {
+        tracing::warn!(
+            code = %filter.geoip_code,
+            "dns.fallback-filter.geoip is configured but no readable GeoIP data supplies this country; country matching is skipped"
+        );
+    }
+    Ok(matcher)
+}
+
+fn build_dns_fallback_filter(
+    dns: &DnsConfig,
+    geoip: Option<Arc<IpMatcher>>,
+) -> Option<FallbackFilterOptions> {
+    dns.fallback_filter
+        .as_ref()
+        .map(|filter| FallbackFilterOptions {
+            domain: filter.domain.clone(),
+            geosite: filter.geosite.clone(),
+            ipcidr: filter.ipcidr.clone(),
+            geoip,
+        })
 }
 
 fn build_dns_policy(dns: &DnsConfig) -> Vec<(String, Vec<String>)> {

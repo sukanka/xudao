@@ -321,6 +321,32 @@ impl Config {
                 .transpose()
         })
     }
+
+    /// Compile the `dns.fallback-filter` GeoIP country into one matcher.
+    ///
+    /// `None` means country matching is not requested, or no readable
+    /// `GeoIP.dat` supplies that country; the caller warns and the resolver
+    /// keeps the primary answer instead of guessing the country.
+    pub fn dns_fallback_geoip_matcher(&self) -> Result<Option<Arc<IpMatcher>>, ConfigError> {
+        let Some(filter) = self
+            .dns
+            .fallback_filter
+            .as_ref()
+            .filter(|filter| filter.geoip)
+        else {
+            return Ok(None);
+        };
+        let code = filter.geoip_code.to_ascii_uppercase();
+        let Some(path) = discover_geoip_path(self.geoip_path.as_deref(), None) else {
+            return Ok(None);
+        };
+        let codes = BTreeSet::from([code.clone()]);
+        let mut entries = load_geoip(&path, &codes)?;
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        compile_geoip(&mut entries, &code).map(Some)
+    }
 }
 
 impl DnsConfig {
@@ -332,6 +358,11 @@ impl DnsConfig {
             .map(str::trim)
             .filter(|code| !code.is_empty())
             .map(str::to_ascii_lowercase)
+            .chain(
+                self.fallback_filter
+                    .iter()
+                    .flat_map(|filter| filter.geosite.iter().cloned()),
+            )
             .collect()
     }
 }
