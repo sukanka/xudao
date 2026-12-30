@@ -1361,9 +1361,13 @@ impl Rule {
                 flow.src_ip
                     .is_some_and(|address| matcher.contains(unmap_ip(address))),
             ),
-            Self::GeoIpSet { matcher, .. } => {
-                Eval::Decided(flow.dst_ip.is_some_and(|address| matcher.contains(address)))
-            }
+            Self::GeoIpSet {
+                matcher,
+                no_resolve,
+                ..
+            } => ip_predicate(flow, context, *no_resolve, false, |address| {
+                matcher.contains(address)
+            }),
             Self::RuleSet {
                 matcher: RuleSetMatcher::Ip(matcher),
                 behavior,
@@ -2095,6 +2099,7 @@ pub struct Engine {
 fn rule_needs_lazy_ip(rule: &Rule) -> bool {
     match rule {
         Rule::IpCidr { no_resolve, .. }
+        | Rule::GeoIpSet { no_resolve, .. }
         | Rule::IpAsn { no_resolve, .. }
         | Rule::IpAsnSet { no_resolve, .. } => !*no_resolve,
         Rule::RuleSet {
