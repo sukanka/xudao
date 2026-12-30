@@ -404,6 +404,9 @@ async fn run(path: PathBuf, directory: Option<PathBuf>) -> anyhow::Result<()> {
     for (name, address) in server.addresses() {
         tracing::info!(inbound = %name, %address, "listening");
     }
+    engine
+        .install_dashboard(path.clone(), base.clone(), api_config.clone())
+        .context("failed to install dashboard controller")?;
     let api = if let Some(config) = api_config.clone() {
         let api = xudao_api::start(Arc::clone(&engine), config)
             .await
