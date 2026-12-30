@@ -147,6 +147,8 @@ pub struct ResolverOptions {
     pub direct_nameservers: Vec<String>,
     /// Apply `nameserver-policy` to direct-name resolution as well.
     pub direct_nameserver_follow_policy: bool,
+    /// Prefer HTTP/3 for `https://` DoH upstreams and fall back to HTTP/1.1.
+    pub prefer_h3: bool,
     /// Query AAAA records when resolving hostnames.
     pub ipv6: bool,
     /// Ordered `nameserver-policy` rules; the first matching rule wins.
@@ -216,6 +218,7 @@ impl Default for ResolverOptions {
             proxy_server_nameservers: Vec::new(),
             direct_nameservers: Vec::new(),
             direct_nameserver_follow_policy: false,
+            prefer_h3: false,
             ipv6: true,
             nameserver_policy: Vec::new(),
             geosites: HashMap::new(),
@@ -361,6 +364,8 @@ pub struct Resolver {
     proxy_resolution_sets: Vec<Arc<NameserverSet>>,
     direct: Option<Arc<NameserverSet>>,
     direct_follow_policy: bool,
+    /// Prefer HTTP/3 for `https://` DoH upstreams.
+    prefer_h3: bool,
     ipv6: bool,
     policy: PolicySet,
     fake: Option<FakeIpState>,
@@ -523,6 +528,7 @@ impl Resolver {
             proxy_resolution_sets,
             direct,
             direct_follow_policy: options.direct_nameserver_follow_policy,
+            prefer_h3: options.prefer_h3,
             ipv6: options.ipv6,
             policy,
             fake,
@@ -1432,7 +1438,7 @@ impl Resolver {
                 *host = host.trim_matches(['[', ']']).to_owned();
             }
             let (host, port, udp) = kind
-                .endpoint()
+                .endpoint(self.prefer_h3)
                 .ok_or(DnsError::Policy("unexpanded system resolver"))?;
             let dialer = self.dialer.as_deref().ok_or_else(|| {
                 DnsError::Unsupported("DNS route selection requires a dialer".into())
@@ -1741,9 +1747,19 @@ impl Resolver {
                 path,
                 h3,
             } => {
-                // An explicit `#h3=true` commits the upstream to HTTP/3.
+                // An explicit hint or h3:// URL commits the upstream to
+                // HTTP/3. The global preference only tries HTTP/3 first and
+                // keeps the ordinary HTTPS transport as the fallback.
                 if *h3 {
                     return self.query_doh3(host, *port, path, route, request).await;
+                }
+                if self.prefer_h3 {
+                    match self.query_doh3(host, *port, path, route, request).await {
+                        Ok(response) => return Ok(response),
+                        Err(error) if !may_fall_back_from_h3(&error) => return Err(error),
+                        // A transport failure falls through to HTTP/1.1.
+                        Err(_) => {}
+                    }
                 }
                 let stream = self
                     .connect_host(host, *port, nameserver.proxy.as_deref(), nameserver)
@@ -2858,6 +2874,13 @@ fn lookup_alias(original: &str, host: &str) -> Result<Option<Name>, DnsError> {
         .then(|| Name::from_str_relaxed(original))
         .transpose()
         .map_err(|error| DnsError::Invalid(format!("invalid hosts alias: {error}")))
+}
+
+/// Whether a failed preferred H3 attempt may retry the same upstream over
+/// HTTP/1.1. Socket policy failures and pinned-route violations must not be
+/// retried over another transport.
+fn may_fall_back_from_h3(error: &DnsError) -> bool {
+    !error.is_socket_policy_error() && !matches!(error, DnsError::Policy(_))
 }
 
 fn remember_dns_error(last: &mut Option<DnsError>, error: DnsError) {

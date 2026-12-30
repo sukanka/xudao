@@ -49,11 +49,13 @@ pub enum NameserverKind {
 
 impl NameserverKind {
     /// Endpoint for outbound selection, before any hostname bootstrap.
-    pub(crate) fn endpoint(&self) -> Option<(Cow<'_, str>, u16, bool)> {
-        // An explicit DoH3 hint needs a UDP-capable outbound, like DoQ.
+    ///
+    /// `prefer_h3` marks an ordinary DoH upstream as HTTP/3-first, so route
+    /// selection must consider it a UDP flow just like an explicit hint.
+    pub(crate) fn endpoint(&self, prefer_h3: bool) -> Option<(Cow<'_, str>, u16, bool)> {
         let udp = match self {
             Self::Udp(_) | Self::UdpHost { .. } | Self::Quic { .. } => true,
-            Self::Https { h3, .. } => *h3,
+            Self::Https { h3, .. } => *h3 || prefer_h3,
             _ => false,
         };
         match self {
