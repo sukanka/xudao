@@ -34,15 +34,15 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
 use xudao_config::{
-    ApiConfig, Config, ExternalControllerCors, GroupKind, Mode, Outbound, ProviderSource,
-    ProxyGroup, ProxyProvider, ProxyProviderKind, RuleProvider,
+    ApiConfig, Config, ExternalControllerCors, FindProcessMode, GroupKind, Mode, Outbound,
+    ProviderSource, ProxyGroup, ProxyProvider, ProxyProviderKind, RuleProvider, TunConfig,
 };
 use xudao_core::health::{
     DEFAULT_HEALTH_TIMEOUT_MS, DEFAULT_HEALTH_URL, MAX_CONCURRENT_HEALTH_PROBES,
     MAX_HEALTH_TIMEOUT_MS,
 };
 use xudao_core::tracker::format_rfc3339;
-use xudao_core::{Engine, ProxyView};
+use xudao_core::{DashboardError, Engine, ProxyView, RuntimeSettings};
 
 static ACCESS_CONTROL_REQUEST_PRIVATE_NETWORK: HeaderName =
     HeaderName::from_static("access-control-request-private-network");
@@ -100,7 +100,11 @@ pub async fn start(engine: Arc<Engine>, config: ApiConfig) -> Result<ApiServer, 
         .delete(update_group_selection);
     let app = Router::new()
         .route("/version", get(version))
-        .route("/configs", get(configs).patch(update_configs))
+        .route(
+            "/configs",
+            get(configs).put(reload_configs).patch(update_configs),
+        )
+        .route("/configs/geo", post(update_geo))
         .route("/dns/query", get(dns::query))
         .route("/cache/dns/flush", post(dns::flush))
         .route("/cache/fakeip/flush", post(flush_fake_ip))
@@ -533,7 +537,11 @@ async fn configs(
         }
     }
 
-    Ok(Json(json!({
+    let runtime = state
+        .engine
+        .dashboard()
+        .map(|dashboard| dashboard.runtime_status());
+    let mut value = json!({
         "mode": state.engine.mode().as_str(),
         "log-level": config.log_level.as_filter(),
         "mixed-port": mixed_port,
@@ -549,12 +557,261 @@ async fn configs(
         "interface-name": config.interface_name.clone().unwrap_or_default(),
         "routing-mark": config.routing_mark.unwrap_or(0),
         "sniffing": config.sniffer.enable,
-    })))
+    });
+    let Some(fields) = value.as_object_mut() else {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    fields.insert(
+        "tun".to_string(),
+        tun_json(config.tun.as_ref(), runtime.as_ref()),
+    );
+    // Only a live daemon can prove whether a transparent listener is bound.
+    // Report 0 for disabled capture; omit the fields when there is no evidence.
+    if let Some(runtime) = &runtime {
+        if let Some(port) = runtime.redir_port {
+            fields.insert("redir-port".to_string(), json!(port));
+        }
+        if let Some(port) = runtime.tproxy_port {
+            fields.insert("tproxy-port".to_string(), json!(port));
+        }
+    }
+    Ok(Json(value))
+}
+
+/// Report configured TUN intent separately from runtime evidence. A socket-only
+/// capture has no TUN device even when the configuration requests one.
+fn tun_json(
+    tun: Option<&TunConfig>,
+    runtime: Option<&xudao_core::DashboardRuntimeStatus>,
+) -> Value {
+    let defaults = TunConfig::default();
+    let tun = tun.unwrap_or(&defaults);
+    let route_exclude = tun
+        .route_exclude_address
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    json!({
+        "enable": tun.enable,
+        "device": tun.device.clone().unwrap_or_default(),
+        "stack": tun.stack.clone().unwrap_or_default(),
+        "auto-route": tun.auto_route,
+        "auto-redirect": tun.auto_redirect,
+        "auto-detect-interface": tun.auto_detect_interface,
+        "strict-route": tun.strict_route,
+        "dns-hijack": tun.dns_hijack.clone(),
+        "mtu": tun.mtu,
+        "route-exclude-address": route_exclude,
+        "active": runtime.and_then(|runtime| runtime.tun_active),
+        "active-device": runtime.and_then(|runtime| runtime.tun_device.clone()),
+    })
+}
+
+#[derive(Deserialize)]
+struct ReloadConfigs {
+    path: Option<String>,
+    payload: Option<String>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+/// Force a reload without validating topology. xudao never applies topology
+/// changes in process, so accepting `force` would only hide the refusal.
+fn force_requested(uri: &Uri) -> bool {
+    uri.query().is_some_and(|query| {
+        query.split('&').any(|part| {
+            let (key, value) = part.split_once('=').unwrap_or((part, ""));
+            key.eq_ignore_ascii_case("force")
+                && !matches!(value.to_ascii_lowercase().as_str(), "" | "0" | "false")
+        })
+    })
+}
+
+fn control_unavailable() -> mutation::Error {
+    mutation::error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "E_API_CONTROL_UNAVAILABLE",
+        "Runtime controller is unavailable",
+    )
+}
+
+fn invalid_setting(message: &'static str) -> mutation::Error {
+    mutation::error(StatusCode::BAD_REQUEST, "E_API_INVALID_SETTING", message)
+}
+
+fn restart_required(setting: &str) -> mutation::Error {
+    mutation::error(
+        StatusCode::CONFLICT,
+        "E_API_RESTART_REQUIRED",
+        &format!("{setting} changes require a process restart"),
+    )
+}
+
+fn setting_unsupported(setting: &str) -> mutation::Error {
+    mutation::error(
+        StatusCode::CONFLICT,
+        "E_API_SETTING_UNSUPPORTED",
+        &format!(
+            "{setting} is not applied by the runtime API; change it in the configuration file"
+        ),
+    )
+}
+
+fn dashboard_error(error: DashboardError) -> mutation::Error {
+    match error {
+        DashboardError::Unavailable => control_unavailable(),
+        DashboardError::Busy => mutation::error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "E_API_MUTATION_BUSY",
+            "Too many concurrent dashboard updates",
+        ),
+        DashboardError::GenerationChanged => mutation::error(
+            StatusCode::CONFLICT,
+            "E_API_GENERATION_CHANGED",
+            "The active configuration changed; retry the request",
+        ),
+        DashboardError::RestartRequired(name) => restart_required(name),
+        DashboardError::ReloadInvalid => mutation::error(
+            StatusCode::BAD_REQUEST,
+            "E_API_RELOAD_INVALID",
+            "Reloaded configuration is invalid",
+        ),
+        DashboardError::ReloadFailed => mutation::error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "E_API_RELOAD_FAILED",
+            "Could not apply the reloaded configuration",
+        ),
+        DashboardError::InvalidSettings => invalid_setting("The requested settings are invalid"),
+        DashboardError::SettingsFailed => mutation::error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "E_API_SETTINGS_FAILED",
+            "Could not apply the requested settings",
+        ),
+        DashboardError::ModeConflict => mutation::error(
+            StatusCode::CONFLICT,
+            "E_API_MODE_CONFLICT",
+            "The requested mode is incompatible with required eBPF",
+        ),
+        DashboardError::GeoUnsupported => mutation::error(
+            StatusCode::CONFLICT,
+            "E_API_GEO_UNSUPPORTED",
+            "Managed geo updates are not configured",
+        ),
+        DashboardError::GeoDisabled => mutation::error(
+            StatusCode::CONFLICT,
+            "E_API_GEO_DISABLED",
+            "Managed geo auto-update is not enabled",
+        ),
+        DashboardError::GeoDownload(_) => mutation::error(
+            StatusCode::BAD_GATEWAY,
+            "E_API_GEO_DOWNLOAD",
+            "Geo database download failed",
+        ),
+        DashboardError::GeoFailed => mutation::error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "E_API_GEO_FAILED",
+            "Geo database update failed",
+        ),
+    }
+}
+
+/// Reload the installed configuration file. Client-supplied paths must name the
+/// exact active profile, and inline payloads are rejected because they could
+/// reference private files or weaken access controls.
+async fn reload_configs(
+    State(state): State<Arc<ApiState>>,
+    request: Request,
+) -> Result<StatusCode, mutation::Error> {
+    mutation::authorize(&state, request.headers())?;
+    if force_requested(request.uri()) {
+        return Err(mutation::error(
+            StatusCode::BAD_REQUEST,
+            "E_API_FORCE_UNSUPPORTED",
+            "force is not supported; topology changes require a process restart",
+        ));
+    }
+    let ReloadConfigs {
+        path,
+        payload,
+        extra,
+    } = mutation::json(request).await?;
+    if !extra.is_empty() {
+        return Err(mutation::error(
+            StatusCode::BAD_REQUEST,
+            "E_API_INVALID_JSON",
+            "Expected only path and payload",
+        ));
+    }
+    if payload
+        .as_deref()
+        .is_some_and(|payload| !payload.is_empty())
+    {
+        return Err(mutation::error(
+            StatusCode::BAD_REQUEST,
+            "E_API_PAYLOAD_UNSUPPORTED",
+            "Configuration payloads are not supported",
+        ));
+    }
+    let dashboard = state.engine.dashboard().ok_or_else(control_unavailable)?;
+    if let Some(path) = path.as_deref().filter(|path| !path.is_empty())
+        && std::path::Path::new(path) != dashboard.profile_path()
+    {
+        return Err(mutation::error(
+            StatusCode::BAD_REQUEST,
+            "E_API_UNSAFE_PATH",
+            "Only the active configuration path can be reloaded",
+        ));
+    }
+    let _slot = mutation::slot(&state)?;
+    dashboard.reload().await.map_err(dashboard_error)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
 struct UpdateConfigs {
     mode: Option<String>,
+    #[serde(rename = "log-level")]
+    log_level: Option<String>,
+    #[serde(rename = "allow-lan")]
+    allow_lan: Option<bool>,
+    #[serde(rename = "bind-address")]
+    bind_address: Option<String>,
+    ipv6: Option<bool>,
+    sniffing: Option<bool>,
+    #[serde(rename = "tcp-concurrent")]
+    tcp_concurrent: Option<bool>,
+    #[serde(rename = "unified-delay")]
+    unified_delay: Option<bool>,
+    #[serde(rename = "find-process-mode")]
+    find_process_mode: Option<String>,
+    #[serde(rename = "interface-name")]
+    interface_name: Option<String>,
+    #[serde(rename = "routing-mark")]
+    routing_mark: Option<u32>,
+    port: Option<u16>,
+    #[serde(rename = "socks-port")]
+    socks_port: Option<u16>,
+    #[serde(rename = "mixed-port")]
+    mixed_port: Option<u16>,
+    #[serde(rename = "redir-port")]
+    redir_port: Option<u16>,
+    #[serde(rename = "tproxy-port")]
+    tproxy_port: Option<u16>,
+    tun: Option<Value>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+fn runtime_interface_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    // An empty value clears the pin; a nonempty one must already be canonical.
+    trimmed.is_empty()
+        || (trimmed == name
+            && name.len() <= 15
+            && !matches!(name, "." | "..")
+            && !name
+                .bytes()
+                .any(|byte| matches!(byte, 0 | b'/' | b':' | b' ' | b'\t'..=b'\r')))
 }
 
 async fn update_configs(
@@ -562,20 +819,116 @@ async fn update_configs(
     request: Request,
 ) -> Result<StatusCode, mutation::Error> {
     mutation::authorize(&state, request.headers())?;
-    let UpdateConfigs { mode } = mutation::json(request).await?;
-    let mode = mode.as_deref().and_then(Mode::parse).ok_or_else(|| {
-        mutation::error(
+    let update = mutation::json::<UpdateConfigs>(request).await?;
+    if !update.extra.is_empty() {
+        return Err(invalid_setting("Unknown configuration field"));
+    }
+    let mode = match update.mode.as_deref() {
+        Some(value) => Some(Mode::parse(value).ok_or_else(|| {
+            mutation::error(
+                StatusCode::BAD_REQUEST,
+                "E_API_INVALID_MODE",
+                "Mode must be rule, global or direct",
+            )
+        })?),
+        None => None,
+    };
+    let find_process_mode =
+        match update.find_process_mode.as_deref() {
+            Some(value) => Some(FindProcessMode::parse(value).ok_or_else(|| {
+                invalid_setting("find-process-mode must be strict, always or off")
+            })?),
+            None => None,
+        };
+    if let Some(name) = update.interface_name.as_deref()
+        && !runtime_interface_name(name)
+    {
+        return Err(invalid_setting(
+            "interface-name must be a valid Linux interface name of 1 to 15 bytes",
+        ));
+    }
+
+    // Validate every requested field before publishing anything. Settings that
+    // cannot take effect are refused instead of returning a misleading 204.
+    if update.tun.is_some() {
+        return Err(restart_required("TUN"));
+    }
+    if update.port.is_some()
+        || update.socks_port.is_some()
+        || update.mixed_port.is_some()
+        || update.redir_port.is_some()
+        || update.tproxy_port.is_some()
+    {
+        return Err(restart_required("Inbound listener"));
+    }
+    if update.log_level.is_some() {
+        return Err(restart_required("log level"));
+    }
+    if update.allow_lan.is_some() {
+        return Err(setting_unsupported("allow-lan"));
+    }
+    if update.bind_address.is_some() {
+        return Err(setting_unsupported("bind-address"));
+    }
+    if update.ipv6.is_some() {
+        return Err(setting_unsupported("ipv6"));
+    }
+    if update.routing_mark.is_some() {
+        return Err(setting_unsupported("routing-mark"));
+    }
+
+    let settings = RuntimeSettings {
+        mode,
+        sniffing: update.sniffing,
+        tcp_concurrent: update.tcp_concurrent,
+        unified_delay: update.unified_delay,
+        find_process_mode,
+        interface_name: update.interface_name,
+    };
+    if settings.is_empty() {
+        return Err(mutation::error(
             StatusCode::BAD_REQUEST,
             "E_API_INVALID_MODE",
             "Mode must be rule, global or direct",
-        )
-    })?;
-    mutation::run(state, move |engine| {
-        engine.set_mode(mode).map_err(|message| {
-            mutation::error(StatusCode::CONFLICT, "E_API_MODE_CONFLICT", &message)
+        ));
+    }
+    // A mode-only update keeps the existing engine fallback, which also works
+    // when no listening server has been started.
+    if !settings.rebuilds_snapshot() {
+        let mode = settings.mode.ok_or_else(|| {
+            mutation::error(
+                StatusCode::BAD_REQUEST,
+                "E_API_INVALID_MODE",
+                "Mode must be rule, global or direct",
+            )
+        })?;
+        return mutation::run(state, move |engine| {
+            engine.set_mode(mode).map_err(|message| {
+                mutation::error(StatusCode::CONFLICT, "E_API_MODE_CONFLICT", &message)
+            })
         })
-    })
-    .await?;
+        .await
+        .map(|()| StatusCode::NO_CONTENT);
+    }
+    let dashboard = state.engine.dashboard().ok_or_else(control_unavailable)?;
+    let _slot = mutation::slot(&state)?;
+    dashboard
+        .apply_settings(settings)
+        .await
+        .map_err(dashboard_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Apply a managed geo refresh through the same serialized transaction as the
+/// scheduled updater. Unsupported sources and failed downloads are errors.
+async fn update_geo(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+) -> Result<StatusCode, mutation::Error> {
+    mutation::authorize(&state, &headers)?;
+    let dashboard = state.engine.dashboard().ok_or_else(control_unavailable)?;
+    let _slot = mutation::slot(&state)?;
+    dashboard.refresh_geo().await.map_err(dashboard_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
