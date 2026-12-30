@@ -1428,6 +1428,10 @@ fn rule_uses_process_metadata(rule: &xudao_rules::Rule) -> bool {
     match rule {
         xudao_rules::Rule::ProcessName { .. }
         | xudao_rules::Rule::ProcessPath { .. }
+        | xudao_rules::Rule::ProcessNameWildcard { .. }
+        | xudao_rules::Rule::ProcessPathWildcard { .. }
+        | xudao_rules::Rule::ProcessNameRegex { .. }
+        | xudao_rules::Rule::ProcessPathRegex { .. }
         | xudao_rules::Rule::Uid { .. } => true,
         xudao_rules::Rule::And { rules, .. }
         | xudao_rules::Rule::Or { rules, .. }

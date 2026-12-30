@@ -9,6 +9,8 @@ use thiserror::Error;
 
 #[cfg(target_os = "linux")]
 pub(super) mod domain;
+mod ingress;
+pub use ingress::{InboundUsers, IngressFacts};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Network {
@@ -43,6 +45,112 @@ const MAX_PROVIDER_HOST_LABELS: usize = 128;
 const MAX_PROVIDER_TRIE_NODES: usize = 262_144;
 const MAX_PROVIDER_TRIE_PATTERNS: usize = 131_072;
 const MAX_PROVIDER_MATCH_VISITS: u32 = 16_384;
+const MAX_RANGE_SEGMENTS: usize = 28;
+const MAX_PROCESS_PATTERN_BYTES: usize = 512;
+const MAX_PROCESS_VALUE_BYTES: usize = 4096;
+const MAX_PROCESS_REGEX_BYTES: usize = 1024;
+const MAX_PROCESS_REGEX_COMPILED_BYTES: usize = 256 * 1024;
+
+/// Bounded inclusive integer ranges using mihomo's range syntax.
+///
+/// `-` spans an inclusive range and `/` or `,` separates entries. The original
+/// text is retained for `/rules` payloads. Matching scans at most
+/// [`MAX_RANGE_SEGMENTS`] entries and never allocates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntRanges<T> {
+    text: Box<str>,
+    segments: Box<[(T, T)]>,
+}
+
+impl<T: Copy + Ord> IntRanges<T> {
+    fn parse(
+        text: &str,
+        parse_value: impl Fn(&str) -> Option<T>,
+        error: impl Fn(&str) -> RuleParseError,
+    ) -> Result<Self, RuleParseError> {
+        let text = text.trim();
+        let mut segments = Vec::new();
+        for entry in text.split(['/', ',']) {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            if segments.len() >= MAX_RANGE_SEGMENTS {
+                return Err(error(text));
+            }
+            let mut bounds = entry.split('-');
+            let (start, end) = match (bounds.next(), bounds.next(), bounds.next()) {
+                (Some(start), None, None) => (start, start),
+                (Some(start), Some(end), None) => (start, end),
+                _ => return Err(error(text)),
+            };
+            let (Some(start), Some(end)) = (parse_value(start.trim()), parse_value(end.trim()))
+            else {
+                return Err(error(text));
+            };
+            segments.push(if start <= end {
+                (start, end)
+            } else {
+                (end, start)
+            });
+        }
+        if segments.is_empty() {
+            return Err(error(text));
+        }
+        Ok(Self {
+            text: text.into(),
+            segments: segments.into_boxed_slice(),
+        })
+    }
+
+    /// Original range text, used for the configured-rule payload.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn contains(&self, value: T) -> bool {
+        self.segments
+            .iter()
+            .any(|(start, end)| *start <= value && value <= *end)
+    }
+
+    /// The single value when the range set contains exactly one value.
+    pub fn single(&self) -> Option<T> {
+        match self.segments.as_ref() {
+            [(start, end)] if start == end => Some(*start),
+            _ => None,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.segments.is_empty()
+    }
+}
+
+impl IntRanges<u16> {
+    /// Parse port ranges. Port zero keeps the existing positive-port rule.
+    pub fn ports(text: &str) -> Result<Self, RuleParseError> {
+        let ranges = Self::parse(
+            text,
+            |value| value.parse::<u16>().ok(),
+            |text| RuleParseError::InvalidPort(text.to_string()),
+        )?;
+        if ranges.segments.iter().any(|(start, _)| *start == 0) {
+            return Err(RuleParseError::InvalidPort(ranges.text.to_string()));
+        }
+        Ok(ranges)
+    }
+}
+
+impl IntRanges<u32> {
+    pub fn uids(text: &str) -> Result<Self, RuleParseError> {
+        Self::parse(
+            text,
+            |value| value.parse::<u32>().ok(),
+            |text| RuleParseError::Invalid(format!("invalid UID: {text}")),
+        )
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum DomainRegexError {
@@ -201,6 +309,127 @@ fn wildcard_match(pattern: &[u8], text: &[u8]) -> bool {
         pattern_index += 1;
     }
     pattern_index == pattern.len()
+}
+
+/// Compiled mihomo `PROCESS-NAME-WILDCARD`/`PROCESS-PATH-WILDCARD` pattern.
+///
+/// The pattern is lowercased at configuration load and matching folds ASCII
+/// case without allocating. `*` matches zero or more bytes and `?` exactly one
+/// byte, following mihomo's wildcard component.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessWildcard {
+    pattern: Box<str>,
+}
+
+impl ProcessWildcard {
+    fn new(pattern: &str, kind: &str) -> Result<Self, RuleParseError> {
+        if pattern.is_empty() {
+            return Err(RuleParseError::Invalid(format!("{kind} pattern is empty")));
+        }
+        if pattern.len() > MAX_PROCESS_PATTERN_BYTES {
+            return Err(RuleParseError::Invalid(format!(
+                "{kind} pattern exceeds {MAX_PROCESS_PATTERN_BYTES} bytes"
+            )));
+        }
+        Ok(Self {
+            pattern: pattern.to_ascii_lowercase().into_boxed_str(),
+        })
+    }
+
+    pub fn pattern(&self) -> &str {
+        &self.pattern
+    }
+
+    pub fn matches(&self, value: &str) -> bool {
+        if value.len() > MAX_PROCESS_VALUE_BYTES {
+            return false;
+        }
+        wildcard_match_ignore_ascii_case(self.pattern.as_bytes(), value.as_bytes())
+    }
+}
+
+/// Case-folded wildcard match. The pattern is already lowercase.
+fn wildcard_match_ignore_ascii_case(pattern: &[u8], text: &[u8]) -> bool {
+    let mut pattern_index = 0usize;
+    let mut text_index = 0usize;
+    let mut star: Option<usize> = None;
+    let mut star_text = 0usize;
+    while text_index < text.len() {
+        let matched = match pattern.get(pattern_index) {
+            Some(b'*') => {
+                star = Some(pattern_index);
+                star_text = text_index;
+                pattern_index += 1;
+                continue;
+            }
+            Some(b'?') => true,
+            Some(byte) => *byte == text[text_index].to_ascii_lowercase(),
+            None => false,
+        };
+        if matched {
+            pattern_index += 1;
+            text_index += 1;
+        } else if let Some(star_index) = star {
+            pattern_index = star_index + 1;
+            star_text += 1;
+            text_index = star_text;
+        } else {
+            return false;
+        }
+    }
+    while pattern.get(pattern_index) == Some(&b'*') {
+        pattern_index += 1;
+    }
+    pattern_index == pattern.len()
+}
+
+/// Compiled mihomo `PROCESS-NAME-REGEX`/`PROCESS-PATH-REGEX` pattern.
+///
+/// mihomo compiles these expressions case-insensitively. The bounded Rust
+/// regex engine replaces the reference's backtracking engine; unsupported
+/// syntax fails configuration load instead of matching differently later.
+#[derive(Debug, Clone)]
+pub struct ProcessRegex {
+    pattern: Box<str>,
+    regex: regex::Regex,
+}
+
+impl PartialEq for ProcessRegex {
+    fn eq(&self, other: &Self) -> bool {
+        self.pattern == other.pattern
+    }
+}
+
+impl Eq for ProcessRegex {}
+
+impl ProcessRegex {
+    fn new(pattern: &str, kind: &str) -> Result<Self, RuleParseError> {
+        if pattern.is_empty() {
+            return Err(RuleParseError::Invalid(format!("{kind} pattern is empty")));
+        }
+        if pattern.len() > MAX_PROCESS_REGEX_BYTES {
+            return Err(RuleParseError::InvalidRegex(format!(
+                "{kind} pattern exceeds {MAX_PROCESS_REGEX_BYTES} bytes"
+            )));
+        }
+        let regex = regex::RegexBuilder::new(pattern)
+            .case_insensitive(true)
+            .size_limit(MAX_PROCESS_REGEX_COMPILED_BYTES)
+            .build()
+            .map_err(|error| RuleParseError::InvalidRegex(format!("{kind}: {error}")))?;
+        Ok(Self {
+            pattern: pattern.into(),
+            regex,
+        })
+    }
+
+    pub fn pattern(&self) -> &str {
+        &self.pattern
+    }
+
+    pub fn matches(&self, value: &str) -> bool {
+        value.len() <= MAX_PROCESS_VALUE_BYTES && self.regex.is_match(value)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -820,6 +1049,8 @@ pub enum RuleSetBehavior {
 pub enum RuleSetMatcher {
     Domain(Arc<DomainMatcher>),
     Ip(Arc<IpMatcher>),
+    /// A source-only set must never enter destination fast-path compilation.
+    SrcIp(Arc<IpMatcher>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -861,20 +1092,49 @@ pub enum Rule {
         value: IpNet,
         target: String,
     },
+    IpSuffix {
+        address: IpAddr,
+        bits: u8,
+        value: String,
+        no_resolve: bool,
+        target: String,
+    },
+    SrcIpSuffix {
+        address: IpAddr,
+        bits: u8,
+        value: String,
+        target: String,
+    },
     DstPort {
-        value: u16,
+        value: IntRanges<u16>,
         target: String,
     },
     SrcPort {
-        value: u16,
+        value: IntRanges<u16>,
         target: String,
     },
     InPort {
-        value: u16,
+        value: IntRanges<u16>,
         target: String,
     },
     InName {
         value: String,
+        target: String,
+    },
+    InType {
+        value: String,
+        target: String,
+    },
+    InUser {
+        value: InboundUsers,
+        target: String,
+    },
+    Dscp {
+        value: IntRanges<u8>,
+        target: String,
+    },
+    SrcMac {
+        value: [u8; 6],
         target: String,
     },
     Network {
@@ -890,6 +1150,15 @@ pub enum Rule {
         code: String,
         matcher: Arc<IpMatcher>,
         no_resolve: bool,
+        target: String,
+    },
+    SrcGeoIp {
+        code: String,
+        target: String,
+    },
+    SrcGeoIpSet {
+        code: String,
+        matcher: Arc<IpMatcher>,
         target: String,
     },
     IpAsn {
@@ -929,8 +1198,28 @@ pub enum Rule {
         value: String,
         target: String,
     },
+    ProcessNameWildcard {
+        value: String,
+        matcher: ProcessWildcard,
+        target: String,
+    },
+    ProcessPathWildcard {
+        value: String,
+        matcher: ProcessWildcard,
+        target: String,
+    },
+    ProcessNameRegex {
+        value: String,
+        matcher: Arc<ProcessRegex>,
+        target: String,
+    },
+    ProcessPathRegex {
+        value: String,
+        matcher: Arc<ProcessRegex>,
+        target: String,
+    },
     Uid {
-        value: u32,
+        value: IntRanges<u32>,
         target: String,
     },
     And {
@@ -961,13 +1250,21 @@ impl Rule {
             | Self::IpCidr { target, .. }
             | Self::RuleSet { target, .. }
             | Self::SrcIpCidr { target, .. }
+            | Self::IpSuffix { target, .. }
+            | Self::SrcIpSuffix { target, .. }
             | Self::DstPort { target, .. }
             | Self::SrcPort { target, .. }
             | Self::InPort { target, .. }
             | Self::InName { target, .. }
+            | Self::InType { target, .. }
+            | Self::InUser { target, .. }
+            | Self::Dscp { target, .. }
+            | Self::SrcMac { target, .. }
             | Self::Network { target, .. }
             | Self::GeoIp { target, .. }
             | Self::GeoIpSet { target, .. }
+            | Self::SrcGeoIp { target, .. }
+            | Self::SrcGeoIpSet { target, .. }
             | Self::IpAsn { target, .. }
             | Self::IpAsnSet { target, .. }
             | Self::SrcIpAsn { target, .. }
@@ -976,6 +1273,10 @@ impl Rule {
             | Self::GeoSiteSet { target, .. }
             | Self::ProcessName { target, .. }
             | Self::ProcessPath { target, .. }
+            | Self::ProcessNameWildcard { target, .. }
+            | Self::ProcessPathWildcard { target, .. }
+            | Self::ProcessNameRegex { target, .. }
+            | Self::ProcessPathRegex { target, .. }
             | Self::Uid { target, .. }
             | Self::And { target, .. }
             | Self::Or { target, .. }
@@ -994,17 +1295,28 @@ impl Rule {
             Self::IpCidr { .. } => "IPCIDR",
             Self::RuleSet { .. } => "RuleSet",
             Self::SrcIpCidr { .. } => "SrcIPCIDR",
+            Self::IpSuffix { .. } => "IPSuffix",
+            Self::SrcIpSuffix { .. } => "SrcIPSuffix",
             Self::DstPort { .. } => "DstPort",
             Self::SrcPort { .. } => "SrcPort",
             Self::InPort { .. } => "InPort",
             Self::InName { .. } => "InName",
+            Self::InType { .. } => "InType",
+            Self::InUser { .. } => "InUser",
+            Self::Dscp { .. } => "DSCP",
+            Self::SrcMac { .. } => "SrcMac",
             Self::Network { .. } => "Network",
             Self::GeoIp { .. } | Self::GeoIpSet { .. } => "GeoIP",
+            Self::SrcGeoIp { .. } | Self::SrcGeoIpSet { .. } => "SrcGeoIP",
             Self::IpAsn { .. } | Self::IpAsnSet { .. } => "IPASN",
             Self::SrcIpAsn { .. } | Self::SrcIpAsnSet { .. } => "SrcIPASN",
             Self::GeoSite { .. } | Self::GeoSiteSet { .. } => "GeoSite",
             Self::ProcessName { .. } => "ProcessName",
             Self::ProcessPath { .. } => "ProcessPath",
+            Self::ProcessNameWildcard { .. } => "ProcessNameWildcard",
+            Self::ProcessPathWildcard { .. } => "ProcessPathWildcard",
+            Self::ProcessNameRegex { .. } => "ProcessNameRegex",
+            Self::ProcessPathRegex { .. } => "ProcessPathRegex",
             Self::Uid { .. } => "Uid",
             Self::And { .. } => "And",
             Self::Or { .. } => "Or",
@@ -1020,26 +1332,42 @@ impl Rule {
             | Self::DomainKeyword { value, .. }
             | Self::DomainRegex { value, .. }
             | Self::DomainWildcard { value, .. }
-            | Self::InName { value, .. } => value.clone(),
+            | Self::InName { value, .. }
+            | Self::InType { value, .. } => value.clone(),
+            // Payloads also appear in connection descriptions and nested rules.
+            Self::InUser { .. } => "<redacted>".to_owned(),
+            Self::Dscp { value, .. } => value.text().to_owned(),
+            Self::SrcMac {
+                value: [a, b, c, d, e, f],
+                ..
+            } => format!("{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}"),
             Self::IpCidr { value, .. } | Self::SrcIpCidr { value, .. } => value.to_string(),
+            Self::IpSuffix { value, .. } | Self::SrcIpSuffix { value, .. } => value.clone(),
             Self::RuleSet { name, .. } => name.clone(),
             Self::DstPort { value, .. }
             | Self::SrcPort { value, .. }
-            | Self::InPort { value, .. } => value.to_string(),
+            | Self::InPort { value, .. } => value.text().to_string(),
             Self::Network { value, .. } => match value {
                 Network::Tcp => "tcp".to_string(),
                 Network::Udp => "udp".to_string(),
             },
             Self::GeoIp { code, .. }
             | Self::GeoIpSet { code, .. }
+            | Self::SrcGeoIp { code, .. }
+            | Self::SrcGeoIpSet { code, .. }
             | Self::GeoSite { code, .. }
             | Self::GeoSiteSet { code, .. } => code.clone(),
             Self::IpAsn { asn, .. }
             | Self::IpAsnSet { asn, .. }
             | Self::SrcIpAsn { asn, .. }
             | Self::SrcIpAsnSet { asn, .. } => asn.to_string(),
-            Self::ProcessName { value, .. } | Self::ProcessPath { value, .. } => value.clone(),
-            Self::Uid { value, .. } => value.to_string(),
+            Self::ProcessName { value, .. }
+            | Self::ProcessPath { value, .. }
+            | Self::ProcessNameWildcard { value, .. }
+            | Self::ProcessPathWildcard { value, .. }
+            | Self::ProcessNameRegex { value, .. }
+            | Self::ProcessPathRegex { value, .. } => value.clone(),
+            Self::Uid { value, .. } => value.text().to_string(),
             Self::And { rules, .. } | Self::Or { rules, .. } | Self::Not { rules, .. } => {
                 join_conditions(rules)
             }
@@ -1050,6 +1378,7 @@ impl Rule {
     pub fn no_resolve(&self) -> bool {
         match self {
             Self::IpCidr { no_resolve, .. }
+            | Self::IpSuffix { no_resolve, .. }
             | Self::GeoIp { no_resolve, .. }
             | Self::GeoIpSet { no_resolve, .. }
             | Self::IpAsn { no_resolve, .. }
@@ -1060,6 +1389,93 @@ impl Rule {
             } => true,
             _ => false,
         }
+    }
+
+    pub fn ip_suffix(
+        value: &str,
+        target: String,
+        src: bool,
+        no_resolve: bool,
+    ) -> Result<Self, RuleParseError> {
+        let prefix = value
+            .parse::<IpNet>()
+            .map_err(|error| RuleParseError::InvalidCidr(format!("{value}: {error}")))?;
+        // Keep the host bits. The length selects the low bits of the address.
+        let address = prefix.addr();
+        let bits = prefix.prefix_len();
+        let value = value.to_owned();
+        Ok(if src {
+            Self::SrcIpSuffix {
+                address,
+                bits,
+                value,
+                target,
+            }
+        } else {
+            Self::IpSuffix {
+                address,
+                bits,
+                value,
+                no_resolve,
+                target,
+            }
+        })
+    }
+
+    /// Compile one process wildcard predicate at configuration load time.
+    pub fn process_name_wildcard(
+        value: impl Into<String>,
+        target: impl Into<String>,
+    ) -> Result<Self, RuleParseError> {
+        let value = value.into();
+        let matcher = ProcessWildcard::new(&value, "PROCESS-NAME-WILDCARD")?;
+        Ok(Self::ProcessNameWildcard {
+            value,
+            matcher,
+            target: target.into(),
+        })
+    }
+
+    /// Compile one process path wildcard predicate at configuration load time.
+    pub fn process_path_wildcard(
+        value: impl Into<String>,
+        target: impl Into<String>,
+    ) -> Result<Self, RuleParseError> {
+        let value = value.into();
+        let matcher = ProcessWildcard::new(&value, "PROCESS-PATH-WILDCARD")?;
+        Ok(Self::ProcessPathWildcard {
+            value,
+            matcher,
+            target: target.into(),
+        })
+    }
+
+    /// Compile one process name regular expression at configuration load time.
+    pub fn process_name_regex(
+        value: impl Into<String>,
+        target: impl Into<String>,
+    ) -> Result<Self, RuleParseError> {
+        let value = value.into();
+        let matcher = Arc::new(ProcessRegex::new(&value, "PROCESS-NAME-REGEX")?);
+        Ok(Self::ProcessNameRegex {
+            value,
+            matcher,
+            target: target.into(),
+        })
+    }
+
+    /// Compile one process path regular expression at configuration load time.
+    pub fn process_path_regex(
+        value: impl Into<String>,
+        target: impl Into<String>,
+    ) -> Result<Self, RuleParseError> {
+        let value = value.into();
+        let matcher = Arc::new(ProcessRegex::new(&value, "PROCESS-PATH-REGEX")?);
+        Ok(Self::ProcessPathRegex {
+            value,
+            matcher,
+            target: target.into(),
+        })
     }
 
     /// Compile one bounded `DOMAIN-REGEX` predicate at configuration load time.
@@ -1162,96 +1578,30 @@ impl Rule {
                 }
                 Self::domain_regex(value, require_target(fields[index])?)
             }
-            "IP-CIDR" | "IP-CIDR6" => {
-                if fields.len() != 3 && fields.len() != 4 {
-                    return Err(RuleParseError::Invalid(format!(
-                        "{kind} expects 3 or 4 fields"
-                    )));
-                }
-                let no_resolve = match fields.get(3) {
-                    None => false,
-                    Some(value) if value.eq_ignore_ascii_case("no-resolve") => true,
-                    Some(value) => {
-                        return Err(RuleParseError::Invalid(format!(
-                            "unexpected {kind} option: {value}"
-                        )));
-                    }
-                };
-                let value = fields[1].parse::<IpNet>().map_err(|error| {
-                    RuleParseError::InvalidCidr(format!("{}: {error}", fields[1]))
-                })?;
-                Ok(Self::IpCidr {
-                    value,
-                    target: require_target(fields[2])?,
-                    no_resolve,
-                })
+            "IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR" | "SRC-IP-CIDR6" | "IP-ASN" | "SRC-IP-ASN"
+            | "IP-SUFFIX" | "SRC-IP-SUFFIX" | "GEOIP" | "SRC-GEOIP" | "IN-TYPE" | "IN-USER"
+            | "DSCP" | "SRC-MAC" | "MAC-ADDRESS" | "SRC-MAC-ADDRESS" | "MAC" => {
+                parse_predicate(&kind, &fields, false)
             }
-            "SRC-IP-CIDR" | "SRC-IP-CIDR6" => {
-                require_len(&fields, 3)?;
-                let value = fields[1].parse::<IpNet>().map_err(|error| {
-                    RuleParseError::InvalidCidr(format!("{}: {error}", fields[1]))
-                })?;
-                Ok(Self::SrcIpCidr {
-                    value,
-                    target: require_target(fields[2])?,
-                })
-            }
-            "IP-ASN" | "SRC-IP-ASN" => {
-                if !(3..=5).contains(&fields.len()) {
-                    return Err(RuleParseError::Invalid(format!(
-                        "{kind} expects 3 to 5 fields"
-                    )));
-                }
-                let asn = fields[1].parse::<u32>().map_err(|_| {
-                    RuleParseError::Invalid(format!("{kind} requires a numeric AS number"))
-                })?;
-                let mut no_resolve = false;
-                let mut source = kind == "SRC-IP-ASN";
-                for option in &fields[3..] {
-                    if option.eq_ignore_ascii_case("no-resolve") {
-                        no_resolve = true;
-                    } else if option.eq_ignore_ascii_case("src") {
-                        source = true;
-                    } else {
-                        return Err(RuleParseError::Invalid(format!(
-                            "unexpected {kind} option: {option}"
-                        )));
-                    }
-                }
-                if kind == "SRC-IP-ASN" && no_resolve {
-                    return Err(RuleParseError::Invalid(
-                        "SRC-IP-ASN does not accept no-resolve".to_string(),
-                    ));
-                }
-                let target = require_target(fields[2])?;
-                if source {
-                    Ok(Self::SrcIpAsn { asn, target })
-                } else {
-                    Ok(Self::IpAsn {
-                        asn,
-                        no_resolve,
-                        target,
-                    })
-                }
-            }
+
             "DST-PORT" => {
                 require_len(&fields, 3)?;
                 Ok(Self::DstPort {
-                    value: parse_port(fields[1])?,
+                    value: IntRanges::ports(fields[1])?,
                     target: require_target(fields[2])?,
                 })
             }
             "SRC-PORT" => {
                 require_len(&fields, 3)?;
                 Ok(Self::SrcPort {
-                    value: parse_port(fields[1])?,
+                    value: IntRanges::ports(fields[1])?,
                     target: require_target(fields[2])?,
                 })
             }
             "IN-PORT" => {
                 require_len(&fields, 3)?;
                 Ok(Self::InPort {
-                    value: parse_port(fields[1])?,
+                    value: IntRanges::ports(fields[1])?,
                     target: require_target(fields[2])?,
                 })
             }
@@ -1268,27 +1618,6 @@ impl Rule {
                     .ok_or_else(|| RuleParseError::InvalidNetwork(fields[1].to_string()))?;
                 Ok(Self::Network {
                     value: network,
-                    target: require_target(fields[2])?,
-                })
-            }
-            "GEOIP" => {
-                if fields.len() != 3 && fields.len() != 4 {
-                    return Err(RuleParseError::Invalid(
-                        "GEOIP expects 3 or 4 fields".to_string(),
-                    ));
-                }
-                let no_resolve = match fields.get(3) {
-                    None => false,
-                    Some(value) if value.eq_ignore_ascii_case("no-resolve") => true,
-                    Some(value) => {
-                        return Err(RuleParseError::Invalid(format!(
-                            "unexpected GEOIP option: {value}"
-                        )));
-                    }
-                };
-                Ok(Self::GeoIp {
-                    code: require_value(fields[1])?.to_ascii_uppercase(),
-                    no_resolve,
                     target: require_target(fields[2])?,
                 })
             }
@@ -1313,13 +1642,38 @@ impl Rule {
                     target: require_target(fields[2])?,
                 })
             }
+            "PROCESS-NAME-WILDCARD" => {
+                require_len(&fields, 3)?;
+                Ok(Self::process_name_wildcard(
+                    require_value(fields[1])?,
+                    require_target(fields[2])?,
+                )?)
+            }
+            "PROCESS-PATH-WILDCARD" => {
+                require_len(&fields, 3)?;
+                Ok(Self::process_path_wildcard(
+                    require_value(fields[1])?,
+                    require_target(fields[2])?,
+                )?)
+            }
+            "PROCESS-NAME-REGEX" => {
+                require_len(&fields, 3)?;
+                Ok(Self::process_name_regex(
+                    require_value(fields[1])?,
+                    require_target(fields[2])?,
+                )?)
+            }
+            "PROCESS-PATH-REGEX" => {
+                require_len(&fields, 3)?;
+                Ok(Self::process_path_regex(
+                    require_value(fields[1])?,
+                    require_target(fields[2])?,
+                )?)
+            }
             "UID" => {
                 require_len(&fields, 3)?;
-                let value = fields[1]
-                    .parse::<u32>()
-                    .map_err(|_| RuleParseError::Invalid(format!("invalid UID: {}", fields[1])))?;
                 Ok(Self::Uid {
-                    value,
+                    value: IntRanges::uids(fields[1])?,
                     target: require_target(fields[2])?,
                 })
             }
@@ -1331,7 +1685,12 @@ impl Rule {
     fn collect_metadata_requirements(&self, requirements: &mut MetadataRequirements) {
         match self {
             Self::Uid { .. } => requirements.uid = true,
-            Self::ProcessName { .. } | Self::ProcessPath { .. } => requirements.process = true,
+            Self::ProcessName { .. }
+            | Self::ProcessPath { .. }
+            | Self::ProcessNameWildcard { .. }
+            | Self::ProcessPathWildcard { .. }
+            | Self::ProcessNameRegex { .. }
+            | Self::ProcessPathRegex { .. } => requirements.process = true,
             Self::And { rules, .. } | Self::Or { rules, .. } | Self::Not { rules, .. } => {
                 for rule in rules {
                     rule.collect_metadata_requirements(requirements);
@@ -1356,6 +1715,14 @@ impl Rule {
                 value, no_resolve, ..
             } => ip_predicate(flow, context, *no_resolve, false, |address| {
                 value.contains(&address)
+            }),
+            Self::IpSuffix {
+                address,
+                bits,
+                no_resolve,
+                ..
+            } => ip_predicate(flow, context, *no_resolve, false, |ip| {
+                suffix_matches(ip, *address, *bits)
             }),
             Self::IpAsn { .. } | Self::SrcIpAsn { .. } => Eval::Decided(false),
             Self::IpAsnSet {
@@ -1399,11 +1766,41 @@ impl Rule {
                 }
                 Eval::Decided(flow.process_path.is_some_and(|path| path == value))
             }
+            Self::ProcessNameWildcard { matcher, .. } => {
+                if !context.process_ready && flow.process_name.is_none() {
+                    return Eval::NeedsProcess;
+                }
+                Eval::Decided(
+                    flow.process_name
+                        .is_some_and(|process| matcher.matches(process)),
+                )
+            }
+            Self::ProcessPathWildcard { matcher, .. } => {
+                if !context.process_ready && flow.process_path.is_none() {
+                    return Eval::NeedsProcess;
+                }
+                Eval::Decided(flow.process_path.is_some_and(|path| matcher.matches(path)))
+            }
+            Self::ProcessNameRegex { matcher, .. } => {
+                if !context.process_ready && flow.process_name.is_none() {
+                    return Eval::NeedsProcess;
+                }
+                Eval::Decided(
+                    flow.process_name
+                        .is_some_and(|process| matcher.matches(process)),
+                )
+            }
+            Self::ProcessPathRegex { matcher, .. } => {
+                if !context.process_ready && flow.process_path.is_none() {
+                    return Eval::NeedsProcess;
+                }
+                Eval::Decided(flow.process_path.is_some_and(|path| matcher.matches(path)))
+            }
             Self::Uid { value, .. } => {
                 if !context.process_ready && flow.uid.is_none() {
                     return Eval::NeedsProcess;
                 }
-                Eval::Decided(flow.uid.is_some_and(|uid| uid == *value))
+                Eval::Decided(flow.uid.is_some_and(|uid| value.contains(uid)))
             }
             Self::And { rules, .. } => {
                 let mut unknown = false;
@@ -1476,24 +1873,50 @@ impl Rule {
                 RuleSetMatcher::Ip(matcher) => flow
                     .dst_ip
                     .is_some_and(|address| provider_ip_contains(matcher, address)),
+                RuleSetMatcher::SrcIp(matcher) => flow
+                    .src_ip
+                    .is_some_and(|ip| provider_ip_contains(matcher, ip)),
             },
+            Self::IpSuffix { address, bits, .. } => flow
+                .dst_ip
+                .is_some_and(|ip| suffix_matches(ip, *address, *bits)),
+            Self::SrcIpSuffix { address, bits, .. } => flow
+                .src_ip
+                .is_some_and(|ip| suffix_matches(ip, *address, *bits)),
             Self::SrcIpCidr { value, .. } => {
                 flow.src_ip.is_some_and(|address| value.contains(&address))
             }
-            Self::DstPort { value, .. } => flow.dst_port == *value,
-            Self::SrcPort { value, .. } => flow.src_port == *value,
-            Self::InPort { value, .. } => flow.inbound_port == *value,
+            Self::DstPort { value, .. } => value.contains(flow.dst_port),
+            Self::SrcPort { value, .. } => value.contains(flow.src_port),
+            Self::InPort { value, .. } => value.contains(flow.inbound_port),
             Self::InName { value, .. } => flow
                 .inbound
                 .is_some_and(|name| name.eq_ignore_ascii_case(value)),
+            Self::InType { value, .. } => flow.ingress.inbound_type.is_some_and(|kind| {
+                value.split('/').any(|item| {
+                    let item = item.trim();
+                    item.eq_ignore_ascii_case(kind)
+                        || (item == "SOCKS"
+                            && (kind.eq_ignore_ascii_case("SOCKS4")
+                                || kind.eq_ignore_ascii_case("SOCKS5")))
+                })
+            }),
+            Self::InUser { value, .. } => flow
+                .ingress
+                .in_user
+                .is_some_and(|user| value.0.split('/').any(|item| item.trim() == user)),
+            Self::Dscp { value, .. } => flow.ingress.dscp.is_some_and(|code| value.contains(code)),
+            Self::SrcMac { value, .. } => flow.ingress.mac == Some(*value),
             Self::Network { value, .. } => flow.network == *value,
             Self::GeoIp { .. }
+            | Self::SrcGeoIp { .. }
             | Self::GeoSite { .. }
             | Self::IpAsn { .. }
             | Self::SrcIpAsn { .. } => false,
             Self::GeoIpSet { matcher, .. } => {
                 flow.dst_ip.is_some_and(|address| matcher.contains(address))
             }
+            Self::SrcGeoIpSet { matcher, .. } => flow.src_ip.is_some_and(|ip| matcher.contains(ip)),
             Self::IpAsnSet { matcher, .. } => flow
                 .dst_ip
                 .is_some_and(|address| matcher.contains(unmap_ip(address))),
@@ -1511,9 +1934,27 @@ impl Rule {
                 find_process();
                 flow.process_path.is_some_and(|path| path == value)
             }
+            Self::ProcessNameWildcard { matcher, .. } => {
+                find_process();
+                flow.process_name
+                    .is_some_and(|process| matcher.matches(process))
+            }
+            Self::ProcessPathWildcard { matcher, .. } => {
+                find_process();
+                flow.process_path.is_some_and(|path| matcher.matches(path))
+            }
+            Self::ProcessNameRegex { matcher, .. } => {
+                find_process();
+                flow.process_name
+                    .is_some_and(|process| matcher.matches(process))
+            }
+            Self::ProcessPathRegex { matcher, .. } => {
+                find_process();
+                flow.process_path.is_some_and(|path| matcher.matches(path))
+            }
             Self::Uid { value, .. } => {
                 find_process();
-                flow.uid.is_some_and(|uid| uid == *value)
+                flow.uid.is_some_and(|uid| value.contains(uid))
             }
             Self::And { rules, .. } => {
                 !rules.is_empty()
@@ -1632,6 +2073,7 @@ impl MetadataRequirements {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Flow<'a> {
+    pub ingress: IngressFacts<'a>,
     pub domain: Option<&'a str>,
     pub dst_ip: Option<IpAddr>,
     pub dst_port: u16,
@@ -1643,6 +2085,19 @@ pub struct Flow<'a> {
     pub process_name: Option<&'a str>,
     pub process_path: Option<&'a str>,
     pub uid: Option<u32>,
+}
+
+fn suffix_matches(ip: IpAddr, address: IpAddr, bits: u8) -> bool {
+    let equal_bits = match (ip, address) {
+        (IpAddr::V4(ip), IpAddr::V4(pattern)) => {
+            (ip.to_bits() ^ pattern.to_bits()).trailing_zeros()
+        }
+        (IpAddr::V6(ip), IpAddr::V6(pattern)) => {
+            (ip.to_bits() ^ pattern.to_bits()).trailing_zeros()
+        }
+        _ => return false,
+    };
+    equal_bits >= u32::from(bits)
 }
 
 fn unmap_ip(address: IpAddr) -> IpAddr {
@@ -1851,92 +2306,30 @@ fn parse_condition(input: &str, depth: usize) -> Result<Rule, RuleParseError> {
             }
             Rule::domain_regex(value, target)
         }
-        "IP-CIDR" | "IP-CIDR6" => {
-            if fields.len() != 2 && fields.len() != 3 {
-                return Err(RuleParseError::Invalid(format!(
-                    "{kind} condition expects 2 or 3 fields"
-                )));
-            }
-            let no_resolve = match fields.get(2) {
-                None => false,
-                Some(value) if value.eq_ignore_ascii_case("no-resolve") => true,
-                Some(value) => {
-                    return Err(RuleParseError::Invalid(format!(
-                        "unexpected {kind} option: {value}"
-                    )));
-                }
-            };
-            let value = fields[1]
-                .parse::<IpNet>()
-                .map_err(|error| RuleParseError::InvalidCidr(format!("{}: {error}", fields[1])))?;
-            Ok(Rule::IpCidr {
-                value,
-                target,
-                no_resolve,
-            })
+        "IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR" | "SRC-IP-CIDR6" | "IP-ASN" | "SRC-IP-ASN"
+        | "IP-SUFFIX" | "SRC-IP-SUFFIX" | "GEOIP" | "SRC-GEOIP" | "IN-TYPE" | "IN-USER"
+        | "DSCP" | "SRC-MAC" | "MAC-ADDRESS" | "SRC-MAC-ADDRESS" | "MAC" => {
+            parse_predicate(&kind, &fields, true)
         }
-        "SRC-IP-CIDR" | "SRC-IP-CIDR6" => {
-            require_len(&fields, 2)?;
-            let value = fields[1]
-                .parse::<IpNet>()
-                .map_err(|error| RuleParseError::InvalidCidr(format!("{}: {error}", fields[1])))?;
-            Ok(Rule::SrcIpCidr { value, target })
-        }
-        "IP-ASN" | "SRC-IP-ASN" => {
-            if !(2..=4).contains(&fields.len()) {
-                return Err(RuleParseError::Invalid(format!(
-                    "{kind} condition expects 2 to 4 fields"
-                )));
-            }
-            let asn = fields[1].parse::<u32>().map_err(|_| {
-                RuleParseError::Invalid(format!("{kind} requires a numeric AS number"))
-            })?;
-            let mut no_resolve = false;
-            let mut source = kind == "SRC-IP-ASN";
-            for option in &fields[2..] {
-                if option.eq_ignore_ascii_case("no-resolve") {
-                    no_resolve = true;
-                } else if option.eq_ignore_ascii_case("src") {
-                    source = true;
-                } else {
-                    return Err(RuleParseError::Invalid(format!(
-                        "unexpected {kind} option: {option}"
-                    )));
-                }
-            }
-            if kind == "SRC-IP-ASN" && no_resolve {
-                return Err(RuleParseError::Invalid(
-                    "SRC-IP-ASN does not accept no-resolve".to_string(),
-                ));
-            }
-            if source {
-                Ok(Rule::SrcIpAsn { asn, target })
-            } else {
-                Ok(Rule::IpAsn {
-                    asn,
-                    no_resolve,
-                    target,
-                })
-            }
-        }
+
         "DST-PORT" => {
             require_len(&fields, 2)?;
             Ok(Rule::DstPort {
-                value: parse_port(fields[1])?,
+                value: IntRanges::ports(fields[1])?,
                 target,
             })
         }
         "SRC-PORT" => {
             require_len(&fields, 2)?;
             Ok(Rule::SrcPort {
-                value: parse_port(fields[1])?,
+                value: IntRanges::ports(fields[1])?,
                 target,
             })
         }
         "IN-PORT" => {
             require_len(&fields, 2)?;
             Ok(Rule::InPort {
-                value: parse_port(fields[1])?,
+                value: IntRanges::ports(fields[1])?,
                 target,
             })
         }
@@ -1953,27 +2346,6 @@ fn parse_condition(input: &str, depth: usize) -> Result<Rule, RuleParseError> {
                 .ok_or_else(|| RuleParseError::InvalidNetwork(fields[1].to_string()))?;
             Ok(Rule::Network {
                 value: network,
-                target,
-            })
-        }
-        "GEOIP" => {
-            if fields.len() != 2 && fields.len() != 3 {
-                return Err(RuleParseError::Invalid(
-                    "GEOIP condition expects 2 or 3 fields".to_string(),
-                ));
-            }
-            let no_resolve = match fields.get(2) {
-                None => false,
-                Some(value) if value.eq_ignore_ascii_case("no-resolve") => true,
-                Some(value) => {
-                    return Err(RuleParseError::Invalid(format!(
-                        "unexpected GEOIP option: {value}"
-                    )));
-                }
-            };
-            Ok(Rule::GeoIp {
-                code: require_value(fields[1])?.to_ascii_uppercase(),
-                no_resolve,
                 target,
             })
         }
@@ -1998,16 +2370,112 @@ fn parse_condition(input: &str, depth: usize) -> Result<Rule, RuleParseError> {
                 target,
             })
         }
+        "PROCESS-NAME-WILDCARD" => {
+            require_len(&fields, 2)?;
+            Rule::process_name_wildcard(require_value(fields[1])?, target)
+        }
+        "PROCESS-PATH-WILDCARD" => {
+            require_len(&fields, 2)?;
+            Rule::process_path_wildcard(require_value(fields[1])?, target)
+        }
+        "PROCESS-NAME-REGEX" => {
+            require_len(&fields, 2)?;
+            Rule::process_name_regex(require_value(fields[1])?, target)
+        }
+        "PROCESS-PATH-REGEX" => {
+            require_len(&fields, 2)?;
+            Rule::process_path_regex(require_value(fields[1])?, target)
+        }
         "UID" => {
             require_len(&fields, 2)?;
-            let value = fields[1]
-                .parse::<u32>()
-                .map_err(|_| RuleParseError::Invalid(format!("invalid UID: {}", fields[1])))?;
-            Ok(Rule::Uid { value, target })
+            Ok(Rule::Uid {
+                value: IntRanges::uids(fields[1])?,
+                target,
+            })
         }
         "MATCH" => Err(RuleParseError::Invalid(
             "MATCH is not allowed inside logical rules".to_string(),
         )),
+        other => Err(RuleParseError::UnsupportedType(other.to_string())),
+    }
+}
+
+fn parse_predicate(kind: &str, fields: &[&str], condition: bool) -> Result<Rule, RuleParseError> {
+    let required = if condition { 2 } else { 3 };
+    let options = fields.get(required..).ok_or_else(|| {
+        RuleParseError::Invalid(format!("{kind} expects at least {required} fields"))
+    })?;
+    let value = fields[1];
+    let target = if condition {
+        String::new()
+    } else {
+        require_target(fields[2])?
+    };
+    let mut src = kind.starts_with("SRC-");
+    let mut no_resolve = false;
+    if !matches!(
+        kind,
+        "IP-CIDR" | "IP-CIDR6" | "IP-SUFFIX" | "IP-ASN" | "GEOIP"
+    ) {
+        require_len(fields, required)?;
+    }
+    for option in options {
+        if !src && option.eq_ignore_ascii_case("src") {
+            src = true;
+        } else if !no_resolve && option.eq_ignore_ascii_case("no-resolve") {
+            no_resolve = true;
+        } else {
+            return Err(RuleParseError::Invalid(format!(
+                "unexpected {kind} option: {option}"
+            )));
+        }
+    }
+    match kind {
+        "IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR" | "SRC-IP-CIDR6" => {
+            let value = value
+                .parse::<IpNet>()
+                .map_err(|error| RuleParseError::InvalidCidr(format!("{value}: {error}")))?;
+            Ok(if src {
+                Rule::SrcIpCidr { value, target }
+            } else {
+                Rule::IpCidr {
+                    value,
+                    no_resolve,
+                    target,
+                }
+            })
+        }
+        "IP-ASN" | "SRC-IP-ASN" => {
+            let asn = value.parse::<u32>().map_err(|_| {
+                RuleParseError::Invalid(format!("{kind} requires a numeric AS number"))
+            })?;
+            Ok(if src {
+                Rule::SrcIpAsn { asn, target }
+            } else {
+                Rule::IpAsn {
+                    asn,
+                    no_resolve,
+                    target,
+                }
+            })
+        }
+        "GEOIP" | "SRC-GEOIP" => {
+            let code = require_value(value)?.to_ascii_uppercase();
+            Ok(if src {
+                Rule::SrcGeoIp { code, target }
+            } else {
+                Rule::GeoIp {
+                    code,
+                    no_resolve,
+                    target,
+                }
+            })
+        }
+        "IP-SUFFIX" | "SRC-IP-SUFFIX" => Rule::ip_suffix(value, target, src, no_resolve),
+        "IN-TYPE" => Rule::in_type(value, target),
+        "IN-USER" => Rule::in_user(value, target),
+        "DSCP" => Rule::dscp(value, target),
+        "MAC" | "MAC-ADDRESS" | "SRC-MAC-ADDRESS" | "SRC-MAC" => Rule::src_mac(value, target),
         other => Err(RuleParseError::UnsupportedType(other.to_string())),
     }
 }
@@ -2111,6 +2579,7 @@ pub struct Engine {
 fn rule_needs_lazy_ip(rule: &Rule) -> bool {
     match rule {
         Rule::IpCidr { no_resolve, .. }
+        | Rule::IpSuffix { no_resolve, .. }
         | Rule::GeoIpSet { no_resolve, .. }
         | Rule::IpAsn { no_resolve, .. }
         | Rule::IpAsnSet { no_resolve, .. } => !*no_resolve,
@@ -2320,16 +2789,6 @@ fn require_target(value: &str) -> Result<String, RuleParseError> {
     }
 }
 
-fn parse_port(value: &str) -> Result<u16, RuleParseError> {
-    let port = value
-        .parse::<u16>()
-        .map_err(|_| RuleParseError::InvalidPort(value.to_string()))?;
-    if port == 0 {
-        return Err(RuleParseError::InvalidPort(value.to_string()));
-    }
-    Ok(port)
-}
-
 fn domain_suffix_matches(domain: &str, suffix: &str) -> bool {
     let domain = domain.as_bytes();
     let suffix = suffix.as_bytes();
@@ -2392,6 +2851,7 @@ mod tests {
 
     fn flow<'a>(domain: Option<&'a str>, dst_ip: Option<IpAddr>, port: u16) -> Flow<'a> {
         Flow {
+            ingress: Default::default(),
             domain,
             dst_ip,
             dst_port: port,
@@ -2660,7 +3120,7 @@ mod tests {
                     target: String::new(),
                 },
                 Rule::Uid {
-                    value: 1000,
+                    value: IntRanges::uids("1000").expect("uids"),
                     target: String::new(),
                 },
             ],

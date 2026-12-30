@@ -502,9 +502,10 @@ fn tcp_condition(rule: &Rule) -> Option<FastPathTcp> {
         return None;
     }
     match rule {
-        Rule::DstPort { value, .. } if !matches!(value, 0 | 53) => {
-            Some(FastPathTcp::DstPort(*value))
-        }
+        Rule::DstPort { value, .. } => value
+            .single()
+            .filter(|port| !matches!(port, 0 | 53))
+            .map(FastPathTcp::DstPort),
         Rule::Network {
             value: Network::Tcp,
             ..
@@ -1672,6 +1673,7 @@ mod tests {
 
     fn flow(dst_ip: IpAddr) -> Flow<'static> {
         Flow {
+            ingress: Default::default(),
             domain: None,
             dst_ip: Some(dst_ip),
             dst_port: 443,

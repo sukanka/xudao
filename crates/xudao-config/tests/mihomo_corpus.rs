@@ -15,7 +15,7 @@ use xudao_config::{
     Mode, Outbound, ProxyProviderKind, SmuxProtocol, SnifferProtocol, StreamTransport,
     load_from_path_with_base,
 };
-use xudao_rules::{Engine, Flow, Network, Rule, RuleSetBehavior, RuleSetMatcher};
+use xudao_rules::{Engine, Flow, IntRanges, Network, Rule, RuleSetBehavior, RuleSetMatcher};
 
 fn corpus_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -683,21 +683,21 @@ fn rules_fixture() {
     assert_eq!(
         config.rules[7],
         Rule::DstPort {
-            value: 443,
+            value: IntRanges::ports("443").expect("ports"),
             target: "proxy".to_string(),
         }
     );
     assert_eq!(
         config.rules[8],
         Rule::SrcPort {
-            value: 1024,
+            value: IntRanges::ports("1024").expect("ports"),
             target: "proxy".to_string(),
         }
     );
     assert_eq!(
         config.rules[9],
         Rule::InPort {
-            value: 7890,
+            value: IntRanges::ports("7890").expect("ports"),
             target: "proxy".to_string(),
         }
     );
@@ -732,7 +732,7 @@ fn rules_fixture() {
     assert_eq!(
         config.rules[14],
         Rule::Uid {
-            value: 1000,
+            value: IntRanges::uids("1000").expect("uids"),
             target: "REJECT".to_string(),
         }
     );
@@ -741,7 +741,7 @@ fn rules_fixture() {
             assert_eq!(target, "proxy");
             assert_eq!(rules.len(), 2);
             assert!(matches!(rules[0], Rule::DomainSuffix { .. }));
-            assert!(matches!(rules[1], Rule::DstPort { value: 443, .. }));
+            assert!(matches!(&rules[1], Rule::DstPort { value, .. } if value.contains(443)));
         }
         other => panic!("expected AND rule, got {other:?}"),
     }
@@ -926,6 +926,7 @@ fn geosite_regex_fixture() {
         ("unmatched.example", "DIRECT"),
     ] {
         let flow = Flow {
+            ingress: Default::default(),
             domain: Some(host),
             dst_ip: None,
             dst_port: 443,

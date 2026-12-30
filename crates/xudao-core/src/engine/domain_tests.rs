@@ -1171,7 +1171,7 @@ async fn strict_process_lookup_is_not_requested_for_a_short_circuited_branch() {
                     target: String::new(),
                 },
                 Rule::Uid {
-                    value: 1000,
+                    value: xudao_rules::IntRanges::uids("1000").expect("uids"),
                     target: String::new(),
                 },
             ],

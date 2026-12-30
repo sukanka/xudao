@@ -461,8 +461,10 @@ pub fn geosite_domains(path: &Path, code: &str) -> Result<Vec<String>, ConfigErr
 
 pub(crate) fn rule_needs_geoip(rule: &Rule, include_compiled: bool) -> bool {
     match rule {
-        Rule::GeoIp { code, .. } => !is_private_code(code),
-        Rule::GeoIpSet { code, .. } => include_compiled && !is_private_code(code),
+        Rule::GeoIp { code, .. } | Rule::SrcGeoIp { code, .. } => !is_private_code(code),
+        Rule::GeoIpSet { code, .. } | Rule::SrcGeoIpSet { code, .. } => {
+            include_compiled && !is_private_code(code)
+        }
         Rule::And { rules, .. } | Rule::Or { rules, .. } | Rule::Not { rules, .. } => rules
             .iter()
             .any(|rule| rule_needs_geoip(rule, include_compiled)),
@@ -485,7 +487,7 @@ fn count_geoip(rules: &[Rule]) -> usize {
     rules
         .iter()
         .map(|rule| match rule {
-            Rule::GeoIp { code, .. } if !is_private_code(code) => 1,
+            Rule::GeoIp { code, .. } | Rule::SrcGeoIp { code, .. } if !is_private_code(code) => 1,
             Rule::And { rules, .. } | Rule::Or { rules, .. } | Rule::Not { rules, .. } => {
                 count_geoip(rules)
             }
@@ -527,7 +529,7 @@ fn collect_geoip_codes(rules: &[Rule]) -> BTreeSet<String> {
     let mut codes = BTreeSet::new();
     for rule in rules {
         match rule {
-            Rule::GeoIp { code, .. } => {
+            Rule::GeoIp { code, .. } | Rule::SrcGeoIp { code, .. } => {
                 codes.insert(code.to_ascii_uppercase());
             }
             Rule::And { rules, .. } | Rule::Or { rules, .. } | Rule::Not { rules, .. } => {
@@ -673,6 +675,10 @@ fn expand_top_level(
             }
             Ok(())
         }
+        Rule::SrcGeoIp { .. } => {
+            expanded.push(expand_condition(rule, geoip, geosite)?);
+            Ok(())
+        }
         Rule::GeoSite { code, target } => {
             if let Some(matcher) = geosite.get(&code) {
                 expanded.push(Rule::GeoSiteSet {
@@ -741,6 +747,17 @@ fn expand_condition(
                 target: String::new(),
             })
         }
+        Rule::SrcGeoIp { code, target } => Ok(
+            if let Some(matcher) = geoip.get(&code.to_ascii_uppercase()) {
+                Rule::SrcGeoIpSet {
+                    code,
+                    matcher: Arc::clone(matcher),
+                    target,
+                }
+            } else {
+                Rule::SrcGeoIp { code, target }
+            },
+        ),
         Rule::GeoSite { code, .. } => {
             if let Some(matcher) = geosite.get(&code) {
                 return Ok(Rule::GeoSiteSet {
@@ -1139,6 +1156,7 @@ mod tests {
             ("images-a.gog-statics.com", "Fallback"),
         ] {
             let flow = Flow {
+                ingress: Default::default(),
                 domain: Some(host),
                 dst_ip: None,
                 dst_port: 443,
