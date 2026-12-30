@@ -1,6 +1,53 @@
 # xudao project handoff
 
-## Current checkpoint · v0.2.21 publication · 2026-12-30 (UTC+8)
+## Current checkpoint · Linux routing and provider recovery · 2026-12-31 (UTC+8)
+
+At 02:12, local `master` was `fe72f930f1e783b86db7c566eee9e9709a5b4898`
+(tree `5a2b2bd80f7496eb449918ffcb906e3295578b54`). XUD-987 fast-forwarded
+the verified VLESS, destination DNS, dashboard and load-balancing changes.
+The public release and installed service were unchanged. Keep team history
+private. IDs through XUD-1009 are reserved.
+
+The user selected **GPT-6.3 Astra for every role** and at most **three active
+subagents** for this work. This overrides the roster defaults. Keep Android
+and performance measurements out of scope. Only the integrator accepts and
+merges changes or retires verified worktrees.
+
+After the model provider interrupted XUD-924, XUD-990 found two failures
+on `c9ff511`. Commit `7a1f6ed` retained application affinity on TCP port 53.
+Commit `fe72f93` serialized sticky selection through publication and released
+the locks before observers ran. XUD-999 verified both fixes, including reload
+and nested groups. The tested workspace daemon had SHA-256
+`589065e37b0ef125ef6c62589e2cc24cc1409729f01cc09d2a4ace717b588b14`.
+The [board](board.toml) records the checks and commit chain.
+
+**Next integration.** XUD-1002 independently verified the candidate from
+`xud-1000` in a separate worktree at
+`d8180668bf35adc3722b177571a70649b5a7a17f`
+(tree `5c0770200ccb946accf4fe6afc64340bcc6c4ea9`). XUD-1003 still awaited
+integration. This adds only the DIRECT compiler changes to the first wave.
+The 17 Linux namespace cases used the pinned daemon or the in-process
+lifecycle runner. The daemon SHA-256 was
+`4e6431b648a4ba2604a68693437307ae017e81049b2753210804e82f69f90554`.
+It contained the exact generic Linux object
+`c31d1a7331be4d157e8ee549be7ef116c1e60ce3084d40152352934c6e62265d`.
+Cargo also linked a separate workspace executable with the same object.
+
+**Open work.** Review `xud-1004` at `b6a0d66` for XUD-946 after XUD-1005
+verified rejection of unsupported TLS and REALITY settings. Review DoH3
+egress refusal on `xud-1007` at `4b3a6ad` and fallback filtering on `xud-989`
+at `45f79f3` before staging eligible changes on `xud-1008`. XUD-1009 covers
+the resulting combination. Continue TCP over TUN on `xud-966-recovery`
+at `ed0580f` over the strict-routing correction `1656043`. Gateway object
+work on `xud-927` at `51cc886` still needs independent kernel verification.
+
+Preserve original worktrees `xud-905`, `xud-909`, `xud-910`, `xud-911`,
+`xud-914`, `xud-917`, `xud-935`, `xud-936`, `xud-949` and `xud-966`. All ten
+had local edits. Compare tracked and untracked files before resuming from
+recovery branches. Snell, Naive and VLESS packetaddr had seven, two and one
+untracked files respectively. Retain the author's reproducer on `xud-998`.
+
+## v0.2.21 publication · 2026-12-30 (UTC+8)
 
 GitHub published [v0.2.21](https://github.com/sukanka/xudao/releases/tag/v0.2.21)
 as Latest at 10:04:45. The tag and public `master` point to

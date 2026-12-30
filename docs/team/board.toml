@@ -2602,3 +2602,81 @@ depends_on = ["XUD-890"]
 write_scopes = []
 acceptance = "Confirm the published revision, workflows and assets, remove only the two temporary candidate branches and preserve the private records."
 result = "The integrator removed both remote candidate branches atomically with exact revision leases. The other 41 public branches and tags were unchanged. Local merge a7cdf6c joined d7b240c and 1684eef, preserving all seven private files and the published product tree."
+
+[[tasks]]
+id = "XUD-990"
+title = "Recover independent Linux verification after the provider interruption"
+owner = "pm"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Check mixed TCP and UDP affinity, DNS policy, live rule updates, egress and VLESS on the same first-wave revision."
+result = "The interrupted XUD-924 attempt remained unverified. On c9ff511, three controlled first-use schedules overwrote a valid sticky choice. Application TCP on port 53 also rotated across exits while UDP retained its choice. The integrator held the candidate."
+
+[[tasks]]
+id = "XUD-999"
+title = "Recheck the corrected first Linux wave"
+owner = "pm"
+status = "done"
+depends_on = ["XUD-990"]
+write_scopes = []
+acceptance = "Verify both XUD-998 fixes under concurrent first use, nested groups, callbacks and reload. Check application port 53 separately from resolver traffic."
+result = "At fe72f93 all 12 controlled schedules and 160 simultaneous keys passed. Sticky and consistent hashing kept the same TCP and UDP exit on port 53. Internal DNS and round-robin controls kept rotating. Linux formatting, Clippy, 2,020 tests with 41 ignored, 21 compatibility cases, 21 resolver cases, interface pinning and 37 VLESS wire cases plus eight additional modes passed."
+
+[[tasks]]
+id = "XUD-987"
+title = "Integrate the verified first Linux wave locally"
+owner = "integrator"
+status = "done"
+depends_on = ["XUD-999"]
+write_scopes = []
+acceptance = "Review the exact tested tree and preserve unrelated work and the installed service."
+result = "Local master advanced from f9a164e to fe72f93 by fast-forward. The integrator staged XUD-912 VLESS at 39ca375, XUD-901 ordered destination resolution at 4f62036, XUD-906 guarded dashboard changes at a89c4ea and XUD-903 load balancing at c9ff511. XUD-998 added 7a1f6ed for application TCP/53 and fe72f93 for serialized sticky selection."
+
+[[tasks]]
+id = "XUD-1002"
+title = "Qualify the Linux DIRECT compiler on the corrected routing base"
+owner = "pm"
+status = "done"
+depends_on = ["XUD-987"]
+write_scopes = []
+acceptance = "Verify the embedded generic Linux object, 17 namespace cases, overlapping prefixes, Fake-IP exclusions, no-resolve and first-wave behavior on one revision."
+result = "XUD-1001 combined c565a15 and fe72f93 at d818066. Linux gates passed with 2,020 tests, 41 ignored and 21 compatibility cases. All 17 Linux namespace cases passed after retrying the service target with read-only access to the same executable. Four one-slot generations kept a single IPv4 PUNT for a full-family exclusion and preserved IPv6 DIRECT. Subscription and DoH3 changes were absent."
+
+[[tasks]]
+id = "XUD-1003"
+title = "Review and integrate the compiler-only candidate locally"
+owner = "integrator"
+status = "ready"
+depends_on = ["XUD-1002"]
+write_scopes = []
+acceptance = "Verify the tested xud-1000 revision d818066 and its provenance against local master before integration. Keep unrelated candidates separate."
+
+[[tasks]]
+id = "XUD-1005"
+title = "Recheck required subscription transports on live provider updates"
+owner = "pm"
+status = "done"
+depends_on = []
+write_scopes = []
+acceptance = "Compare XUD-1004 with 9e8fb3b using real file and HTTP updates, cache and session retention, supported VLESS REALITY and deliberate filtering."
+result = "XUD-991 passed its original checks at 9e8fb3b, but XUD-946 identified 18 unsafe refreshes and four unsafe strict imports. All 30 cases and 24 additional transport checks passed at b6a0d66. Invalid replacements retained the route, quota and cache. The original 129 import checks and 30 invalid refreshes passed, as did TCP and XUDP with three REALITY subscription formats."
+
+[[tasks]]
+id = "XUD-1008"
+title = "Stage separately reviewed DNS and subscription changes"
+owner = "integrator"
+status = "ready"
+depends_on = ["XUD-1002"]
+write_scopes = []
+acceptance = "Start from d818066 on xud-1008. Stage only revisions independently cleared by XUD-946, XUD-964 or XUD-976. Record the exact included subset, commit and tree for XUD-1009."
+
+[[tasks]]
+id = "XUD-1009"
+title = "Verify the integrated DNS and provider candidate"
+owner = "qa"
+status = "blocked"
+depends_on = ["XUD-1003", "XUD-1008"]
+write_scopes = []
+acceptance = "Recheck the included DNS and provider changes with real TCP and UDP, protected routing, failure rollback and both earlier waves on the exact combined tree."
+blocker = "Await the compiler integration and a reviewed combined revision from XUD-1008."
