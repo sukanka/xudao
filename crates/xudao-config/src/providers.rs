@@ -734,7 +734,11 @@ impl ProviderRules {
             }]),
             ProviderRules::IpCidr { matcher, .. } => Ok(vec![Rule::RuleSet {
                 name: name.to_string(),
-                behavior: RuleSetBehavior::IpCidr,
+                behavior: if no_resolve {
+                    RuleSetBehavior::IpCidrNoResolve
+                } else {
+                    RuleSetBehavior::IpCidr
+                },
                 matcher: RuleSetMatcher::Ip(Arc::clone(matcher)),
                 target: target.to_string(),
             }]),
@@ -1213,7 +1217,7 @@ mod tests {
                 assert!(matcher.contains("10.1.2.3".parse().expect("ip")));
                 assert!(matcher.contains("192.0.2.1".parse().expect("ip")));
                 assert!(!matcher.contains("198.51.100.1".parse().expect("ip")));
-                assert!(rules[0].no_resolve());
+                assert!(!rules[0].no_resolve());
             }
             other => panic!("expected compiled IP rule set, got {other:?}"),
         }

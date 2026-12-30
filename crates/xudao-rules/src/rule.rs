@@ -802,6 +802,10 @@ fn contains_sorted(networks: &[IpNet], address: &IpAddr) -> bool {
 pub enum RuleSetBehavior {
     Domain,
     IpCidr,
+    /// An `ipcidr` provider referenced with `no-resolve`. The compiled IP
+    /// matcher never requests destination DNS; the provider behavior itself is
+    /// still `ipcidr`.
+    IpCidrNoResolve,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1036,28 +1040,18 @@ impl Rule {
     }
 
     pub fn no_resolve(&self) -> bool {
-        matches!(
-            self,
-            Self::IpCidr {
-                no_resolve: true,
+        match self {
+            Self::IpCidr { no_resolve, .. }
+            | Self::GeoIp { no_resolve, .. }
+            | Self::GeoIpSet { no_resolve, .. }
+            | Self::IpAsn { no_resolve, .. }
+            | Self::IpAsnSet { no_resolve, .. } => *no_resolve,
+            Self::RuleSet {
+                behavior: RuleSetBehavior::IpCidrNoResolve,
                 ..
-            } | Self::GeoIp {
-                no_resolve: true,
-                ..
-            } | Self::GeoIpSet {
-                no_resolve: true,
-                ..
-            } | Self::IpAsn {
-                no_resolve: true,
-                ..
-            } | Self::IpAsnSet {
-                no_resolve: true,
-                ..
-            } | Self::RuleSet {
-                matcher: RuleSetMatcher::Ip(_),
-                ..
-            }
-        )
+            } => true,
+            _ => false,
+        }
     }
 
     /// Compile one bounded `DOMAIN-REGEX` predicate at configuration load time.
@@ -1350,33 +1344,41 @@ impl Rule {
     /// siblings see it while earlier conditions never do.
     fn eval(&self, flow: &mut Flow<'_>, context: EvalContext) -> Eval {
         match self {
-            Self::IpCidr { value, .. } => {
-                Eval::Decided(flow.dst_ip.is_some_and(|address| value.contains(&address)))
-            }
+            Self::IpCidr {
+                value, no_resolve, ..
+            } => ip_predicate(flow, context, *no_resolve, false, |address| {
+                value.contains(&address)
+            }),
             Self::IpAsn { .. } | Self::SrcIpAsn { .. } => Eval::Decided(false),
             Self::IpAsnSet {
                 matcher,
                 no_resolve,
                 ..
-            } => match flow.dst_ip {
-                Some(address) => Eval::Decided(matcher.contains(unmap_ip(address))),
-                None if *no_resolve => Eval::Decided(false),
-                None => match context.memo {
-                    Some(address) => {
-                        flow.dst_ip = Some(address);
-                        Eval::Decided(matcher.contains(unmap_ip(address)))
-                    }
-                    None if !context.allow_ip => Eval::Unknown,
-                    None => Eval::NeedsIp,
-                },
-            },
+            } => ip_predicate(flow, context, *no_resolve, true, |address| {
+                matcher.contains(unmap_ip(address))
+            }),
             Self::SrcIpAsnSet { matcher, .. } => Eval::Decided(
                 flow.src_ip
                     .is_some_and(|address| matcher.contains(unmap_ip(address))),
             ),
-            Self::GeoIpSet { matcher, .. } => {
-                Eval::Decided(flow.dst_ip.is_some_and(|address| matcher.contains(address)))
-            }
+            Self::GeoIpSet {
+                matcher,
+                no_resolve,
+                ..
+            } => ip_predicate(flow, context, *no_resolve, false, |address| {
+                matcher.contains(address)
+            }),
+            Self::RuleSet {
+                matcher: RuleSetMatcher::Ip(matcher),
+                behavior,
+                ..
+            } => ip_predicate(
+                flow,
+                context,
+                *behavior == RuleSetBehavior::IpCidrNoResolve,
+                false,
+                |address| provider_ip_contains(matcher, address),
+            ),
             Self::ProcessName { value, .. } => {
                 if !context.process_ready && flow.process_name.is_none() {
                     return Eval::NeedsProcess;
@@ -1527,33 +1529,82 @@ impl Rule {
 struct EvalContext {
     allow_ip: bool,
     memo: Option<IpAddr>,
+    ip_failed: bool,
     process_ready: bool,
+}
+
+/// Decide one destination-IP predicate in ordered evaluation.
+///
+/// A destination address decides the predicate directly. Without one,
+/// `no_resolve` misses immediately; otherwise a resolved memo is copied into
+/// the effective flow and only the first reached predicate requests one lookup.
+/// After that attempt, a reached `IP-ASN` demand stays fail-closed, an ordinary
+/// predicate is decided false, and an intentionally suppressed lookup stays
+/// unknown for every predicate.
+/// `fail_closed` marks an `IP-ASN` condition, whose failed lookup stops routing.
+fn ip_predicate(
+    flow: &mut Flow<'_>,
+    context: EvalContext,
+    no_resolve: bool,
+    fail_closed: bool,
+    mut decide: impl FnMut(IpAddr) -> bool,
+) -> Eval {
+    match flow.dst_ip {
+        Some(address) => Eval::Decided(decide(address)),
+        None if no_resolve => Eval::Decided(false),
+        None => match context.memo {
+            Some(address) => {
+                flow.dst_ip = Some(address);
+                Eval::Decided(decide(address))
+            }
+            None if context.allow_ip => Eval::NeedsIp(fail_closed),
+            // Nothing can be looked up again. A reached IP-ASN demand keeps its
+            // fail-closed outcome; an ordinary predicate is decided false from
+            // the failed attempt; a suppressed rewrite lookup is unknown so a
+            // negated condition cannot become true without evidence.
+            None if context.ip_failed && fail_closed => Eval::NeedsIp(true),
+            None if context.ip_failed => Eval::Decided(false),
+            None => Eval::Unknown,
+        },
+    }
 }
 
 #[derive(Clone, Copy)]
 enum Eval {
     Decided(bool),
-    NeedsIp,
+    NeedsIp(bool),
     NeedsProcess,
     Unknown,
 }
 
 /// Mutable match state kept by the engine for one flow. The resolved address
 /// memo is immutable during a pass and copied into a fresh effective flow only
-/// when a requiring ASN predicate is reached.
+/// when a requiring predicate is reached.
 #[derive(Clone, Copy, Default)]
 pub struct OrderedMatch {
     pub start: usize,
     pub memo: Option<IpAddr>,
     pub allow_ip: bool,
+    /// The one destination lookup already completed without an address. An
+    /// ordinary predicate is decided false from it; a reached `IP-ASN` demand
+    /// stays fail-closed.
+    pub ip_failed: bool,
     pub process_ready: bool,
 }
 
 /// Progress of the ordered lazy matcher.
 pub enum RouteStep<'a> {
     Matched(&'a Rule),
-    NeedsIp { index: usize },
-    NeedsProcess { index: usize },
+    /// The reached destination predicate needs one lookup. `fail_closed` is
+    /// true for an `IP-ASN` condition, whose failed lookup stops routing; a
+    /// plain destination predicate keeps mihomo's single-attempt miss instead.
+    NeedsIp {
+        index: usize,
+        fail_closed: bool,
+    },
+    NeedsProcess {
+        index: usize,
+    },
     NoMatch,
 }
 
@@ -2051,7 +2102,15 @@ pub struct Engine {
 
 fn rule_needs_lazy_ip(rule: &Rule) -> bool {
     match rule {
-        Rule::IpAsn { no_resolve, .. } | Rule::IpAsnSet { no_resolve, .. } => !*no_resolve,
+        Rule::IpCidr { no_resolve, .. }
+        | Rule::GeoIpSet { no_resolve, .. }
+        | Rule::IpAsn { no_resolve, .. }
+        | Rule::IpAsnSet { no_resolve, .. } => !*no_resolve,
+        Rule::RuleSet {
+            behavior: RuleSetBehavior::IpCidr,
+            matcher: RuleSetMatcher::Ip(_),
+            ..
+        } => true,
         Rule::And { rules, .. } | Rule::Or { rules, .. } | Rule::Not { rules, .. } => {
             rules.iter().any(rule_needs_lazy_ip)
         }
@@ -2135,6 +2194,7 @@ impl Engine {
         let context = EvalContext {
             allow_ip: state.allow_ip,
             memo: state.memo,
+            ip_failed: state.ip_failed,
             process_ready: state.process_ready,
         };
         let mut effective = *flow;
@@ -2148,7 +2208,9 @@ impl Engine {
                     skipped = true;
                 }
                 Eval::Decided(false) | Eval::Unknown => {}
-                Eval::NeedsIp => return (RouteStep::NeedsIp { index }, skipped),
+                Eval::NeedsIp(fail_closed) => {
+                    return (RouteStep::NeedsIp { index, fail_closed }, skipped);
+                }
                 Eval::NeedsProcess => return (RouteStep::NeedsProcess { index }, skipped),
             }
         }
@@ -2477,7 +2539,7 @@ mod tests {
         }]);
         assert!(matches!(
             engine.route_ordered(&absent, &fresh),
-            RouteStep::NeedsIp { index: 0 }
+            RouteStep::NeedsIp { index: 0, .. }
         ));
         assert!(matches!(
             engine.route_ordered(&absent, &memo_state),
@@ -2512,7 +2574,7 @@ mod tests {
         }]);
         assert!(matches!(
             engine.route_ordered(&absent, &fresh),
-            RouteStep::NeedsIp { index: 0 }
+            RouteStep::NeedsIp { index: 0, .. }
         ));
         assert!(matches!(
             engine.route_ordered(&absent, &memo_state),
@@ -2533,7 +2595,7 @@ mod tests {
         }]);
         assert!(matches!(
             engine.route_ordered(&absent, &fresh),
-            RouteStep::NeedsIp { index: 0 }
+            RouteStep::NeedsIp { index: 0, .. }
         ));
         assert!(matches!(
             engine.route_ordered(&absent, &memo_state),
@@ -3227,7 +3289,7 @@ mod tests {
             ..OrderedMatch::default()
         };
         let (step, skipped) = engine.route_ordered_filtered(&absent, &fresh, |_| false);
-        assert!(matches!(step, RouteStep::NeedsIp { index: 0 }));
+        assert!(matches!(step, RouteStep::NeedsIp { index: 0, .. }));
         assert!(!skipped);
 
         let memo_state = OrderedMatch {
@@ -3553,7 +3615,7 @@ mod tests {
         assert_eq!(rules[0].kind(), "RuleSet");
         assert_eq!(rules[0].payload(), "ads");
         assert!(!rules[0].no_resolve());
-        assert!(rules[1].no_resolve());
+        assert!(!rules[1].no_resolve());
         assert_eq!(rules[1].payload(), "reserved");
         assert_eq!(rules[2].kind(), "GeoSite");
         assert_eq!(rules[2].payload(), "STEAM@CN");
