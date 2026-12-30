@@ -2981,7 +2981,8 @@ struct TcpWalk {
     purpose: RoutePurpose,
     /// Whether an automatic group on this path may align UDP and TCP exits.
     align_udp: bool,
-    /// Balance keys of the admitted flow; absent for previews and infrastructure.
+    /// Admitted application flows retain their keys even on DNS ports.
+    /// Previews and internal resolver requests have no application identity.
     keys: Option<balance::Keys>,
 }
 
@@ -3208,7 +3209,7 @@ impl EngineState {
         }
         let resolve = |name: &str| match network {
             Network::Tcp if target.port == 53 => {
-                self.resolve_tcp_route(name, None, RoutePurpose::Infrastructure, None)
+                self.resolve_tcp_route(name, None, RoutePurpose::Infrastructure, keys)
             }
             Network::Tcp => self.resolve_tcp_route(name, None, RoutePurpose::Application, keys),
             Network::Udp => self.resolve_udp_route_keyed(name, None, target.port, keys),
