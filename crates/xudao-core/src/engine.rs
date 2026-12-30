@@ -752,6 +752,12 @@ impl RunningServer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = live.engine.current();
+        // Compare the effective topology, including the same optional fallbacks
+        // used when the caller passed its original Config to Engine::new.
+        #[cfg(target_os = "linux")]
+        let mut config = config;
+        #[cfg(target_os = "linux")]
+        normalize_tun_ebpf(&mut config)?;
         validate_reload_topology(&current.config, &config, live.embedded)?;
         if live.embedded {
             validate_embedded_config(&config)?;
@@ -1802,6 +1808,14 @@ fn compile_fast_path_plan(rules: &RuleEngine, config: &Config) -> Option<FastPat
 }
 
 #[cfg(target_os = "linux")]
+fn normalize_tun_ebpf(config: &mut Config) -> Result<(), CoreError> {
+    if let Some(warning) = config.normalize_tun_ebpf()? {
+        tracing::warn!("{warning}");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 fn reject_unsupported_fast_path(state: &EngineState) -> Result<(), CoreError> {
     let ebpf = &state.config.ebpf;
     if !ebpf.any_attachment_requested() {
@@ -2459,9 +2473,12 @@ impl EngineState {
         previous: Option<&Self>,
     ) -> Result<Arc<Self>, CoreError> {
         #[cfg(target_os = "linux")]
-        config
-            .validate_routing()
-            .map_err(|error| CoreError::InvalidConfig(error.to_string()))?;
+        {
+            normalize_tun_ebpf(&mut config)?;
+            config
+                .validate_routing()
+                .map_err(|error| CoreError::InvalidConfig(error.to_string()))?;
+        }
         config
             .validate_provider_routes()
             .map_err(|error| CoreError::InvalidConfig(error.to_string()))?;
