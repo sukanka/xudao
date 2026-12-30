@@ -41,6 +41,8 @@ use crate::stream_transport::{
 use crate::vless;
 use crate::{BuildResult, MAX_CONFIG_BYTES, warn_extra};
 
+mod subscription;
+
 const MAX_PROVIDER_PROXIES: usize = 100_000;
 const MAX_PROVIDER_OVERRIDE_BYTES: usize = 1024;
 
@@ -3404,11 +3406,23 @@ fn convert_proxy_providers(
                 })?,
             }
         } else {
-            crate::yaml::load(&text).map_err(|error| {
-                ConfigError::Invalid(format!(
-                    "proxy provider `{name}` failed to parse provider document: {error}"
-                ))
-            })?
+            match subscription::convert_provider_body(&name, &text)? {
+                Some(body) => {
+                    for (reason, count) in body.skipped {
+                        warnings.push(format!(
+                            "proxy provider `{name}` skipped {count} subscription line(s): {reason}"
+                        ));
+                    }
+                    MihomoProviderDocument {
+                        proxies: body.proxies,
+                    }
+                }
+                None => crate::yaml::load(&text).map_err(|error| {
+                    ConfigError::Invalid(format!(
+                        "proxy provider `{name}` failed to parse provider document: {error}"
+                    ))
+                })?,
+            }
         };
         if document.proxies.len() > MAX_PROVIDER_PROXIES {
             return Err(ConfigError::Invalid(format!(
