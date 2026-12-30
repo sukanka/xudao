@@ -100,6 +100,7 @@ impl Listing {
                         | "tcp_socket_owner"
                         | "stale_tcp"
                         | "strict_output"
+                        | "strict_egress"
                         | "direct"
                 )
             {
@@ -138,6 +139,7 @@ impl Listing {
             ("postrouting_udp", socket),
             ("output_filter", output_filter),
             ("strict_output", strict_output),
+            ("strict_egress", strict_output),
             ("output_tcp", tcp_socket),
             ("input_tcp", tcp_socket),
             ("postrouting_tcp", tcp_socket),

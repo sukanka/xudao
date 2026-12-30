@@ -23,6 +23,7 @@ const UDP_RULE_PRIORITY: &str = "110";
 const BYPASS4_SET: &str = "bypass4";
 const ADMISSION_CHAIN: &str = "ebpf_admit";
 const STRICT_OUTPUT_CHAIN: &str = "strict_output";
+const STRICT_EGRESS_CHAIN: &str = "strict_egress";
 const TABLE_OWNER: &str = "xudao-datapath";
 const TCP_REDIRECT_COMMENT: &str = "xudao local tcp redirect";
 // Reserve these label indices across restarts, including builds without
@@ -1045,16 +1046,21 @@ fn capture_script(
     let uid_scope = uid_scope_rules(scope);
     let (route_v4, route_v6) = route_scope_rules(scope);
     let local_scope = format!("{uid_scope}{route_v4}{route_v6}");
-    let forwarded_scope = format!(
+    let mut forwarded_scope = format!(
         "{}{}{route_v4}{route_v6}",
         interface_scope_rules(scope),
         mac_scope_rules(scope)
     );
+    // The reply to a bypassed flow arrives on a different interface and has
+    // the opposite destination. Do not capture it as a new inbound flow.
+    if !forwarded_scope.is_empty() || !capture.route_exclude().is_empty() {
+        forwarded_scope.push_str("        ct state established ct direction reply return\n");
+    }
     let strict_output = if switches.strict_route {
         // With the DNS service absent, plain DNS must keep working or the host
         // loses name resolution entirely. With it present, both output NAT and
         // the UDP route hook handle local DNS before this chain.
-        strict_output_chain(&v4, &v6, dns.is_none(), &local_scope)
+        strict_output_chain(&v4, &v6, dns.is_none(), &local_scope, capture, &tcp)
     } else {
         String::new()
     };
@@ -1226,17 +1232,19 @@ fn dns_nat_rules(dns: Option<DnsRedirect>) -> String {
 fn dns_udp_bypass(dns: Option<DnsRedirect>) -> String {
     match dns {
         Some(dns) => format!(
-            "        meta nfproto ipv4 meta l4proto udp udp dport 53 return\n        meta nfproto ipv6 meta l4proto udp udp dport 53 return\n        meta l4proto udp udp dport {dns_port} fib daddr type local return\n        meta l4proto udp udp sport 53 return\n",
+            "        meta nfproto ipv4 meta l4proto udp udp dport 53 return\n        meta nfproto ipv6 meta l4proto udp udp dport 53 return\n        meta l4proto udp udp dport {dns_port} fib daddr type local return\n        meta l4proto udp ct direction reply udp sport 53 return\n",
             dns_port = dns.port
         ),
-        None => "        meta l4proto udp udp dport 53 return\n        meta l4proto udp udp sport 53 return\n".to_string(),
+        None => "        meta l4proto udp udp dport 53 return\n        meta l4proto udp ct direction reply udp sport 53 return\n".to_string(),
     }
 }
 
 /// An established UDP tuple can carry more original-direction queries. Only
 /// conntrack's reply direction distinguishes the two legs of a 53-to-53 flow.
 fn dns_prerouting_rules(targets: Option<DnsTargets>, ipv6: bool, tun: bool) -> String {
-    let mut rules = "        meta l4proto udp udp sport 53 udp dport != 53 return\n".to_string();
+    let mut rules =
+        "        meta l4proto udp ct direction reply udp sport 53 udp dport != 53 return\n"
+            .to_string();
     let Some(targets) = targets else {
         rules.push_str("        meta l4proto udp udp dport 53 return\n");
         return rules;
@@ -1304,14 +1312,72 @@ const STRICT_FORWARDED: &str = concat!(
 /// related replies keep their path. Everything else (ICMP echo, other
 /// protocols, and new TCP/UDP in an uncaptured family) is rejected instead of
 /// leaking out of the main routing table.
-fn strict_output_chain(v4: &str, v6: &str, allow_dns: bool, scope: &str) -> String {
+fn strict_output_chain(
+    v4: &str,
+    v6: &str,
+    allow_dns: bool,
+    scope: &str,
+    capture: Capture<'_>,
+    _tcp: &TcpRules,
+) -> String {
     let dns = if allow_dns {
         "        meta l4proto { tcp, udp } th dport 53 return\n"
     } else {
         ""
     };
+    // Postrouting sees the actual device for both local and forwarded packets.
+    // Match only exact capture marks. Socket request marks have their own
+    // postrouting guards, and unrelated marks can share the policy mask.
+    let mut requests = String::new();
+    let tun_guard = match capture {
+        Capture::Tun(tun) => {
+            requests.push_str(&format!("        meta mark {UDP_MARK:#x} return\n"));
+            format!(
+                "        meta mark {UDP_MARK:#x} oifname != \"{}\" drop\n",
+                tun.device
+            )
+        }
+        #[cfg(feature = "ebpf")]
+        Capture::Socket(_) => {
+            requests.push_str(&format!(
+                "        meta l4proto udp meta mark {:#x} return\n",
+                udp_socket::REQUEST
+            ));
+            String::new()
+        }
+        Capture::Tcp => String::new(),
+    };
+    #[cfg(feature = "ebpf")]
+    if !_tcp.selection.is_empty() {
+        requests.push_str(&format!(
+            "        meta l4proto tcp meta mark {:#x} return\n",
+            tcp_socket::REQUEST_MARK
+        ));
+    }
     format!(
-        "\n    chain {STRICT_OUTPUT_CHAIN} {{\n        type filter hook output priority 0; policy accept;\n        meta mark {MARK:#x} return\n        meta mark {UDP_MARK:#x} return\n        meta mark {OUTBOUND_MARK:#x} return\n        ct mark & {DIRECT_MARK:#x} == {DIRECT_MARK:#x} return\n        oifname \"lo\" return\n        fib daddr type local return\n        ip daddr 255.255.255.255 return\n        ip daddr {{ {v4} }} return\n        ip6 daddr {{ {v6} }} return\n{scope}{dns}        icmp type {{ destination-unreachable, time-exceeded, parameter-problem }} return\n        icmpv6 type {{ destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit, nd-router-advert, nd-redirect }} return\n        ct state established,related return\n        reject\n    }}\n"
+        r#"
+    chain {STRICT_OUTPUT_CHAIN} {{
+        type filter hook output priority 0; policy accept;
+        meta mark {MARK:#x} return
+{requests}        meta mark {OUTBOUND_MARK:#x} return
+        ct mark & {DIRECT_MARK:#x} == {DIRECT_MARK:#x} return
+        oifname "lo" return
+        fib daddr type local return
+        ip daddr 255.255.255.255 return
+        ip daddr {{ {v4} }} return
+        ip6 daddr {{ {v6} }} return
+{scope}{dns}        icmp type {{ destination-unreachable, time-exceeded, parameter-problem }} return
+        icmpv6 type {{ destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit, nd-router-advert, nd-redirect }} return
+        ct state established,related return
+        reject
+    }}
+
+    chain {STRICT_EGRESS_CHAIN} {{
+        type filter hook postrouting priority filter; policy accept;
+        oifname "lo" return
+        meta mark {MARK:#x} drop
+{tun_guard}    }}
+"#
     )
 }
 
@@ -2029,7 +2095,7 @@ mod tests {
         assert!(before.contains("ip daddr @bypass4 return"));
         assert!(rules.contains("203.0.113.0/24"));
         assert!(before.contains("2001:db8::/32"));
-        assert!(before.contains("udp sport 53 udp dport != 53 return"));
+        assert!(before.contains("ct direction reply udp sport 53 udp dport != 53 return"));
         assert!(!pre.contains("udp sport 53 return"));
         assert!(!pre.contains("udp dport 53 return"));
         assert!(!pre.contains("ct state established return"));
@@ -2245,7 +2311,7 @@ mod tests {
         assert!(forwarded.ends_with("        reject"));
         let ordered = [
             "meta mark 0x1 return",
-            "udp sport 53 udp dport != 53 return",
+            "ct direction reply udp sport 53 udp dport != 53 return",
             "tproxy ip to :7891 accept",
             "reject",
         ]
