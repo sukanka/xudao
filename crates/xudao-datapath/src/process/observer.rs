@@ -174,6 +174,31 @@ mod tests {
 
     #[test]
     fn observer_withholds_executable_after_tuple_reuse_during_scan() {
+        // A sibling test can spawn a process that holds the client socket until
+        // exec, even with CLOEXEC. Open both sockets in an isolated test process.
+        const CHILD: &str = "XUDAO_OBSERVER_REUSE_CHILD";
+        const DONE: &str = "observer tuple replacement verified";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "process::observer::tests::observer_withholds_executable_after_tuple_reuse_during_scan",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .expect("start isolated observer fixture");
+            assert!(output.status.success(), "{output:?}");
+            // An obsolete exact filter would succeed with zero tests.
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                stderr.lines().filter(|line| *line == DONE).count(),
+                1,
+                "{output:?}"
+            );
+            return;
+        }
+
         let bind = || UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind fixture");
         let server = bind();
         let client = bind();
@@ -236,5 +261,6 @@ mod tests {
         let after = lookup(ProcessProtocol::Udp, local, remote).expect("replacement socket");
         assert!(replacement.is_some() && after.uid == socket.uid && after.cookie != socket.cookie);
         assert!(reply.is_none());
+        eprintln!("{DONE}");
     }
 }
