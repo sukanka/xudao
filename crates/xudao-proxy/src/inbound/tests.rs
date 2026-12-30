@@ -448,7 +448,7 @@ async fn udp_ack_at_deadline_and_blocked_success_reply_both_unregister() {
                 .clone()
                 .associate(&mut control, source.ip(), 0, None, false)
                 .await
-                .map(Request::UdpAssociate)
+                .map(|registration| Request::UdpAssociate(registration, None))
         };
         let mut setup = Box::pin(complete_handshake(
             handshake,

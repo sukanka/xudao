@@ -48,13 +48,18 @@ use xudao_proxy::probe;
 use xudao_proxy::sniff;
 use xudao_proxy::{
     ConnectionMeta, Dialer, HostResolver, Hysteria2HopConfig, Hysteria2Outbound, InboundType,
-    KeepAliveOptions, Outbound as ProxyOutbound, ProxyError, SmuxPool,
+    IngressMetadata, KeepAliveOptions, Outbound as ProxyOutbound, ProxyError, SmuxPool,
     StreamTransport as ProxyTransport, Target, TargetHost, TcpOptions, TrafficHandler,
     TuicOutbound, UdpCounters, UdpFlow, UdpSession, WsOptions as ProxyWsOptions, udp,
 };
 use xudao_rules::{
     DomainMatcher, Engine as RuleEngine, Flow, Network, Rule, compile_fast_path_with_endpoints,
 };
+
+tokio::task_local! {
+    /// Verified ingress facts of the connection or flow handled on this task.
+    static INGRESS: IngressMetadata;
+}
 
 #[cfg(target_os = "linux")]
 use crate::egress::{Egress, EgressMonitor};
@@ -3062,11 +3067,17 @@ impl EngineState {
         dst_ip: Option<IpAddr>,
         meta: &ConnectionMeta,
     ) -> balance::Keys {
+        // The verified identity is scoped to this flow's task. Paths without
+        // an ingress context (transparent datapath, retries) have none.
+        let user = INGRESS
+            .try_with(|ingress| ingress.in_user.clone())
+            .ok()
+            .flatten();
         balance::Keys::new(
             host,
             dst_ip,
             Some(meta.source.ip()),
-            inbound_user(meta),
+            user.as_deref(),
             self.has_hashed_balance,
         )
     }
@@ -5419,14 +5430,6 @@ async fn setup_until<T>(
         .map_err(|_| ProxyError::Timeout("outbound setup [outbound-setup-timeout]".into()))?
 }
 
-/// Authenticated identity of the inbound client, when the datapath carries it.
-///
-/// XUD-918 supplies this metadata. Wiring it is a one-line change here: return
-/// the authenticated user from `ConnectionMeta`; no selection code changes.
-fn inbound_user(_meta: &ConnectionMeta) -> Option<&str> {
-    None
-}
-
 // A client-supplied domain is not necessarily a hostname. Never print userinfo,
 // paths or control characters, even when routing leaves the target untouched.
 fn tcp_log_host(host: &str) -> &str {
@@ -5817,6 +5820,23 @@ impl TrafficHandler for Engine {
         state.handle_tcp(target, stream, meta, inbound_type).await
     }
 
+    async fn handle_tcp_with_ingress(
+        &self,
+        target: Target,
+        stream: xudao_proxy::BoxedPeekableStream,
+        meta: ConnectionMeta,
+        ingress: IngressMetadata,
+    ) -> xudao_proxy::Result<()> {
+        let inbound_type = ingress.inbound_type;
+        let state = self.current();
+        INGRESS
+            .scope(
+                ingress,
+                state.handle_tcp(target, stream, meta, inbound_type),
+            )
+            .await
+    }
+
     async fn handle_udp(
         &self,
         flow: UdpFlow,
@@ -5841,6 +5861,28 @@ impl TrafficHandler for Engine {
                 udp::InboundPackets::Plain(packets),
                 udp::OutboundReplies::Plain(replies),
                 inbound_type,
+            )
+            .await
+    }
+
+    async fn handle_udp_with_ingress(
+        &self,
+        flow: UdpFlow,
+        packets: mpsc::Receiver<Vec<u8>>,
+        replies: mpsc::Sender<Vec<u8>>,
+        ingress: IngressMetadata,
+    ) -> xudao_proxy::Result<()> {
+        let inbound_type = ingress.inbound_type;
+        let state = self.current();
+        INGRESS
+            .scope(
+                ingress,
+                state.handle_udp(
+                    flow,
+                    udp::InboundPackets::Plain(packets),
+                    udp::OutboundReplies::Plain(replies),
+                    inbound_type,
+                ),
             )
             .await
     }
