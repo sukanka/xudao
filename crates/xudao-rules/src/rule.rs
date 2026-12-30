@@ -1537,9 +1537,10 @@ struct EvalContext {
 ///
 /// A destination address decides the predicate directly. Without one,
 /// `no_resolve` misses immediately; otherwise a resolved memo is copied into
-/// the effective flow, only the first reached predicate requests one lookup,
-/// and the state after an attempted lookup keeps an `IP-ASN` demand fail-closed
-/// while plain predicates miss.
+/// the effective flow and only the first reached predicate requests one lookup.
+/// After that attempt, a reached `IP-ASN` demand stays fail-closed, an ordinary
+/// predicate is decided false, and an intentionally suppressed lookup stays
+/// unknown for every predicate.
 /// `fail_closed` marks an `IP-ASN` condition, whose failed lookup stops routing.
 fn ip_predicate(
     flow: &mut Flow<'_>,
@@ -1557,11 +1558,12 @@ fn ip_predicate(
                 Eval::Decided(decide(address))
             }
             None if context.allow_ip => Eval::NeedsIp(fail_closed),
-            // Nothing can be looked up again. An IP-ASN demand keeps its
-            // fail-closed outcome instead of degrading into a later rule;
-            // a plain predicate only misses. A disabled lookup (a
-            // destination rewrite) is unknown for every predicate.
+            // Nothing can be looked up again. A reached IP-ASN demand keeps its
+            // fail-closed outcome; an ordinary predicate is decided false from
+            // the failed attempt; a suppressed rewrite lookup is unknown so a
+            // negated condition cannot become true without evidence.
             None if context.ip_failed && fail_closed => Eval::NeedsIp(true),
+            None if context.ip_failed => Eval::Decided(false),
             None => Eval::Unknown,
         },
     }
@@ -1583,7 +1585,9 @@ pub struct OrderedMatch {
     pub start: usize,
     pub memo: Option<IpAddr>,
     pub allow_ip: bool,
-    /// The one destination lookup already completed without an address.
+    /// The one destination lookup already completed without an address. An
+    /// ordinary predicate is decided false from it; a reached `IP-ASN` demand
+    /// stays fail-closed.
     pub ip_failed: bool,
     pub process_ready: bool,
 }

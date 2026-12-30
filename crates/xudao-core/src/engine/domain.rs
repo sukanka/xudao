@@ -47,7 +47,8 @@ pub(super) struct FlowTarget {
     quic_host_eligible: bool,
     /// The original destination was an authoritative Fake-IP reverse mapping,
     /// so a separate numeric wire target may be resolved after admission.
-    /// Cleared if policy explicitly resolves the name through IP-ASN.
+    /// Cleared once policy attempts a destination rule lookup, whether that
+    /// attempt succeeds or misses, so the name is never resolved twice.
     pub(super) wire_target: bool,
     #[cfg(target_os = "linux")]
     domain: DomainMetadata,
@@ -341,6 +342,11 @@ impl EngineState {
                             continue;
                         }
                         attempted = true;
+                        // A rule-triggered lookup consumes the one numeric
+                        // opportunity for this flow, even when it fails: a later
+                        // non-strict miss must not start a second protected
+                        // Hysteria2 wire lookup for the same name.
+                        lookup.flow.wire_target = false;
                         let host = lookup
                             .flow
                             .host
@@ -383,10 +389,6 @@ impl EngineState {
                             ordered.start = index;
                             continue;
                         };
-                        // The flow already entered destination DNS. A second
-                        // protected lookup could pick a different address, so keep
-                        // the admitted remote domain for the wire on this flow.
-                        lookup.flow.wire_target = false;
                         ordered.memo = Some(address);
                         ordered.start = index;
                         ordered.allow_ip = false;
