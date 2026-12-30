@@ -10,6 +10,9 @@ mod provider_refresh;
 mod sniffer;
 pub mod tracker;
 
+pub use engine::dashboard::{
+    DashboardControl, DashboardError, DashboardRuntimeStatus, RuntimeSettings,
+};
 #[cfg(target_os = "linux")]
 pub use engine::profile::{ProfileStore, ProfileWriter};
 pub use engine::{CoreError, Engine, ProxyView, QuicFallbackSnapshot, RunningServer};

@@ -71,6 +71,7 @@ use crate::tracker::{ConnectionInfo, ConnectionNetwork, MAX_TRACKED_CONNECTIONS,
 
 mod access;
 mod backup;
+pub(crate) mod dashboard;
 mod domain;
 #[cfg(all(test, target_os = "linux"))]
 mod domain_tests;
@@ -570,6 +571,7 @@ enum ReloadPolicy {
 struct RunningControl {
     generation: Weak<Mutex<RunningGeneration>>,
     updates: ProviderUpdates,
+    dashboard: Option<Arc<dashboard::DashboardControl>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -725,14 +727,15 @@ impl RunningServer {
 
     /// Install a prepared load and its staged caches as one generation.
     pub fn reload_prepared(&mut self, prepared: PreparedConfig) -> Result<(), CoreError> {
-        let config = prepared.loaded.config.clone();
-        self.reload_with(config, || {
-            let publication = prepared.begin_publication()?;
-            publication.publish(prepared)?;
-            Ok(publication)
-        })
+        let generation = Arc::downgrade(&self.generation);
+        let mut live = self
+            .generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        live.reload_prepared_locked(prepared, &generation)
     }
 
+    #[cfg(test)]
     fn reload_with(
         &mut self,
         config: Config,
@@ -747,33 +750,12 @@ impl RunningServer {
         policy: ReloadPolicy,
         publish: impl FnOnce() -> Result<ProviderCachePublication, ConfigError>,
     ) -> Result<(), CoreError> {
+        let generation = Arc::downgrade(&self.generation);
         let mut live = self
             .generation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current = live.engine.current();
-        validate_reload_topology(&current.config, &config, live.embedded)?;
-        if live.embedded {
-            validate_embedded_config(&config)?;
-            require_embedded_socket_protection(&live.engine.shared.sockets)?;
-        } else if policy != ReloadPolicy::Standard {
-            return Err(CoreError::Unsupported(
-                "profile reload requires an embedded server".into(),
-            ));
-        }
-        let state = EngineState::build(config, Arc::clone(&live.engine.shared), None)?;
-        if policy == ReloadPolicy::RefreshProfile {
-            let mode = current.mode();
-            if mode != current.profile_mode {
-                state.set_mode(mode, None).map_err(CoreError::Unsupported)?;
-            }
-        }
-        let staged = live.prepare_kernel(&current, &state)?;
-        let _publication = live.publish_reload(&current, staged, publish)?;
-        current.retire();
-        live.install_state(&current, &state, staged, policy);
-        live.start_updates(&state.config, Arc::downgrade(&self.generation));
-        Ok(())
+        live.reload_locked(config, policy, publish, &generation)
     }
 
     /// Only live Linux capture or guarded acceleration needs a periodic check.
@@ -837,6 +819,59 @@ impl RunningServer {
 }
 
 impl RunningGeneration {
+    /// The reload transaction. The caller holds the generation lock.
+    fn reload_locked(
+        &mut self,
+        config: Config,
+        policy: ReloadPolicy,
+        publish: impl FnOnce() -> Result<ProviderCachePublication, ConfigError>,
+        generation: &Weak<Mutex<Self>>,
+    ) -> Result<(), CoreError> {
+        let current = self.engine.current();
+        validate_reload_topology(&current.config, &config, self.embedded)?;
+        if self.embedded {
+            validate_embedded_config(&config)?;
+            require_embedded_socket_protection(&self.engine.shared.sockets)?;
+        } else if policy != ReloadPolicy::Standard {
+            return Err(CoreError::Unsupported(
+                "profile reload requires an embedded server".into(),
+            ));
+        }
+        let state = EngineState::build(config, Arc::clone(&self.engine.shared), None)?;
+        if policy == ReloadPolicy::RefreshProfile {
+            let mode = current.mode();
+            if mode != current.profile_mode {
+                state.set_mode(mode, None).map_err(CoreError::Unsupported)?;
+            }
+        }
+        let staged = self.prepare_kernel(&current, &state)?;
+        let _publication = self.publish_reload(&current, staged, publish)?;
+        current.retire();
+        self.install_state(&current, &state, staged, policy);
+        self.start_updates(&state.config, generation.clone());
+        Ok(())
+    }
+
+    /// Install a prepared configuration while the caller already holds the
+    /// generation lock, for dashboard reloads.
+    pub(crate) fn reload_prepared_locked(
+        &mut self,
+        prepared: PreparedConfig,
+        generation: &Weak<Mutex<Self>>,
+    ) -> Result<(), CoreError> {
+        let config = prepared.loaded.config.clone();
+        self.reload_locked(
+            config,
+            ReloadPolicy::Standard,
+            || {
+                let publication = prepared.begin_publication()?;
+                publication.publish(prepared)?;
+                Ok(publication)
+            },
+            generation,
+        )
+    }
+
     fn start_updates(&mut self, config: &Config, generation: Weak<Mutex<Self>>) {
         let task = ProviderRefreshTask::spawn(
             config,
@@ -844,6 +879,14 @@ impl RunningGeneration {
             generation.clone(),
             self.observer.clone(),
         );
+        // A dashboard controller survives reloads and provider refreshes.
+        let dashboard = self
+            .engine
+            .running
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|control| control.dashboard.clone());
         // Enqueueing a PUT must not block a Tokio thread on fsync or reload.
         *self
             .engine
@@ -852,6 +895,7 @@ impl RunningGeneration {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(RunningControl {
             generation: generation.clone(),
             updates: task.updates(),
+            dashboard,
         });
         self.refresh = Some(task);
         #[cfg(target_os = "linux")]
