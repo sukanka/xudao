@@ -458,9 +458,45 @@ struct MihomoDns {
     #[serde(default, alias = "cache-size")]
     cache_max_size: Option<i64>,
     #[serde(default)]
-    fallback_filter: Option<serde_yaml_ng::Value>,
+    fallback_filter: Option<MihomoFallbackFilter>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_yaml_ng::Value>,
+}
+
+/// Raw `dns.fallback-filter` section shared by the YAML, TOML and native
+/// overlay frontends.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) struct MihomoFallbackFilter {
+    #[serde(default)]
+    geoip: Option<bool>,
+    #[serde(default, alias = "geoip_code")]
+    geoip_code: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_dns_list")]
+    geosite: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_dns_list")]
+    ipcidr: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_dns_list")]
+    domain: Vec<String>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_yaml_ng::Value>,
+}
+
+impl MihomoFallbackFilter {
+    /// Validate this section into the shared DNS model.
+    pub(crate) fn into_config(
+        self,
+        warnings: &mut Vec<String>,
+    ) -> Result<crate::model::FallbackFilterConfig, ConfigError> {
+        crate::warn_extra(warnings, "dns.fallback-filter", &self.extra);
+        crate::dns_conf::parse_fallback_filter(crate::dns_conf::RawFallbackFilter {
+            geoip: self.geoip,
+            geoip_code: self.geoip_code,
+            geosite: self.geosite,
+            ipcidr: self.ipcidr,
+            domain: self.domain,
+        })
+    }
 }
 
 // YAML coerces scalars such as `false` into strings when decoding String directly.
@@ -726,6 +762,7 @@ impl MihomoConfig {
         if let Some(servers) = dns.fallback {
             yaml.fallback = servers;
         }
+        yaml.fallback_filter = dns.fallback_filter.or(yaml.fallback_filter.take());
         if let Some(servers) = dns.default_nameservers {
             yaml.default_nameserver = servers;
         }
@@ -4300,9 +4337,10 @@ fn convert_dns(
         MIHOMO_DNS_CACHE_DEFAULT,
         "dns.cache-max-size",
     )?;
-    if dns.fallback_filter.is_some() {
-        warnings.push("dns.fallback-filter is ignored".to_string());
-    }
+    let fallback_filter = dns
+        .fallback_filter
+        .map(|filter| filter.into_config(warnings))
+        .transpose()?;
 
     Ok(DnsConfig {
         enable: dns.enable.unwrap_or(true),
@@ -4312,6 +4350,7 @@ fn convert_dns(
         ipv6: dns.ipv6.unwrap_or(false),
         nameservers: parse_servers(&dns.nameserver, "dns.nameserver")?,
         fallback: parse_servers(&dns.fallback, "dns.fallback")?,
+        fallback_filter,
         fake_ip_range,
         fake_ip_filter_mode,
         fake_ip_filter: dns.fake_ip_filter,
