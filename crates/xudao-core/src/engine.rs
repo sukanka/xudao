@@ -674,6 +674,8 @@ pub(crate) struct RunningGeneration {
     #[cfg(target_os = "linux")]
     _hybrid: Option<xudao_datapath::tun::HybridServer>,
     #[cfg(target_os = "linux")]
+    fake_capture_pending: bool,
+    #[cfg(target_os = "linux")]
     _egress: Option<EgressMonitor>,
     dns: Option<DnsService<EngineState>>,
     refresh: Option<ProviderRefreshTask>,
@@ -839,7 +841,15 @@ impl RunningServer {
                     }
                     _ => CoreError::Capture(error),
                 };
-                if let Some(hybrid) = &live._hybrid {
+                if live.fake_capture_pending {
+                    // A failed post-handoff refinement leaves the safe staged
+                    // union in place. Retry from the live allocator once. A
+                    // second failure follows normal capture-loss shutdown.
+                    let current = live.current();
+                    live.refine_fake_capture(&current)?;
+                }
+                if let Some(hybrid) = &mut live._hybrid {
+                    hybrid.release_expired_fake_ip_guard();
                     hybrid.check_capture().map_err(capture_error)?;
                 }
                 for server in &live._tproxy {
@@ -1003,16 +1013,12 @@ impl RunningGeneration {
                 "routing mode changed during provider validation",
             ));
         }
-        let staged = if current.needs_kernel_update(&state) {
-            self.prepare_kernel(current, &state).map_err(|_| {
-                ProviderRefreshError::new(
-                    "provider-generation-rejected",
-                    "kernel rejected the provider routing generation",
-                )
-            })?
-        } else {
-            KernelStage::default()
-        };
+        let staged = self.prepare_data_kernel(current, &state).map_err(|_| {
+            ProviderRefreshError::new(
+                "provider-generation-rejected",
+                "kernel rejected the provider routing generation",
+            )
+        })?;
         let warnings = std::mem::take(&mut prepared.warnings);
         prepared
             .publish(|| self.install_data_state(current, &state, staged))
@@ -1033,11 +1039,7 @@ impl RunningGeneration {
         if !Arc::ptr_eq(current, &self.engine.current()) || state.config.mode != current.mode() {
             return Ok(false);
         }
-        let staged = if current.needs_kernel_update(state) {
-            self.prepare_kernel(current, state)?
-        } else {
-            KernelStage::default()
-        };
+        let staged = self.prepare_data_kernel(current, state)?;
         prepared
             .publish(|| {
                 Self::retire_and_inherit_health(current, state);
@@ -1091,6 +1093,23 @@ impl RunningGeneration {
         }
     }
 
+    fn prepare_data_kernel(
+        &mut self,
+        current: &EngineState,
+        state: &EngineState,
+    ) -> Result<KernelStage, CoreError> {
+        if current.needs_kernel_update(state) {
+            return self.prepare_kernel(current, state);
+        }
+        // An unchanged eBPF plan does not establish that the live nft sets
+        // still cover the allocator shared by a provider or geo publication.
+        #[cfg(target_os = "linux")]
+        if !self.embedded && (!current.fake_capture.is_empty() || self.fake_capture_pending) {
+            self.refine_fake_capture(current)?;
+        }
+        Ok(KernelStage::default())
+    }
+
     fn prepare_kernel(
         &mut self,
         _previous: &EngineState,
@@ -1121,11 +1140,16 @@ impl RunningGeneration {
         Ok(staged)
     }
 
+    #[cfg(target_os = "linux")]
+    fn refine_fake_capture(&mut self, state: &EngineState) -> Result<(), CoreError> {
+        let result = set_fake_capture(self._hybrid.as_mut(), &mut self._tproxy, state, None);
+        self.fake_capture_pending = result.is_err();
+        result
+    }
+
     fn restore_kernel(&mut self, _previous: &EngineState, _staged: KernelStage) {
         #[cfg(target_os = "linux")]
-        if let Err(error) =
-            set_fake_capture(self._hybrid.as_mut(), &mut self._tproxy, _previous, None)
-        {
+        if let Err(error) = self.refine_fake_capture(_previous) {
             tracing::error!(%error, "cannot restore the previous Fake-IP capture ranges");
         }
         #[cfg(all(target_os = "linux", feature = "ebpf"))]
@@ -1335,8 +1359,7 @@ impl RunningGeneration {
         // All active and potentially held networks were staged before publication.
         // Failure to refine them to exact deadlines leaves conservative capture.
         #[cfg(target_os = "linux")]
-        if let Err(error) = set_fake_capture(self._hybrid.as_mut(), &mut self._tproxy, state, None)
-        {
+        if let Err(error) = self.refine_fake_capture(state) {
             tracing::warn!(%error, "retaining staged Fake-IP capture ranges");
         }
         // New flows must see the reverse map before DNS can issue its first new answer.
@@ -2383,6 +2406,8 @@ impl Engine {
                 #[cfg(target_os = "linux")]
                 _hybrid: None,
                 #[cfg(target_os = "linux")]
+                fake_capture_pending: false,
+                #[cfg(target_os = "linux")]
                 _egress: None,
                 dns,
                 refresh: None,
@@ -2637,6 +2662,7 @@ impl Engine {
                 restore_scope_attempts: Default::default(),
                 _tproxy: tproxy,
                 _hybrid: hybrid,
+                fake_capture_pending: false,
                 _egress: egress,
                 dns,
                 refresh: None,
@@ -7154,6 +7180,7 @@ mod tests {
             restore_scope_attempts: Default::default(),
             _tproxy: Vec::new(),
             _hybrid: None,
+            fake_capture_pending: false,
             _egress: None,
             dns: None,
             refresh: None,
