@@ -5983,7 +5983,11 @@ fn build_resolver(
 ) -> Result<Resolver, CoreError> {
     let dns = &config.dns;
     let geosites = load_dns_geosites(config, rules)?;
-    let fallback_filter = build_dns_fallback_filter(dns, load_dns_fallback_geoip(config)?);
+    let fallback_filter = if dns.fallback.is_empty() {
+        None
+    } else {
+        build_dns_fallback_filter(dns, load_dns_fallback_geoip(config)?)
+    };
 
     let mut nameservers = dns_server_values(&dns.nameservers);
     let mut proxy_server_nameservers = dns_server_values(&dns.proxy_server_nameservers);

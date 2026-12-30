@@ -42,7 +42,10 @@ impl Database {
 
     fn required(self, config: &Config, rules: &[Rule]) -> bool {
         match self {
-            Self::Ip => rules.iter().any(|rule| geo::rule_needs_geoip(rule, true)),
+            Self::Ip => {
+                rules.iter().any(|rule| geo::rule_needs_geoip(rule, true))
+                    || config.dns.fallback_country().is_some()
+            }
             Self::Site => {
                 rules.iter().any(|rule| geo::rule_needs_geosite(rule, true))
                     || !config.dns.geosite_codes().is_empty()
@@ -60,6 +63,7 @@ pub(crate) struct ManagedGeo {
     allow_refresh: bool,
     pub(crate) pending: [bool; 2],
     pub(crate) dns: Option<Arc<DnsGeoSites>>,
+    pub(crate) fallback_geoip: Option<Arc<xudao_rules::IpMatcher>>,
 }
 
 impl ManagedGeo {
@@ -93,6 +97,7 @@ impl ManagedGeo {
             allow_refresh: false,
             pending: [false; 2],
             dns: None,
+            fallback_geoip: None,
         };
         let required = Database::ALL.map(|db| geo.required(db, config, &config.rules));
         if !required.contains(&true) {
@@ -361,11 +366,18 @@ impl ManagedGeo {
         if db == Database::Site {
             self.dns =
                 geo::compile_dns_geosites(&config.dns, &rules, true, load_site)?.map(Arc::new);
+        } else {
+            self.fallback_geoip = geo::compile_dns_geoip(&config.dns, |codes| {
+                geo::decode_geoip_data(bytes, &"from the managed cache", codes).map(Some)
+            })?;
         }
         Ok(rules)
     }
 
     pub(crate) fn prepare_dns(&mut self, config: &Config) -> Result<(), ConfigError> {
+        if self.fallback_geoip.is_none() && !self.pending[Database::Ip.index()] {
+            self.fallback_geoip = geo::compile_dns_geoip(&config.dns, |codes| self.load_ip(codes))?;
+        }
         if self.dns.is_none() && !self.pending[Database::Site.index()] {
             let available = self.paths[Database::Site.index()].is_some()
                 || self.entry(Database::Site).is_some();
@@ -537,6 +549,11 @@ impl Config {
         }
         if changed[Database::Site.index()] {
             geo.dns = None;
+        }
+        if changed[Database::Ip.index()] {
+            geo.fallback_geoip = None;
+        }
+        if changed.contains(&true) {
             geo.prepare_dns(&config)?;
         }
         let mut source = (**source).clone();

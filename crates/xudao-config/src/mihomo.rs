@@ -867,6 +867,8 @@ pub(crate) fn parse_with_files(
         None => error.into_config_error(),
     })?;
     let mut warnings = Vec::new();
+    // A DNS section supplied entirely by a TOML overlay keeps native defaults.
+    let yaml_dns = raw.dns.is_some();
     let yaml_names = raw.proxy_groups.iter().map(|group| &group.name);
     let (native, group_order, native_group_names) = if let Some(overlay) = overlay {
         let mut native = native::parse_input(&overlay.toml, true, files, &mut warnings)?;
@@ -1091,7 +1093,7 @@ pub(crate) fn parse_with_files(
         )?;
     }
     files.inputs.get_mut().top_level_proxies = top_level_proxies;
-    let mut dns = convert_dns(raw.dns, raw.hosts, &mut warnings)?;
+    let mut dns = convert_dns(raw.dns, raw.hosts, yaml_dns, &mut warnings)?;
     dns.validate_strict()?;
     files.set_download_policy(
         tun.as_ref().is_some_and(|tun| tun.enable)
@@ -4259,6 +4261,7 @@ fn expand_group(
 fn convert_dns(
     dns: Option<MihomoDns>,
     raw_hosts: BTreeMap<String, HostsValue>,
+    yaml_dns: bool,
     warnings: &mut Vec<String>,
 ) -> Result<DnsConfig, ConfigError> {
     let hosts = parse_hosts(raw_hosts, "hosts")?;
@@ -4337,10 +4340,12 @@ fn convert_dns(
         MIHOMO_DNS_CACHE_DEFAULT,
         "dns.cache-max-size",
     )?;
+    let fallback = parse_servers(&dns.fallback, "dns.fallback")?;
     let fallback_filter = dns
         .fallback_filter
         .map(|filter| filter.into_config(warnings))
-        .transpose()?;
+        .transpose()?
+        .or_else(|| (yaml_dns && !fallback.is_empty()).then(Default::default));
 
     Ok(DnsConfig {
         enable: dns.enable.unwrap_or(true),
@@ -4349,7 +4354,7 @@ fn convert_dns(
         mode,
         ipv6: dns.ipv6.unwrap_or(false),
         nameservers: parse_servers(&dns.nameserver, "dns.nameserver")?,
-        fallback: parse_servers(&dns.fallback, "dns.fallback")?,
+        fallback,
         fallback_filter,
         fake_ip_range,
         fake_ip_filter_mode,

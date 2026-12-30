@@ -328,28 +328,49 @@ impl Config {
     /// `GeoIP.dat` supplies that country; the caller warns and the resolver
     /// keeps the primary answer instead of guessing the country.
     pub fn dns_fallback_geoip_matcher(&self) -> Result<Option<Arc<IpMatcher>>, ConfigError> {
-        let Some(filter) = self
-            .dns
-            .fallback_filter
+        #[cfg(target_os = "linux")]
+        if let Some(geo) = self
+            .provider_source
             .as_ref()
-            .filter(|filter| filter.geoip)
-        else {
-            return Ok(None);
-        };
-        let code = filter.geoip_code.to_ascii_uppercase();
-        let Some(path) = discover_geoip_path(self.geoip_path.as_deref(), None) else {
-            return Ok(None);
-        };
-        let codes = BTreeSet::from([code.clone()]);
-        let mut entries = load_geoip(&path, &codes)?;
-        if entries.is_empty() {
-            return Ok(None);
+            .and_then(|source| source.managed_geo.as_ref())
+        {
+            return Ok(geo.fallback_geoip.clone());
         }
-        compile_geoip(&mut entries, &code).map(Some)
+        // Use the path resolved by the loader, including private descriptors.
+        compile_dns_geoip(&self.dns, |codes| {
+            self.geoip_path
+                .as_deref()
+                .map(|path| load_geoip(path, codes))
+                .transpose()
+        })
     }
 }
 
+pub(crate) fn compile_dns_geoip(
+    dns: &DnsConfig,
+    load: impl FnOnce(&BTreeSet<String>) -> Result<Option<GeoIpEntries>, ConfigError>,
+) -> Result<Option<Arc<IpMatcher>>, ConfigError> {
+    let Some(country) = dns.fallback_country() else {
+        return Ok(None);
+    };
+    let code = country.to_ascii_uppercase();
+    let Some(mut entries) = load(&BTreeSet::from([code.clone()]))? else {
+        return Ok(None);
+    };
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    compile_geoip(&mut entries, &code).map(Some)
+}
+
 impl DnsConfig {
+    pub(crate) fn fallback_country(&self) -> Option<&str> {
+        self.fallback_filter
+            .as_ref()
+            .filter(|filter| !self.fallback.is_empty() && filter.geoip)
+            .map(|filter| filter.geoip_code.as_str())
+    }
+
     pub fn geosite_codes(&self) -> BTreeSet<String> {
         self.fake_ip_filter
             .iter()
@@ -361,6 +382,7 @@ impl DnsConfig {
             .chain(
                 self.fallback_filter
                     .iter()
+                    .filter(|_| !self.fallback.is_empty())
                     .flat_map(|filter| filter.geosite.iter().cloned()),
             )
             .collect()
