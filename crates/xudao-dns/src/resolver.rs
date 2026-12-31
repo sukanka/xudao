@@ -1415,7 +1415,14 @@ impl Resolver {
 
     pub fn domain_for_ip(&self, address: IpAddr) -> Option<String> {
         self.fake.as_ref()?;
-        self.fake_pools.pools.lock().ok()?.domain_for_ip(address)
+        let domain = self.fake_pools.pools.lock().ok()?.domain_for_ip(address)?;
+        if domain.is_ascii() {
+            return Some(domain);
+        }
+        // Fake-IP filters and persisted mappings use Unicode. Routing and
+        // proxy handshakes need the same ASCII labels as the DNS wire name.
+        let name = Name::from_utf8(&domain).ok()?;
+        Some(name.to_ascii())
     }
 
     /// The original IPv4-only API for existing consumers.
