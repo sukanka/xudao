@@ -788,16 +788,33 @@ async fn http_handshake(
         return Ok((target, InboundType::Https, None, in_user));
     }
 
-    // Absolute-form requests are valid for a proxy. Without a policy and
-    // without proxy credentials the head is forwarded exactly as before. A
+    // Absolute-form requests with ASCII authorities pass through unchanged
+    // without a policy or proxy credentials. A
     // skip-auth request that still carries credentials is sanitized so they can
     // never reach the origin.
     let sanitize = auth.is_some() || exempt || secure_http::carries_credentials(&head);
     match http::parse_forward_target(request.target) {
         Ok(target) => {
-            let (prefix, in_user) = if sanitize {
+            // A Unicode authority needs the same ASCII spelling for the
+            // origin request and for proxy routing.
+            let idn = request.target.split_once("://").and_then(|(_, rest)| {
+                let authority = rest.split(['/', '?', '#']).next()?;
+                if authority.is_ascii() {
+                    return None;
+                }
+                let ascii = if authority.contains(':') {
+                    target.authority()
+                } else {
+                    match &target.host {
+                        TargetHost::Domain(name) => name.clone(),
+                        TargetHost::Ip(ip) => ip.to_string(),
+                    }
+                };
+                Some((authority, ascii))
+            });
+            let (prefix, in_user) = if sanitize || idn.is_some() {
                 let (sanitized, body_length, in_user) =
-                    secure_http::authorize_absolute(stream, &head, auth).await?;
+                    secure_http::authorize_absolute(stream, &head, auth, idn).await?;
                 (Some((sanitized, body_length)), in_user)
             } else {
                 (None, None)

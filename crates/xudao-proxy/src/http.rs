@@ -89,10 +89,14 @@ pub(crate) fn parse_forward_target(uri: &str) -> Result<Target> {
 }
 
 fn parse_host(host: &str) -> Result<TargetHost> {
-    if host.is_empty() || !host.is_ascii() {
+    if host.is_empty() {
         return Err(ProxyError::Protocol(
             "HTTP target host is empty or not ASCII".to_string(),
         ));
+    }
+    if !host.is_ascii() {
+        // Target::new applies strict IDNA validation before routing.
+        return Ok(TargetHost::Domain(host.to_owned()));
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(TargetHost::Ip(ip));

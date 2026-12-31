@@ -272,6 +272,7 @@ pub(crate) async fn authorize_absolute(
     stream: &mut TcpStream,
     head: &[u8],
     verifier: Option<&dyn InboundAuthenticator>,
+    idn: Option<(&str, String)>,
 ) -> Result<(Vec<u8>, usize, Option<Arc<str>>)> {
     let parsed = match parse_strict(head) {
         Ok(parsed) => parsed,
@@ -351,10 +352,20 @@ pub(crate) async fn authorize_absolute(
 
     // The body is streamed, so reserve for the sanitized head only.
     let mut sanitized = Vec::with_capacity(head.len() + 64);
-    sanitized.extend_from_slice(parsed.request_line.as_bytes());
+    if let Some((original, ascii)) = &idn {
+        let line = parsed.request_line.replacen(original, ascii, 1);
+        sanitized.extend_from_slice(line.as_bytes());
+        sanitized.extend_from_slice(b"\r\nHost: ");
+        sanitized.extend_from_slice(ascii.as_bytes());
+    } else {
+        sanitized.extend_from_slice(parsed.request_line.as_bytes());
+    }
     sanitized.extend_from_slice(b"\r\n");
     for header in &parsed.headers {
         let name = header.name.to_ascii_lowercase();
+        if idn.is_some() && name == "host" {
+            continue;
+        }
         if matches!(
             name.as_str(),
             "connection"
