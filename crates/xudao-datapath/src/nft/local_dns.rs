@@ -10,6 +10,13 @@ use super::{
     DataPathError, DnsRedirect, MARK, NFT_PROGRAM, OUTBOUND_MARK, TABLE_NAME, UDP_MARK, health,
 };
 
+// A local DNS server can also be a client of the same remote server. Only
+// inspect the flags word after the UDP header and DNS ID when the datagram
+// includes a complete fixed header. QR must be set and reserved Z clear.
+// Separate bit tests keep nft's JSON readback from collapsing a disjoint mask.
+const DNS_RESPONSE: &str =
+    "udp sport 53 udp dport 53 udp length >= 20 @th,80,8 & 0x80 != 0 @th,88,8 & 0x40 == 0";
+
 pub(super) fn chains(dns: DnsRedirect, managed: bool) -> String {
     // NAT runs only for the first packet of a tuple. Key the original leg by
     // the actual listener port. The reply lookup must stay in the default
@@ -38,6 +45,14 @@ pub(super) fn chains(dns: DnsRedirect, managed: bool) -> String {
         .into_iter()
         .chain(managed.then_some(UDP_MARK))
     {
+        // A managed TUN query keeps the default zone. An opposite request
+        // can reuse its reply leg, leaving a server answer classified as a
+        // new query. Neither direct delivery nor another hijack is safe.
+        if mark == UDP_MARK {
+            bypass.push_str(&format!(
+                "        meta mark {mark:#x} ct direction original {DNS_RESPONSE} counter drop\n"
+            ));
+        }
         // An old default-zone REDIRECT can outlive an upgrade. Its mapping
         // cannot be safely changed or deleted on behalf of a marked socket.
         bypass.push_str(&format!(
@@ -49,18 +64,25 @@ pub(super) fn chains(dns: DnsRedirect, managed: bool) -> String {
     } else {
         ""
     };
+    // Let a possible 53-to-53 answer find its ordinary reply binding. This
+    // never authorizes direct delivery on its own. A query classified as the
+    // reply of a live reverse tuple cannot be redirected safely, so refuse it.
     format!(
         r#"
     chain dns_zone {{
         type filter hook output priority raw; policy accept;
         meta mark {MARK:#x} return
         meta mark {OUTBOUND_MARK:#x} return
+        {DNS_RESPONSE} return
 {tun}{zone}    }}
 
     chain dns_guard {{
         type filter hook output priority dstnat + 1; policy accept;
         meta l4proto != udp return
         meta mark {MARK:#x} return
+        ct direction reply meta mark {OUTBOUND_MARK:#x} return
+        ct direction reply {DNS_RESPONSE} return
+        ct direction reply udp sport 53 udp dport 53 counter drop
         ct direction reply return
         ct original proto-dst != 53 return
 {bypass}        udp dport 53 ct state invalid drop
