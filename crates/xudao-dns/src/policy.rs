@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use hickory_proto::rr::domain::Label;
 use xudao_rules::DomainMatcher;
 
 use crate::error::DnsError;
@@ -11,6 +12,9 @@ const MAX_HOSTNAME_BYTES: usize = 253;
 
 fn normalize<'a>(domain: &'a str, buffer: &'a mut [u8; MAX_HOSTNAME_BYTES]) -> Cow<'a, str> {
     let domain = domain.trim().trim_end_matches('.');
+    if !domain.is_ascii() {
+        return Cow::Owned(normalize_labels(domain));
+    }
     if !domain.bytes().any(|byte| byte.is_ascii_uppercase()) {
         return Cow::Borrowed(domain);
     }
@@ -25,11 +29,29 @@ fn normalize<'a>(domain: &'a str, buffer: &'a mut [u8; MAX_HOSTNAME_BYTES]) -> C
 }
 
 fn normalize_pattern(domain: &str) -> String {
-    domain
-        .trim()
-        .trim_start_matches('.')
-        .trim_end_matches('.')
-        .to_ascii_lowercase()
+    normalize_labels(domain.trim().trim_matches('.'))
+}
+
+// Convert literal IDN labels without interpreting wildcard or suffix syntax.
+pub(crate) fn normalize_labels(domain: &str) -> String {
+    if domain.is_ascii() {
+        return domain.to_ascii_lowercase();
+    }
+    let mut result = String::with_capacity(domain.len());
+    for (index, label) in domain.split('.').enumerate() {
+        if index != 0 {
+            result.push('.');
+        }
+        if !label.is_ascii()
+            && let Ok(encoded) = Label::from_utf8(label)
+        {
+            result.push_str(&encoded.to_ascii());
+        } else {
+            result.push_str(label);
+        }
+    }
+    result.make_ascii_lowercase();
+    result
 }
 
 fn label_count(domain: &str) -> usize {

@@ -101,13 +101,19 @@ impl HostsTable {
 }
 
 fn normalize(name: &str) -> String {
-    name.trim().trim_end_matches('.').to_ascii_lowercase()
+    crate::policy::normalize_labels(name.trim().trim_end_matches('.'))
 }
 
 fn lookup_name<'a>(name: &'a str, buffer: &'a mut [u8; MAX_HOST_NAME_BYTES]) -> Option<&'a str> {
     let name = name.trim().trim_end_matches('.');
     if name.is_empty() || name.len() > buffer.len() {
         return None;
+    }
+    if !name.is_ascii() {
+        let ascii = normalize(name);
+        let bytes = buffer.get_mut(..ascii.len())?;
+        bytes.copy_from_slice(ascii.as_bytes());
+        return std::str::from_utf8(bytes).ok();
     }
     if !name.bytes().any(|byte| byte.is_ascii_uppercase()) {
         return Some(name);

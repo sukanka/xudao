@@ -357,6 +357,12 @@ impl<A: PoolAddress> Pool<A> {
             if !next.usable(address) || (expires_ms <= wall && answer_until_ms <= wall) {
                 continue;
             }
+            // Older profiles keyed IDNs by their Unicode display names.
+            let domain = if !domain.is_ascii() && valid_domain(&domain) {
+                crate::policy::normalize_labels(&domain)
+            } else {
+                domain
+            };
             if expires_ms.saturating_sub(snapshot.saved_ms) > next.mapping_ttl.as_millis() as u64
                 || answer_until_ms.saturating_sub(snapshot.saved_ms) > 60_000
                 || next.forward.contains_key(domain.as_str())
@@ -371,6 +377,7 @@ impl<A: PoolAddress> Pool<A> {
             }
             let answer_until = now + Duration::from_millis(answer_until_ms.saturating_sub(wall));
             if expires_ms <= wall
+                || !domain.is_ascii()
                 || !valid_domain(&domain)
                 || !eligible(&domain)
                 || next.forward.len() == next.max_entries

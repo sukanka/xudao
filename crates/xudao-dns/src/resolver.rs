@@ -1407,6 +1407,13 @@ impl Resolver {
     }
 
     fn try_fake_ip_for(&self, domain: &str) -> Result<Option<IpAddr>, DnsError> {
+        let ascii;
+        let domain = if domain.is_ascii() {
+            domain
+        } else {
+            ascii = parse_domain(domain)?.to_ascii();
+            &ascii
+        };
         if domain.is_empty() || !self.fake_eligible(domain) {
             return Ok(None);
         }
@@ -1415,14 +1422,7 @@ impl Resolver {
 
     pub fn domain_for_ip(&self, address: IpAddr) -> Option<String> {
         self.fake.as_ref()?;
-        let domain = self.fake_pools.pools.lock().ok()?.domain_for_ip(address)?;
-        if domain.is_ascii() {
-            return Some(domain);
-        }
-        // Fake-IP filters and persisted mappings use Unicode. Routing and
-        // proxy handshakes need the same ASCII labels as the DNS wire name.
-        let name = Name::from_utf8(&domain).ok()?;
-        Some(name.to_ascii())
+        self.fake_pools.pools.lock().ok()?.domain_for_ip(address)
     }
 
     /// The original IPv4-only API for existing consumers.
@@ -3209,9 +3209,17 @@ fn with_alpn(base: &ClientConfig, alpn: &[u8]) -> Arc<ClientConfig> {
     Arc::new(config)
 }
 
+fn parse_domain(domain: &str) -> Result<Name, DnsError> {
+    if domain.is_ascii() {
+        Name::from_ascii(domain)
+    } else {
+        Name::from_utf8(domain)
+    }
+    .map_err(|error| DnsError::Invalid(format!("invalid domain `{domain}`: {error}")))
+}
+
 fn build_query(domain: &str, qtype: RecordType) -> Result<Message, DnsError> {
-    let name = Name::from_ascii(domain)
-        .map_err(|error| DnsError::Invalid(format!("invalid domain `{domain}`: {error}")))?;
+    let name = parse_domain(domain)?;
     let mut message = recursive_query(name, qtype);
     let mut edns = Edns::new();
     edns.set_max_payload(1232);
@@ -3259,7 +3267,7 @@ fn hosts_cname(query: &Query, target: Name) -> Record {
 }
 
 fn normalize_name(name: &Name) -> String {
-    name.to_utf8().trim_end_matches('.').to_ascii_lowercase()
+    name.to_ascii().trim_end_matches('.').to_ascii_lowercase()
 }
 
 /// The mihomo address exchange also handles explicit CNAME questions.
