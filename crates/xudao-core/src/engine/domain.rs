@@ -68,22 +68,31 @@ pub(super) struct Lookup {
 }
 
 impl EngineState {
+    fn configured_host<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> Result<(&'a str, Option<IpAddr>), ProxyError> {
+        let dns = &self.config.dns;
+        if !dns.use_hosts || (dns.hosts.is_empty() && dns.host_aliases.is_empty()) {
+            return Ok((name, None));
+        }
+        let (host, address) = self.resolver.explicit_host(name);
+        if address.is_some_and(|ip| self.resolver.is_fake_ip(ip)) {
+            return Err(ProxyError::Protocol(
+                "configured host points to a fake IP".into(),
+            ));
+        }
+        Ok((host, address))
+    }
+
     pub(super) fn lookup_target(&self, target: Target) -> Result<Lookup, ProxyError> {
         #[cfg(target_os = "linux")]
         let target = canonical_target(target);
         let original_ip = target.ip();
         let mut target = target;
         let mut configured_ip = None;
-        if let TargetHost::Domain(name) = &mut target.host
-            && self.config.dns.use_hosts
-            && (!self.config.dns.hosts.is_empty() || !self.config.dns.host_aliases.is_empty())
-        {
-            let (host, address) = self.resolver.explicit_host(name);
-            if address.is_some_and(|ip| self.resolver.is_fake_ip(ip)) {
-                return Err(ProxyError::Protocol(
-                    "configured host points to a fake IP".into(),
-                ));
-            }
+        if let TargetHost::Domain(name) = &mut target.host {
+            let (host, address) = self.configured_host(name)?;
             if host != name {
                 *name = host.to_owned();
             }
@@ -309,6 +318,13 @@ impl EngineState {
             return Err(ProxyError::Rejected);
         }
         self.resolve_domain(&mut lookup, sniffed);
+        if lookup.rewrite
+            && let Some(host) = lookup.flow.host.as_deref()
+        {
+            // Keep the observed HTTP Host or SNI for domain rules, even
+            // when a configured alias supplies a numeric dial target.
+            lookup.configured_ip = self.configured_host(host)?.1;
+        }
         #[cfg(target_os = "linux")]
         let mode = lookup.mode;
         #[cfg(not(target_os = "linux"))]
@@ -529,15 +545,12 @@ impl EngineState {
             ingress: policy.ingress,
             ..rule_flow(&flow.target, flow.host.as_deref(), meta, network)
         };
-        if let Some(address) = lookup.configured_ip {
-            tuple.dst_ip = Some(address);
-        }
-        // Ordinary HTTP/TLS overrides match the same domain-only tuple as the dialer.
+        // A rewrite discards the original IP and never triggers a DNS lookup.
         if lookup.rewrite {
-            tuple.dst_ip = None;
-        }
-        if lookup.rewrite {
+            tuple.dst_ip = lookup.configured_ip;
             ordered.allow_ip = false;
+        } else if let Some(address) = lookup.configured_ip {
+            tuple.dst_ip = Some(address);
         }
         let skip_udp = policy.admission.is_some();
         let matched = if self.rules.needs_lazy_ip() {
@@ -613,6 +626,7 @@ impl EngineState {
             DomainStatus::Conflict if config.conflicting_metadata.is_some() => {
                 // A definite IP policy authorizes only the original destination.
                 lookup.rewrite = false;
+                lookup.configured_ip = None;
                 config
                     .conflicting_metadata
                     .as_deref()
