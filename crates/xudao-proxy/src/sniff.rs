@@ -171,17 +171,25 @@ pub struct Sniffed {
 /// Returns `None` for non-TLS records, truncated input, malformed lengths, a
 /// missing/invalid SNI, or input larger than [`MAX_TLS_SNIFF`].
 pub fn parse_tls_client_hello(data: &[u8]) -> Option<Sniffed> {
-    if data.len() < 5 || data.len() > MAX_TLS_SNIFF {
+    let TlsRecords::Complete(records) = tls_records(data) else {
         return None;
+    };
+    let mut reader = Reader::new(records);
+    reader.take(3)?;
+    let size = usize::from(reader.u16()?);
+    let first = reader.take(size)?;
+    if reader.remaining() == 0 {
+        return parse_client_hello_handshake(first, SniffProtocol::Tls);
     }
-    if data[0] != TLS_RECORD_HANDSHAKE || data[1] != 0x03 || data[2] > 0x04 {
-        return None;
+    // Only a complete multi-record hello needs a contiguous copy.
+    let mut hello = Vec::with_capacity(records.len());
+    hello.extend_from_slice(first);
+    while reader.remaining() > 0 {
+        reader.take(3)?;
+        let size = usize::from(reader.u16()?);
+        hello.extend_from_slice(reader.take(size)?);
     }
-    let record_len = usize::from(u16::from_be_bytes([data[3], data[4]]));
-    if record_len < 4 || data.len() < 5 + record_len {
-        return None;
-    }
-    parse_client_hello_handshake(&data[5..5 + record_len], SniffProtocol::Tls)
+    parse_client_hello_handshake(&hello, SniffProtocol::Tls)
 }
 
 fn parse_client_hello_handshake(data: &[u8], protocol: SniffProtocol) -> Option<Sniffed> {
@@ -319,31 +327,66 @@ pub fn sniff_udp(data: &[u8], protocols: &[SniffProtocol]) -> Option<Sniffed> {
 
 fn may_reveal_more(protocols: &[SniffProtocol], data: &[u8]) -> bool {
     protocols.iter().any(|protocol| match protocol {
-        SniffProtocol::Tls => tls_incomplete(data),
+        SniffProtocol::Tls => matches!(tls_records(data), TlsRecords::Incomplete),
         SniffProtocol::Http => http_incomplete(data),
         SniffProtocol::Dns => dns::tcp_incomplete(data),
         SniffProtocol::Quic => false,
     })
 }
 
-fn tls_incomplete(data: &[u8]) -> bool {
-    let Some(first) = data.first() else {
-        return true;
-    };
-    if *first != TLS_RECORD_HANDSHAKE {
-        return false;
+enum TlsRecords<'a> {
+    Incomplete,
+    Invalid,
+    Complete(&'a [u8]),
+}
+
+// A ClientHello can span records, including its four-byte handshake header.
+fn tls_records(data: &[u8]) -> TlsRecords<'_> {
+    if data.len() > MAX_TLS_SNIFF {
+        return TlsRecords::Invalid;
     }
-    if data.len() < 5 {
-        return true;
+    let mut offset = 0;
+    let mut payload = 0;
+    let mut header = [0u8; 4];
+    loop {
+        let rest = &data[offset..];
+        if rest
+            .first()
+            .is_some_and(|kind| *kind != TLS_RECORD_HANDSHAKE)
+            || offset + 5 >= MAX_TLS_SNIFF
+        {
+            return TlsRecords::Invalid;
+        }
+        if rest.len() < 5 {
+            return TlsRecords::Incomplete;
+        }
+        let size = usize::from(u16::from_be_bytes([rest[3], rest[4]]));
+        let end = offset + 5 + size;
+        if rest[1] != 0x03 || rest[2] > 0x04 || size == 0 || end > MAX_TLS_SNIFF {
+            return TlsRecords::Invalid;
+        }
+        let Some(record) = data.get(offset + 5..end) else {
+            return TlsRecords::Incomplete;
+        };
+        if payload < header.len() {
+            let count = (header.len() - payload).min(size);
+            header[payload..payload + count].copy_from_slice(&record[..count]);
+            if header[0] != TLS_HANDSHAKE_CLIENT_HELLO {
+                return TlsRecords::Invalid;
+            }
+        }
+        payload += size;
+        if payload >= header.len() {
+            let len = u32::from_be_bytes([0, header[1], header[2], header[3]]) as usize + 4;
+            if payload >= len {
+                return TlsRecords::Complete(&data[..end]);
+            }
+            if end + 5 + (len - payload) > MAX_TLS_SNIFF {
+                return TlsRecords::Invalid;
+            }
+        }
+        offset = end;
     }
-    if data[1] != 0x03 || data[2] > 0x04 {
-        return false;
-    }
-    let record_len = usize::from(u16::from_be_bytes([data[3], data[4]]));
-    if !(4..=MAX_TLS_SNIFF - 5).contains(&record_len) {
-        return false;
-    }
-    data.len() < 5 + record_len
 }
 
 fn http_incomplete(data: &[u8]) -> bool {
