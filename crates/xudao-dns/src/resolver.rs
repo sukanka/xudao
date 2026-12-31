@@ -44,7 +44,7 @@ mod proxy_cache;
 
 use proxy_cache::{Begin, ProxyCache, ProxyCacheKey, cacheable_ttl};
 
-const HOSTS_TTL: u32 = 60;
+const HOSTS_TTL: u32 = 10;
 const BOOTSTRAP_CACHE_CAPACITY: usize = 256;
 const BOOTSTRAP_DEFAULT_TTL: u32 = 300;
 const BOOTSTRAP_MIN_TTL: u32 = 30;
@@ -439,6 +439,14 @@ impl QueryAnswer {
             message,
             addresses: Vec::new(),
         }
+    }
+
+    fn hosts(mut message: Message) -> Self {
+        // A local hosts record is authoritative. An upstream AD bit cannot
+        // authenticate an alias we inserted in front of its answer.
+        message.metadata.authoritative = true;
+        message.metadata.authentic_data = false;
+        Self::local(message)
     }
 
     fn into_wire(self) -> Result<Vec<u8>, DnsError> {
@@ -1484,7 +1492,7 @@ impl Resolver {
     ) -> Option<Message> {
         let query = request.queries.first()?;
         #[cfg(target_os = "linux")]
-        let evidence = answers::address_question(request).map(|query| query.name().to_ascii());
+        let evidence = query.name().to_ascii();
         let mut response = None;
         for &address in addresses {
             let data = match (query.query_type, address) {
@@ -1496,9 +1504,7 @@ impl Resolver {
                 .get_or_insert_with(|| synth_response(request, None))
                 .add_answer(Record::from_rdata(query.name().clone(), HOSTS_TTL, data));
             #[cfg(target_os = "linux")]
-            if let Some(name) = &evidence {
-                self.learn_host(name, address);
-            }
+            self.learn_host(&evidence, address);
             #[cfg(not(target_os = "linux"))]
             self.domain_map.insert(address, _name, HOSTS_TTL);
         }
@@ -1557,32 +1563,34 @@ impl Resolver {
             .first()
             .ok_or_else(|| DnsError::Invalid("DNS request has no query".to_string()))?;
         let name = normalize_name(query.name());
-        let single_in = request.queries.len() == 1 && query.query_class == DNSClass::IN;
+        let single_in = request.metadata.op_code == OpCode::Query
+            && request.queries.len() == 1
+            && query.query_class == DNSClass::IN;
 
         if single_in
             && query.query_type == RecordType::CNAME
             && let Some(target) = self.hosts.alias(&name)
         {
             let cname = hosts_cname(query, alias_name(target)?);
-            return Ok(QueryAnswer::local(synth_response(request, Some(cname))));
+            return Ok(QueryAnswer::hosts(synth_response(request, Some(cname))));
         }
-        if matches!(query.query_type, RecordType::A | RecordType::AAAA) {
+        if single_in && matches!(query.query_type, RecordType::A | RecordType::AAAA) {
             match self.hosts.lookup(&name) {
                 Some(HostMatch::Addresses(addresses)) => {
                     if let Some(response) = self.hosts_response(request, &name, addresses) {
-                        return Ok(QueryAnswer::local(response));
+                        return Ok(QueryAnswer::hosts(response));
                     }
                     // A client gets NODATA for a known host's missing family
                     // in every DNS mode. Internal resolve() may still look up
                     // the requested family through the usual real DNS policy.
-                    if client_query && answers::address_question(request).is_some() {
-                        return Ok(QueryAnswer::local(synth_response(request, None)));
+                    if client_query {
+                        return Ok(QueryAnswer::hosts(synth_response(request, None)));
                     }
                 }
-                Some(HostMatch::Alias(target)) if single_in => {
+                Some(HostMatch::Alias(target)) => {
                     return self.resolve_wire_alias(request, target, client_query).await;
                 }
-                _ => {}
+                None => {}
             }
         }
         if client_query
@@ -1619,9 +1627,11 @@ impl Resolver {
                 .message
         };
         response.queries.clone_from(&request.queries);
-        response.metadata.authentic_data = false;
+        // A cached target response can belong to a different client's query.
+        response.metadata.recursion_desired = request.metadata.recursion_desired;
+        response.metadata.checking_disabled = request.metadata.checking_disabled;
         response.answers.insert(0, cname);
-        Ok(QueryAnswer::local(response))
+        Ok(QueryAnswer::hosts(response))
     }
 
     async fn resolve_upstream(
