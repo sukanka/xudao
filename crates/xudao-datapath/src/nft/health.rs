@@ -111,6 +111,8 @@ impl Listing {
                     rule.chain.as_str(),
                     "prerouting"
                         | "output_nat"
+                        | "dns_zone"
+                        | "dns_guard"
                         | "output_udp"
                         | "output_filter"
                         | "input_udp"

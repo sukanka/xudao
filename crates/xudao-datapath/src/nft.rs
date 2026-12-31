@@ -36,6 +36,7 @@ mod fake_ip;
 #[cfg(feature = "ebpf")]
 mod fast_path;
 mod health;
+mod local_dns;
 #[cfg(feature = "ebpf")]
 mod local_tcp;
 mod policy;
@@ -375,6 +376,7 @@ pub(crate) struct Guard {
     handle: Option<u64>,
     fake_ranges: fake_ip::Ranges,
     rules: Vec<health::Rule>,
+    local_dns: Option<local_dns::Reservation>,
     routes: Vec<PolicyRoute>,
     // Retain a dormant socket claim until both links and all routes are gone.
     hold_reservation: bool,
@@ -423,16 +425,22 @@ impl Guard {
     }
 
     fn activate(mut self) -> Result<Self, DataPathError> {
-        if self.hold_reservation {
+        if self.hold_reservation || self.local_dns.is_some() {
             // An administrator may have activated or replaced the reservation
             // during attachment. Stop potentially active hooks on every error.
+            let sockets = self.hold_reservation;
             self.hold_reservation = false;
             let deadline = health::deadline();
-            policy::check(&self.routes, deadline)?;
-            #[cfg(feature = "ebpf")]
-            {
-                self.check_links()?;
-                self.sockets.recheck(&self, deadline)?;
+            if sockets {
+                policy::check(&self.routes, deadline)?;
+                #[cfg(feature = "ebpf")]
+                {
+                    self.check_links()?;
+                    self.sockets.recheck(&self, deadline)?;
+                }
+            }
+            if let Some(dns) = &self.local_dns {
+                dns.check(deadline)?;
             }
             current_table(deadline)?.check_dormant(&self.owner, self.handle, &self.rules)?;
         }
@@ -443,6 +451,9 @@ impl Guard {
     pub(crate) fn check_capture(&self) -> Result<(), DataPathError> {
         let deadline = health::deadline();
         current_table(deadline)?.check(&self.owner, self.handle, &self.rules)?;
+        if let Some(dns) = &self.local_dns {
+            dns.check(deadline)?;
+        }
         self.fake_ranges.check(deadline)?;
         policy::check(&self.routes, deadline)?;
         #[cfg(feature = "ebpf")]
@@ -817,7 +828,9 @@ fn prepare_capture(
     switches: CaptureSwitches,
     scope: &CaptureScope,
 ) -> Result<Guard, DataPathError> {
-    if port == 0 && switches.routing.redirect_local() {
+    if (port == 0 && switches.routing.redirect_local())
+        || (switches.routing.auto_route() && dns.is_some_and(|dns| dns.port == 0))
+    {
         return Err(DataPathError::ZeroPort);
     }
     #[cfg(feature = "ebpf")]
@@ -863,16 +876,15 @@ fn prepare_capture(
         switches,
         scope,
     );
-    #[cfg(feature = "ebpf")]
     let mut receipt = Vec::new();
+    let local_dns = dns.filter(|_| switches.routing.auto_route());
     let synthetic_only = matches!(switches.routing, Routing::Manual { local_tcp: false })
         && !switches.strict_route
         && !block_quic;
     let stale_guard = install_capture(batch, tcp_socket || synthetic_only, |batch| {
         // Capture the rules from our transaction. A later listing alone could
         // include foreign writes that raced with the dormant table setup.
-        #[cfg(feature = "ebpf")]
-        if hold_reservation {
+        if hold_reservation || local_dns.is_some() {
             receipt = nft_batch_output(&["-a", "-e", "-s", "-j", "-f", "-"], batch)?;
             return Ok(());
         }
@@ -883,6 +895,7 @@ fn prepare_capture(
         handle: None,
         fake_ranges: fake_ip::Ranges::default(),
         rules: Vec::new(),
+        local_dns: None,
         routes: Vec::new(),
         hold_reservation,
         #[cfg(feature = "ebpf")]
@@ -901,6 +914,16 @@ fn prepare_capture(
         let (handle, rules) = socket::base_rules(&receipt, &guard.owner)?;
         guard.handle = Some(handle);
         guard.socket_rules = rules;
+    }
+    if let Some(dns) = local_dns {
+        let (handle, reservation) = local_dns::Reservation::from_echo(
+            &receipt,
+            &guard.owner,
+            dns,
+            managed_dns(capture, switches),
+        )?;
+        guard.handle = Some(handle);
+        guard.local_dns = Some(reservation);
     }
     let installed = current_table(health::deadline())?;
     if !installed.table.owned_by(&guard.owner, guard.handle) {
@@ -1074,6 +1097,11 @@ fn script(
     )
 }
 
+fn managed_dns(capture: Capture<'_>, switches: CaptureSwitches) -> bool {
+    switches.routing == Routing::Tun
+        && matches!(capture, Capture::Tun(tun) if tun.dns_targets.udp.is_some())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn capture_script(
     port: u16,
@@ -1124,6 +1152,9 @@ fn capture_script(
             &tcp_redirect,
         );
     }
+    let local_dns = dns
+        .map(|dns| local_dns::chains(dns, managed_dns(capture, switches)))
+        .unwrap_or_default();
     // Built-in LAN bypasses also have replies to non-LAN clients. Keep the
     // original direction eligible for capture, even on established UDP tuples.
     forwarded_scope.push_str("        ct state established ct direction reply return\n");
@@ -1275,7 +1306,7 @@ fn capture_script(
 {dns_nat}        {REAL4} ip daddr {{ {v4} }} return
         {REAL6} ip6 daddr {{ {v6} }} return
 {local_scope}{unsupported}{family_return}{tcp_selection}{tcp_redirect}    }}
-{udp_output}{output_filter}{strict_output}{extra_chains}{tcp_chains}}}
+{local_dns}{udp_output}{output_filter}{strict_output}{extra_chains}{tcp_chains}}}
 "#,
         fake_sets = fake_ip::SETS,
         tcp_guard = tcp.direct_guard,
