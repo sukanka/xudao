@@ -58,6 +58,7 @@ pub(super) struct FlowTarget {
 /// Drop the DNS snapshot at admission, even for a long-lived UDP flow.
 pub(super) struct Lookup {
     pub(super) flow: FlowTarget,
+    configured_ip: Option<IpAddr>,
     #[cfg(target_os = "linux")]
     dns: DomainCandidates,
     // Sniff eligibility and route selection must agree across a first-payload wait.
@@ -71,6 +72,23 @@ impl EngineState {
         #[cfg(target_os = "linux")]
         let target = canonical_target(target);
         let original_ip = target.ip();
+        let mut target = target;
+        let mut configured_ip = None;
+        if let TargetHost::Domain(name) = &mut target.host
+            && self.config.dns.use_hosts
+            && (!self.config.dns.hosts.is_empty() || !self.config.dns.host_aliases.is_empty())
+        {
+            let (host, address) = self.resolver.explicit_host(name);
+            if address.is_some_and(|ip| self.resolver.is_fake_ip(ip)) {
+                return Err(ProxyError::Protocol(
+                    "configured host points to a fake IP".into(),
+                ));
+            }
+            if host != name {
+                *name = host.to_owned();
+            }
+            configured_ip = address;
+        }
         let (target, host) = self.map_target(target)?;
         // An authoritative Fake-IP reverse mapping is the only origin that may
         // resolve a separate numeric wire target later: the target was an IP,
@@ -105,6 +123,7 @@ impl EngineState {
             _ => DomainMetadata::default(),
         };
         Ok(Lookup {
+            configured_ip,
             flow: FlowTarget {
                 target,
                 original_ip,
@@ -464,6 +483,16 @@ impl EngineState {
                 }
             })?;
         drop(admission_guard);
+        // DIRECT resolves the name against the complete address list so it
+        // retains its normal family selection and connection retries.
+        if let Some(address) = lookup.configured_ip
+            && !matches!(
+                route.outbound,
+                ProxyOutbound::Direct | ProxyOutbound::Reject
+            )
+        {
+            flow.target.host = TargetHost::Ip(address);
+        }
         Ok((flow, route))
     }
 
@@ -500,6 +529,9 @@ impl EngineState {
             ingress: policy.ingress,
             ..rule_flow(&flow.target, flow.host.as_deref(), meta, network)
         };
+        if let Some(address) = lookup.configured_ip {
+            tuple.dst_ip = Some(address);
+        }
         // Ordinary HTTP/TLS overrides match the same domain-only tuple as the dialer.
         if lookup.rewrite {
             tuple.dst_ip = None;

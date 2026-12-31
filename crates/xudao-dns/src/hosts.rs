@@ -306,11 +306,18 @@ impl ResolverHosts {
         }
     }
 
-    pub(crate) fn alias(&self, name: &str) -> Option<&str> {
+    pub(crate) fn configured_host(&self, name: &str) -> Option<HostMatch<'_>> {
         let mut buffer = [0; MAX_HOST_NAME_BYTES];
         match self.configured.find(lookup_name(name, &mut buffer)?)? {
-            HostEntry::Alias(target) => Some(target),
-            HostEntry::Addresses(_) => None,
+            HostEntry::Addresses(addresses) => Some(HostMatch::Addresses(addresses)),
+            HostEntry::Alias(target) => Some(HostMatch::Alias(target)),
+        }
+    }
+
+    pub(crate) fn alias(&self, name: &str) -> Option<&str> {
+        match self.configured_host(name)? {
+            HostMatch::Alias(target) => Some(target),
+            HostMatch::Addresses(_) => None,
         }
     }
 }
