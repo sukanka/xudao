@@ -2,8 +2,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use hickory_proto::rr::domain::Label;
-use xudao_common::domain::matches_pattern;
+use xudao_common::domain::{matches_pattern, normalize_labels};
 use xudao_rules::DomainMatcher;
 
 use crate::error::DnsError;
@@ -31,28 +30,6 @@ fn normalize<'a>(domain: &'a str, buffer: &'a mut [u8; MAX_HOSTNAME_BYTES]) -> C
 
 fn normalize_pattern(domain: &str) -> String {
     normalize_labels(domain.trim().trim_matches('.'))
-}
-
-// Convert literal IDN labels without interpreting wildcard or suffix syntax.
-pub(crate) fn normalize_labels(domain: &str) -> String {
-    if domain.is_ascii() {
-        return domain.to_ascii_lowercase();
-    }
-    let mut result = String::with_capacity(domain.len());
-    for (index, label) in domain.split('.').enumerate() {
-        if index != 0 {
-            result.push('.');
-        }
-        if !label.is_ascii()
-            && let Ok(encoded) = Label::from_utf8(label)
-        {
-            result.push_str(&encoded.to_ascii());
-        } else {
-            result.push_str(label);
-        }
-    }
-    result.make_ascii_lowercase();
-    result
 }
 
 fn label_count(domain: &str) -> usize {

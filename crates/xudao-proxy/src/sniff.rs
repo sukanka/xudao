@@ -125,7 +125,9 @@ impl SniffConfig {
             rules,
             skip_domains: skip_domains
                 .into_iter()
-                .map(|pattern| pattern.trim().trim_end_matches('.').to_ascii_lowercase())
+                .map(|pattern| {
+                    xudao_common::domain::normalize_labels(pattern.trim().trim_end_matches('.'))
+                })
                 .filter(|pattern| !pattern.is_empty())
                 .collect(),
         }

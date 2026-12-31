@@ -4358,6 +4358,7 @@ name = "xudao-common"
 version = "0.2.26"
 dependencies = [
  "http",
+ "idna",
  "socket2",
  "thiserror 2.0.21",
  "tokio",

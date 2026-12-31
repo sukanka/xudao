@@ -1,3 +1,26 @@
+/// Convert literal IDN labels without interpreting wildcard or suffix syntax.
+pub fn normalize_labels(domain: &str) -> String {
+    if domain.is_ascii() {
+        return domain.to_ascii_lowercase();
+    }
+    let mut result = String::with_capacity(domain.len());
+    for (index, label) in domain.split('.').enumerate() {
+        if index != 0 {
+            result.push('.');
+        }
+        if !label.is_ascii()
+            && let Ok(encoded) = idna::domain_to_ascii_strict(label)
+            && !encoded.contains('.')
+        {
+            result.push_str(&encoded);
+        } else {
+            result.push_str(label);
+        }
+    }
+    result.make_ascii_lowercase();
+    result
+}
+
 /// Match a normalized DNS pattern against a normalized hostname.
 /// A leading dot requires at least one additional label. A leading `+.`
 /// includes the suffix itself. Each whole-label star consumes one label.

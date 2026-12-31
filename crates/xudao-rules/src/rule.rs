@@ -241,13 +241,20 @@ impl WildcardMatcher {
                 "DOMAIN-WILDCARD pattern is empty".to_string(),
             ));
         }
-        if pattern.len() > MAX_DOMAIN_WILDCARD_BYTES {
-            return Err(RuleParseError::Invalid(format!(
+        let too_long = || {
+            RuleParseError::Invalid(format!(
                 "DOMAIN-WILDCARD pattern exceeds {MAX_DOMAIN_WILDCARD_BYTES} bytes"
-            )));
+            ))
+        };
+        if pattern.len() > MAX_DOMAIN_WILDCARD_BYTES {
+            return Err(too_long());
+        }
+        let pattern = xudao_common::domain::normalize_labels(pattern);
+        if pattern.len() > MAX_DOMAIN_WILDCARD_BYTES {
+            return Err(too_long());
         }
         Ok(Self {
-            pattern: pattern.to_ascii_lowercase().into_boxed_str(),
+            pattern: pattern.into_boxed_str(),
         })
     }
 
@@ -759,6 +766,16 @@ impl DomainMatcher {
         if pattern.len() > MAX_HOSTNAME_BYTES {
             return Err(ProviderPatternError::TooLong);
         }
+        let normalized;
+        let pattern = if pattern.is_ascii() {
+            pattern
+        } else {
+            normalized = xudao_common::domain::normalize_labels(pattern);
+            if normalized.len() > MAX_HOSTNAME_BYTES {
+                return Err(ProviderPatternError::TooLong);
+            }
+            normalized.as_str()
+        };
         let (prefix, rest) = if let Some(rest) = pattern.strip_prefix("+.") {
             (ProviderPrefix::Plus, rest)
         } else if let Some(rest) = pattern.strip_prefix('.') {
@@ -805,6 +822,11 @@ impl DomainMatcher {
 
     /// Sort and deduplicate the accumulated values.
     pub fn build(mut self) -> Self {
+        for value in self.exact.iter_mut().chain(&mut self.suffix) {
+            if !value.is_ascii() {
+                *value = xudao_common::domain::normalize_labels(value).into_boxed_str();
+            }
+        }
         sort_domain_values(&mut self.exact);
         sort_domain_values(&mut self.suffix);
         sort_domain_values(&mut self.keyword);
@@ -2595,8 +2617,24 @@ fn rule_needs_lazy_ip(rule: &Rule) -> bool {
     }
 }
 
+// Normalize once when compiling the rules, never on a connection lookup.
+fn normalize_rule_domains(rules: &mut [Rule]) {
+    for rule in rules {
+        match rule {
+            Rule::Domain { value, .. } | Rule::DomainSuffix { value, .. } if !value.is_ascii() => {
+                *value = xudao_common::domain::normalize_labels(value);
+            }
+            Rule::And { rules, .. } | Rule::Or { rules, .. } | Rule::Not { rules, .. } => {
+                normalize_rule_domains(rules);
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Engine {
-    pub fn new(rules: Vec<Rule>) -> Self {
+    pub fn new(mut rules: Vec<Rule>) -> Self {
+        normalize_rule_domains(&mut rules);
         let needs_lazy_ip = rules.iter().any(rule_needs_lazy_ip);
         Self {
             rules,

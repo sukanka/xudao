@@ -101,7 +101,7 @@ impl HostsTable {
 }
 
 fn normalize(name: &str) -> String {
-    crate::policy::normalize_labels(name.trim().trim_end_matches('.'))
+    xudao_common::domain::normalize_labels(name.trim().trim_end_matches('.'))
 }
 
 fn lookup_name<'a>(name: &'a str, buffer: &'a mut [u8; MAX_HOST_NAME_BYTES]) -> Option<&'a str> {

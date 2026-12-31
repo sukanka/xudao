@@ -359,7 +359,7 @@ impl<A: PoolAddress> Pool<A> {
             }
             // Older profiles keyed IDNs by their Unicode display names.
             let domain = if !domain.is_ascii() && valid_domain(&domain) {
-                crate::policy::normalize_labels(&domain)
+                xudao_common::domain::normalize_labels(&domain)
             } else {
                 domain
             };
