@@ -35,7 +35,9 @@ use xudao_proxy::udp::{
     self, InboundPackets, OutboundReplies, Queued, QueuedUdpHandler, UDP_CHANNEL_CAPACITY,
     UDP_IDLE_TIMEOUT, UdpFlow, UdpQueues, UdpSession,
 };
-use xudao_proxy::{ConnectionMeta, InboundType, ProxyError, Target, TargetHost, TrafficHandler};
+use xudao_proxy::{
+    ConnectionMeta, InboundType, IngressMetadata, ProxyError, Target, TargetHost, TrafficHandler,
+};
 
 use crate::nft::{self, UdpCapture};
 use crate::tproxy;
@@ -1274,6 +1276,7 @@ impl UdpRelay {
         let flow = ActiveFlow {
             generation,
             stopped,
+            dscp: parsed.dscp,
             table: Arc::clone(&self.table),
             inbound: Arc::clone(&self.inbound),
             tcp_port: self.tcp_port,
@@ -1289,6 +1292,8 @@ impl UdpRelay {
 struct ActiveFlow {
     generation: Arc<ReplyGeneration>,
     stopped: oneshot::Receiver<()>,
+    // Only the first successfully queued datagram determines ingress policy.
+    dscp: Option<u8>,
     table: Arc<Mutex<FlowTable>>,
     inbound: Arc<str>,
     tcp_port: u16,
@@ -1333,17 +1338,16 @@ impl ActiveFlow {
 
     async fn run(mut self, input: FlowInput) {
         let metadata = self.metadata();
+        let ingress = IngressMetadata {
+            dscp: self.dscp,
+            ..InboundType::Tun.into()
+        };
         let result = match input {
             FlowInput::Plain(handler, packets) => {
                 self.drive(
                     async |replies| {
                         handler
-                            .handle_udp_with_inbound_type(
-                                metadata?,
-                                packets,
-                                replies,
-                                InboundType::Tun,
-                            )
+                            .handle_udp_with_ingress(metadata?, packets, replies, ingress)
                             .await
                     },
                     UdpQueues::try_reply,
@@ -1359,11 +1363,8 @@ impl ActiveFlow {
                         match target {
                             ChargedTarget::Handler(handler) => {
                                 handler
-                                    .handle_queued_udp(
-                                        metadata?,
-                                        packets,
-                                        replies,
-                                        InboundType::Tun,
+                                    .handle_queued_udp_with_ingress(
+                                        metadata?, packets, replies, ingress,
                                     )
                                     .await
                             }
@@ -1566,6 +1567,7 @@ fn build_udp(udp: &mut [u8], source: u16, destination: u16, payload: &[u8], pseu
 struct UdpPacket<'a> {
     src: SocketAddr,
     dst: SocketAddr,
+    dscp: Option<u8>,
     payload: &'a [u8],
 }
 
@@ -1622,6 +1624,7 @@ fn parse_v4(packet: &[u8]) -> Option<UdpPacket<'_>> {
     Some(UdpPacket {
         src: SocketAddr::from((source, u16::from_be_bytes([segment[0], segment[1]]))),
         dst: SocketAddr::from((destination, u16::from_be_bytes([segment[2], segment[3]]))),
+        dscp: Some(packet[1] >> 2),
         payload: &segment[8..],
     })
 }
@@ -1659,6 +1662,7 @@ fn parse_v6(packet: &[u8]) -> Option<UdpPacket<'_>> {
     Some(UdpPacket {
         src: SocketAddr::from((source, u16::from_be_bytes([segment[0], segment[1]]))),
         dst: SocketAddr::from((destination, u16::from_be_bytes([segment[2], segment[3]]))),
+        dscp: Some(((packet[0] & 0x0f) << 2) | (packet[1] >> 6)),
         payload: &segment[8..],
     })
 }
@@ -2041,6 +2045,7 @@ mod tests {
             relay.dispatch(UdpPacket {
                 src: client,
                 dst: SocketAddr::from(([203, 0, 113, 5], port)),
+                dscp: None,
                 payload: b"data",
             })
         };

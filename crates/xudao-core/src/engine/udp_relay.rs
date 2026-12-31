@@ -14,17 +14,19 @@ const OPTIONAL_TARGET_RESOLVE_TIMEOUT: Duration = Duration::from_millis(1500);
 pub(super) struct RetryRoute<'a> {
     state: &'a EngineState,
     root: &'a str,
+    keys: Option<balance::Keys>,
     selected: Option<Arc<Selections>>,
     rule: Option<String>,
 }
 
 impl<'a> RetryRoute<'a> {
     pub(super) fn capture(state: &'a EngineState, route: &Route<'_>) -> Option<Self> {
-        route.udp.as_ref()?;
+        let keys = route.udp.as_ref()?.keys;
         let (root, _) = state.groups.get_key_value(route.groups.first()?)?;
         Some(Self {
             state,
             root,
+            keys,
             selected: None,
             rule: route.rule.clone(),
         })
@@ -46,7 +48,7 @@ impl<'a> RetryRoute<'a> {
         let _guard = state.generation_active.read().ok()?;
         let current = state.group_selection.load();
         let mut route = if current.revision == admitted.revision {
-            state.resolve_udp_route(self.root, None, port)?
+            state.resolve_udp_route_keyed(self.root, None, port, self.keys)?
         } else {
             self.resolve_after_change(admitted, &current, port)?
         };
@@ -77,19 +79,16 @@ impl<'a> RetryRoute<'a> {
             prefix.push(canonical.to_owned());
             name = admitted.member(canonical, group)?;
         }
-        let mut route = state.resolve_udp_route(name, None, port)?;
-        if prefix.len() + route.groups.len() > 16 + implicit {
-            return None;
-        }
-        // Never send the captured traffic through a newly selected inner leaf.
-        for name in &route.groups {
+        // A rejected retry must not publish a sticky choice. Check only the
+        // selected path, while the planner still owns the pending elections.
+        let mut remaining = 16 + implicit - prefix.len();
+        let mut route = state.resolve_udp_route_if(name, None, port, self.keys, |name| {
+            remaining = remaining.checked_sub(1)?;
             let group = state.groups.get(name)?;
-            if group.kind == GroupKind::Select
-                && current.member(name, group) != admitted.member(name, group)
-            {
-                return None;
-            }
-        }
+            (group.kind != GroupKind::Select
+                || current.member(name, group) == admitted.member(name, group))
+            .then_some(())
+        })?;
         prefix.append(&mut route.groups);
         route.groups = prefix;
         Some(route)

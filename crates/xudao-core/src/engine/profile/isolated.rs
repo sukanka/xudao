@@ -12,8 +12,8 @@ use xudao_config::{
 };
 use xudao_proxy::udp::{InboundPackets, OutboundReplies, QueuedUdpHandler, UdpQueues};
 use xudao_proxy::{
-    BoxedPeekableStream, ConnectionMeta, InboundType, ProxyError, Target, TcpAdmission,
-    TrafficHandler, UdpFlow,
+    BoxedPeekableStream, ConnectionMeta, InboundType, IngressMetadata, ProxyError, Target,
+    TcpAdmission, TrafficHandler, UdpFlow,
 };
 use xudao_rules::Rule;
 
@@ -301,10 +301,19 @@ impl TrafficHandler for Isolated {
         stream: BoxedPeekableStream,
         meta: ConnectionMeta,
     ) -> xudao_proxy::Result<()> {
-        require_literal(&target)?;
-        self.state
-            .handle_tcp(target, stream, meta, InboundType::Tun)
+        self.handle_tcp_with_ingress(target, stream, meta, InboundType::Tun.into())
             .await
+    }
+
+    async fn handle_tcp_with_ingress(
+        &self,
+        target: Target,
+        stream: BoxedPeekableStream,
+        meta: ConnectionMeta,
+        ingress: IngressMetadata,
+    ) -> xudao_proxy::Result<()> {
+        require_literal(&target)?;
+        self.state.handle_tcp(target, stream, meta, ingress).await
     }
 
     async fn handle_udp(
@@ -336,10 +345,19 @@ impl QueuedUdpHandler for Isolated {
         replies: OutboundReplies,
         inbound_type: InboundType,
     ) -> xudao_proxy::Result<()> {
-        require_literal(&flow.target)?;
-        self.state
-            .handle_udp(flow, packets, replies, inbound_type)
+        self.handle_queued_udp_with_ingress(flow, packets, replies, inbound_type.into())
             .await
+    }
+
+    async fn handle_queued_udp_with_ingress(
+        &self,
+        flow: UdpFlow,
+        packets: InboundPackets,
+        replies: OutboundReplies,
+        ingress: IngressMetadata,
+    ) -> xudao_proxy::Result<()> {
+        require_literal(&flow.target)?;
+        self.state.handle_udp(flow, packets, replies, ingress).await
     }
 }
 

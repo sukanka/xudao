@@ -216,10 +216,18 @@ impl Rule {
             // Keep this exhaustive so new predicates have to declare their domain dependence.
             Self::IpCidr { .. }
             | Self::RuleSet {
-                matcher: RuleSetMatcher::Ip(_),
+                matcher: RuleSetMatcher::Ip(_) | RuleSetMatcher::SrcIp(_),
                 ..
             }
             | Self::SrcIpCidr { .. }
+            | Self::IpSuffix { .. }
+            | Self::SrcIpSuffix { .. }
+            | Self::SrcGeoIp { .. }
+            | Self::SrcGeoIpSet { .. }
+            | Self::InType { .. }
+            | Self::InUser { .. }
+            | Self::Dscp { .. }
+            | Self::SrcMac { .. }
             | Self::IpAsn { .. }
             | Self::IpAsnSet { .. }
             | Self::SrcIpAsn { .. }
@@ -233,6 +241,10 @@ impl Rule {
             | Self::GeoIpSet { .. }
             | Self::ProcessName { .. }
             | Self::ProcessPath { .. }
+            | Self::ProcessNameWildcard { .. }
+            | Self::ProcessPathWildcard { .. }
+            | Self::ProcessNameRegex { .. }
+            | Self::ProcessPathRegex { .. }
             | Self::Uid { .. }
             | Self::Match { .. } => {
                 let mut requested = false;

@@ -8,7 +8,7 @@ use xudao_common::subscription::{ProviderDownload, SubscriptionInfo};
 use xudao_rules::Rule;
 
 use crate::provider_files::{CACHE_PUBLICATION, ObservedProviders, cache_conflicts_with_input};
-use crate::providers::{ProviderBehavior, ProviderFormat, parse_provider};
+use crate::providers::{ProviderBehavior, ProviderFormat, RuleSetOptions, parse_provider};
 use crate::refresh::store_provider_cache;
 use crate::subscription_cache::SubscriptionCache;
 use crate::{Config, ConfigError, ProviderCacheStatus, ProviderRefreshError, ProxyProviderKind};
@@ -112,7 +112,7 @@ struct RuleSetUse {
     name: String,
     target: String,
     range: Range<usize>,
-    no_resolve: bool,
+    options: RuleSetOptions,
     guard: Option<Rule>,
     guard_bytes: usize,
     entry_bytes: usize,
@@ -195,7 +195,7 @@ impl ProviderInputs {
         target: &str,
         start: usize,
         len: usize,
-        no_resolve: bool,
+        options: RuleSetOptions,
         guard: Option<Rule>,
     ) -> usize {
         let index = self.uses.len();
@@ -203,7 +203,7 @@ impl ProviderInputs {
             name: name.to_owned(),
             target: target.to_owned(),
             range: start..start + len,
-            no_resolve,
+            options,
             guard,
             guard_bytes: 0,
             entry_bytes: 0,
@@ -661,8 +661,7 @@ impl crate::ProviderConfigSource {
             let start = rules.len();
             if binding.name == name {
                 used = true;
-                let mut expanded =
-                    provider.expand_with(name, &binding.target, binding.no_resolve)?;
+                let mut expanded = provider.expand_with(name, &binding.target, binding.options)?;
                 if binding.guard.is_some() {
                     let active_guard = (!binding.range.is_empty())
                         .then(|| active.get(binding.range.start))
@@ -819,7 +818,7 @@ rules: ['RULE-SET,feed,REJECT', 'MATCH,DIRECT']
         match &updated.rules[0] {
             Rule::And { rules, target } => {
                 assert_eq!(target, "DIRECT");
-                assert!(matches!(&rules[0], Rule::DstPort { value: 443, .. }));
+                assert!(matches!(&rules[0], Rule::DstPort { value, .. } if value.contains(443)));
                 match &rules[1] {
                     Rule::RuleSet {
                         matcher: xudao_rules::RuleSetMatcher::Ip(matcher),
@@ -873,12 +872,14 @@ rules: ['RULE-SET,feed,REJECT', 'MATCH,DIRECT']
                 match hit.expect("guarded hit rule") {
                     Rule::And { rules, target } => {
                         assert_eq!(target, "REJECT");
-                        assert!(matches!(&rules[0], Rule::DstPort { value: 443, .. }));
+                        assert!(
+                            matches!(&rules[0], Rule::DstPort { value, .. } if value.contains(443))
+                        );
                     }
                     other => panic!("expected guarded rule, got {other:?}"),
                 }
             }
-            assert!(config.rules.iter().any(|rule| matches!(rule, Rule::And { rules, target } if target == "DIRECT" && matches!(&rules[0], Rule::DstPort { value: 80, .. }))));
+            assert!(config.rules.iter().any(|rule| matches!(rule, Rule::And { rules, target } if target == "DIRECT" && matches!(&rules[0], Rule::DstPort { value, .. } if value.contains(80)))));
         }
     }
 

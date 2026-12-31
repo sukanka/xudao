@@ -1,7 +1,7 @@
 //! Transparent UDP reception and marked full-packet replies (ADR 0048).
 
 use std::io;
-use std::mem::{offset_of, size_of, size_of_val};
+use std::mem::{size_of, size_of_val};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::sync::Arc;
@@ -132,8 +132,10 @@ impl Family {
         if loopback.is_ipv6() {
             listener.set_only_v6(true)?;
             listener.set_ip_transparent_v6(true)?;
+            listener.set_recv_tclass_v6(true)?;
         } else {
             listener.set_ip_transparent_v4(true)?;
+            listener.set_recv_tos_v4(true)?;
         }
         enable_original_destination(&listener, loopback.is_ipv6())?;
         listener.bind(&SocketAddr::new(loopback, 0).into())?;
@@ -169,9 +171,9 @@ impl Family {
         let listener = self.listener.get_ref();
         let ipv6 = self.address.is_ipv6();
         let transparent = if ipv6 {
-            listener.only_v6()? && listener.ip_transparent_v6()?
+            listener.only_v6()? && listener.ip_transparent_v6()? && listener.recv_tclass_v6()?
         } else {
-            listener.ip_transparent_v4()?
+            listener.ip_transparent_v4()? && listener.recv_tos_v4()?
         };
         let (level, option) = original_destination_option(ipv6);
         if listener.local_addr()?.as_socket() != Some(self.address)
@@ -253,16 +255,9 @@ fn enabled(socket: &Socket, level: libc::c_int, option: libc::c_int) -> io::Resu
     Ok(len as usize == size_of_val(&value) && value != 0)
 }
 
-// Only ORIGDSTADDR is enabled. An aligned header and one sockaddr are enough
-// for either family. Require exactly one record, including its Linux padding,
-// so no untrusted cmsg_len ever participates in pointer arithmetic.
-#[repr(C)]
-struct OriginalDestination {
-    header: libc::cmsghdr,
-    address: SockAddrStorage,
-}
-
-const _: () = assert!(offset_of!(OriginalDestination, address) == size_of::<libc::cmsghdr>());
+// Room for both padded Linux control records, in either order.
+#[repr(align(8))]
+struct Control([u8; 128]);
 
 fn receive<'a>(
     socket: &Socket,
@@ -270,18 +265,17 @@ fn receive<'a>(
     buffer: &'a mut [u8],
 ) -> io::Result<Option<UdpPacket<'a>>> {
     let mut client = SockAddrStorage::zeroed();
-    // SAFETY: Both structures contain only integer, raw pointer and sockaddr
-    // fields, all of which permit an all-zero initial representation.
-    let (mut original, mut msg): (OriginalDestination, libc::msghdr) =
-        unsafe { std::mem::zeroed() };
+    let mut control = Control([0; 128]);
+    // SAFETY: msghdr contains only integers and raw pointers, all zeroable.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     let mut iov = libc::iovec {
         iov_base: buffer.as_mut_ptr().cast(),
         iov_len: buffer.len(),
     };
     msg.msg_name = (&raw mut client).cast();
     msg.msg_namelen = client.size_of();
-    msg.msg_control = (&raw mut original).cast();
-    msg.msg_controllen = size_of_val(&original) as _;
+    msg.msg_control = control.0.as_mut_ptr().cast();
+    msg.msg_controllen = control.0.len() as _;
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     // SAFETY: All three non-overlapping writable buffers and the single iovec
@@ -292,12 +286,12 @@ fn receive<'a>(
     }
     Ok(buffer
         .get(..len as usize)
-        .and_then(|payload| original.parse(listener, client, &msg, payload)))
+        .and_then(|payload| control.parse(listener, client, &msg, payload)))
 }
 
-impl OriginalDestination {
+impl Control {
     fn parse<'a>(
-        self,
+        &self,
         listener: SocketAddr,
         client: SockAddrStorage,
         msg: &libc::msghdr,
@@ -320,17 +314,53 @@ impl OriginalDestination {
                 65_507,
             )
         };
-        // SAFETY: Both macros compute sizes only for a fixed Linux sockaddr.
-        let (len, space) = unsafe { (libc::CMSG_LEN(size as _), libc::CMSG_SPACE(size as _)) };
         if msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0
             || payload.len() > max_payload
             || msg.msg_namelen as usize != size
-            || msg.msg_controllen as u64 != u64::from(space)
-            || self.header.cmsg_len as u64 != u64::from(len)
-            || self.header.cmsg_level != level
-            || self.header.cmsg_type != kind
         {
             return None;
+        }
+        // Linux libc uses either size_t or socklen_t for this field.
+        #[allow(clippy::unnecessary_cast)]
+        let mut bytes = self.0.get(..msg.msg_controllen as usize)?;
+        let mut address = None;
+        let mut dscp = None;
+        while !bytes.is_empty() {
+            let header = bytes.get(..size_of::<libc::cmsghdr>())?;
+            // SAFETY: The slice contains a complete integer-only cmsghdr.
+            let header = unsafe { header.as_ptr().cast::<libc::cmsghdr>().read_unaligned() };
+            if header.cmsg_level != level {
+                return None;
+            }
+            let len = header.cmsg_len as usize;
+            let data = bytes.get(size_of::<libc::cmsghdr>()..len)?;
+            // len is bounded by the control buffer, including the last
+            // record's mandatory Linux alignment padding.
+            bytes = bytes.get(len.next_multiple_of(size_of::<usize>())..)?;
+            match header.cmsg_type {
+                t if t == kind && address.is_none() && data.len() == size => {
+                    let mut storage = SockAddrStorage::zeroed();
+                    // SAFETY: The checked sockaddr fits the initialized storage
+                    // and the source slice is separate from the destination.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            data.as_ptr(),
+                            (&raw mut storage).cast(),
+                            size,
+                        )
+                    };
+                    address = Some(storage);
+                }
+                libc::IP_TOS if !listener.is_ipv6() && dscp.is_none() => {
+                    let [tos] = data else { return None };
+                    dscp = Some(tos >> 2);
+                }
+                libc::IPV6_TCLASS if listener.is_ipv6() && dscp.is_none() => {
+                    let class = libc::c_int::from_ne_bytes(data.try_into().ok()?);
+                    dscp = Some(u8::try_from(class).ok()? >> 2);
+                }
+                _ => return None,
+            }
         }
         let endpoint = |mut storage: SockAddrStorage| {
             // SAFETY: The initialized storage has the platform sockaddr_storage
@@ -356,8 +386,13 @@ impl OriginalDestination {
             Some(addr)
         };
         let src = endpoint(client)?;
-        let dst = endpoint(self.address)?;
-        Some(UdpPacket { src, dst, payload })
+        let dst = endpoint(address?)?;
+        Some(UdpPacket {
+            src,
+            dst,
+            dscp,
+            payload,
+        })
     }
 }
 
@@ -415,11 +450,23 @@ mod tests {
         }
 
         fn parse<'a>(&self, payload: &'a [u8]) -> Option<UdpPacket<'a>> {
-            OriginalDestination {
-                header: self.header,
-                address: SockAddr::from(self.target).as_storage(),
+            let mut control = Control([0; 128]);
+            let target = SockAddr::from(self.target);
+            // SAFETY: The initialized header and real socket address together
+            // fit in the control buffer regardless of the mutated lengths.
+            unsafe {
+                control
+                    .0
+                    .as_mut_ptr()
+                    .cast::<libc::cmsghdr>()
+                    .write_unaligned(self.header);
+                std::ptr::copy_nonoverlapping(
+                    target.as_ptr().cast(),
+                    control.0[size_of::<libc::cmsghdr>()..].as_mut_ptr(),
+                    target.len() as usize,
+                );
             }
-            .parse(
+            control.parse(
                 self.listener,
                 SockAddr::from(self.client).as_storage(),
                 &self.msg,

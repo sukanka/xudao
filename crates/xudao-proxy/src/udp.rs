@@ -117,6 +117,18 @@ pub trait QueuedUdpHandler: Send + Sync {
         replies: OutboundReplies,
         inbound_type: crate::InboundType,
     ) -> crate::Result<()>;
+
+    /// Dispatch the first admitted datagram's evidence with the charged flow.
+    async fn handle_queued_udp_with_ingress(
+        &self,
+        flow: UdpFlow,
+        packets: InboundPackets,
+        replies: OutboundReplies,
+        ingress: crate::IngressMetadata,
+    ) -> crate::Result<()> {
+        self.handle_queued_udp(flow, packets, replies, ingress.inbound_type)
+            .await
+    }
 }
 
 /// Client datagrams available to the sniffer and the relay.

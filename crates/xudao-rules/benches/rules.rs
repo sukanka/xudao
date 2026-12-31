@@ -37,6 +37,7 @@ fn engine_rules() -> Vec<Rule> {
 
 fn flow(domain: &str) -> Flow<'_> {
     Flow {
+        ingress: Default::default(),
         domain: Some(domain),
         dst_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 1, 243, 7))),
         dst_port: 443,

@@ -73,6 +73,48 @@ impl InboundType {
     }
 }
 
+/// Verified ingress facts for one flow.
+///
+/// The authenticated user is present only after the protocol handshake proved
+/// it against the configured authenticator. Credentials and passwords never
+/// enter this value, and `Debug` never prints the identity.
+#[derive(Clone, Default)]
+pub struct IngressMetadata {
+    pub inbound_type: InboundType,
+    pub in_user: Option<Arc<str>>,
+    /// Differentiated services value observed on transparent packet ingress.
+    pub dscp: Option<u8>,
+    /// LAN source MAC observed on transparent packet ingress, when available.
+    pub mac: Option<[u8; 6]>,
+}
+
+impl IngressMetadata {
+    pub fn user(&self) -> Option<&str> {
+        self.in_user.as_deref()
+    }
+}
+
+impl From<InboundType> for IngressMetadata {
+    fn from(inbound_type: InboundType) -> Self {
+        Self {
+            inbound_type,
+            ..Self::default()
+        }
+    }
+}
+
+impl std::fmt::Debug for IngressMetadata {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("IngressMetadata")
+            .field("inbound_type", &self.inbound_type)
+            .field("authenticated_user", &self.in_user.is_some())
+            .field("dscp", &self.dscp)
+            .field("mac_observed", &self.mac.is_some())
+            .finish()
+    }
+}
+
 /// Process and UID attribution for the client socket.
 ///
 /// Attribution is best-effort. `uid` is the socket's creator UID when the
@@ -148,6 +190,21 @@ pub trait TrafficHandler: Send + Sync {
         self.handle_tcp(target, stream, meta).await
     }
 
+    /// Handle one terminated TCP stream with verified ingress facts.
+    ///
+    /// Implementations that do not consume identity keep the existing behavior
+    /// through [`Self::handle_tcp_with_inbound_type`].
+    async fn handle_tcp_with_ingress(
+        &self,
+        target: Target,
+        stream: BoxedPeekableStream,
+        meta: ConnectionMeta,
+        ingress: IngressMetadata,
+    ) -> Result<()> {
+        self.handle_tcp_with_inbound_type(target, stream, meta, ingress.inbound_type)
+            .await
+    }
+
     /// Opt into shared byte accounting for Linux transparent UDP capture.
     /// Legacy handlers keep the plain channels used by [`Self::handle_udp`].
     #[cfg(target_os = "linux")]
@@ -181,6 +238,21 @@ pub trait TrafficHandler: Send + Sync {
         _inbound_type: InboundType,
     ) -> Result<()> {
         self.handle_udp(flow, packets, replies).await
+    }
+
+    /// Handle one UDP flow with verified ingress facts.
+    ///
+    /// Implementations that do not consume identity keep the existing behavior
+    /// through [`Self::handle_udp_with_inbound_type`].
+    async fn handle_udp_with_ingress(
+        &self,
+        flow: UdpFlow,
+        packets: mpsc::Receiver<Vec<u8>>,
+        replies: mpsc::Sender<Vec<u8>>,
+        ingress: IngressMetadata,
+    ) -> Result<()> {
+        self.handle_udp_with_inbound_type(flow, packets, replies, ingress.inbound_type)
+            .await
     }
 }
 
@@ -380,24 +452,39 @@ async fn handle_connection(
     );
     match complete_handshake(handshake, deadline).await? {
         Request::Closed => Ok(()),
-        Request::Connect(target, inbound_type) => {
+        Request::Connect(target, inbound_type, user) => {
+            let ingress = IngressMetadata {
+                inbound_type,
+                in_user: user,
+                ..IngressMetadata::default()
+            };
             handler
-                .handle_tcp_with_inbound_type(target, Box::new(stream), meta, inbound_type)
+                .handle_tcp_with_ingress(target, Box::new(stream), meta, ingress)
                 .await
         }
-        Request::ConnectPrefixed(target, inbound_type, prefix, body_length) => {
+        Request::ConnectPrefixed(target, inbound_type, user, prefix, body_length) => {
             let stream: BoxedPeekableStream = Box::new(secure_http::PrefixedStream::new(
                 stream,
                 prefix,
                 body_length,
             ));
+            let ingress = IngressMetadata {
+                inbound_type,
+                in_user: user,
+                ..IngressMetadata::default()
+            };
             handler
-                .handle_tcp_with_inbound_type(target, stream, meta, inbound_type)
+                .handle_tcp_with_ingress(target, stream, meta, ingress)
                 .await
         }
-        Request::UdpAssociate(registration) => {
+        Request::UdpAssociate(registration, user) => {
+            let ingress = IngressMetadata {
+                inbound_type: InboundType::Socks5,
+                in_user: user,
+                ..IngressMetadata::default()
+            };
             registration
-                .serve(stream, meta, handler, options.udp_idle)
+                .serve(stream, meta, handler, options.udp_idle, ingress)
                 .await
         }
     }
@@ -405,10 +492,10 @@ async fn handle_connection(
 
 enum Request {
     Closed,
-    Connect(Target, InboundType),
+    Connect(Target, InboundType, Option<Arc<str>>),
     /// Authenticated plain HTTP: the sanitized, bounded request prefix.
-    ConnectPrefixed(Target, InboundType, Vec<u8>, usize),
-    UdpAssociate(Registration),
+    ConnectPrefixed(Target, InboundType, Option<Arc<str>>, Vec<u8>, usize),
+    UdpAssociate(Registration, Option<Arc<str>>),
 }
 
 async fn complete_handshake(
@@ -448,12 +535,12 @@ async fn handshake(
                 "HTTP is disabled on this inbound".to_string(),
             ));
         }
-        let (target, inbound_type, prefix) = http_handshake(stream, auth, exempt).await?;
+        let (target, inbound_type, prefix, user) = http_handshake(stream, auth, exempt).await?;
         return Ok(match prefix {
             Some((prefix, body_length)) => {
-                Request::ConnectPrefixed(target, inbound_type, prefix, body_length)
+                Request::ConnectPrefixed(target, inbound_type, user, prefix, body_length)
             }
-            None => Request::Connect(target, inbound_type),
+            None => Request::Connect(target, inbound_type, user),
         });
     }
 
@@ -488,6 +575,9 @@ async fn socks5_handshake(
     }
     let mut methods = vec![0u8; method_count];
     stream.read_exact(&mut methods).await?;
+    // Only a verified username survives; the password bytes are dropped on
+    // every path below, including failures.
+    let mut in_user = None;
     match auth {
         // Username/password is mandatory when access control is
         // active: never select or accept the no-auth method as a downgrade.
@@ -520,6 +610,7 @@ async fn socks5_handshake(
             let mut password = vec![0u8; length[0] as usize];
             stream.read_exact(&mut password).await?;
             if authenticator.verify(&user, &password) {
+                in_user = verified_user(&user);
                 stream.write_all(&[0x01, 0x00]).await?;
             } else {
                 let _ = stream.write_all(&[0x01, 0x01]).await;
@@ -570,7 +661,7 @@ async fn socks5_handshake(
             stream
                 .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await?;
-            Ok(Request::Connect(target, InboundType::Socks5))
+            Ok(Request::Connect(target, InboundType::Socks5, in_user))
         }
         0x03 => {
             let Some(relay) = relay else {
@@ -583,7 +674,7 @@ async fn socks5_handshake(
             let registration = relay
                 .associate(stream, source, port, local, auth.is_some())
                 .await?;
-            Ok(Request::UdpAssociate(registration))
+            Ok(Request::UdpAssociate(registration, in_user))
         }
         other => {
             socks5_reply(stream, 0x07).await;
@@ -638,11 +729,25 @@ async fn socks5_reply(stream: &mut TcpStream, code: u8) {
         .await;
 }
 
+/// Keep a verified username only when it is non-empty UTF-8. Passwords never
+/// leave the handshake.
+fn verified_user(user: &[u8]) -> Option<Arc<str>> {
+    std::str::from_utf8(user)
+        .ok()
+        .filter(|user| !user.is_empty())
+        .map(Arc::from)
+}
+
 async fn http_handshake(
     stream: &mut TcpStream,
     auth: Option<&dyn InboundAuthenticator>,
     exempt: bool,
-) -> Result<(Target, InboundType, Option<(Vec<u8>, usize)>)> {
+) -> Result<(
+    Target,
+    InboundType,
+    Option<(Vec<u8>, usize)>,
+    Option<Arc<str>>,
+)> {
     let mut head = match http::peek_head(stream, 16 * 1024, http::HEAD_TIMEOUT).await {
         Ok(head) => head,
         Err(error) => {
@@ -665,9 +770,11 @@ async fn http_handshake(
         // tunnel payload queued for the relay.
         let parsed = Target::parse_authority(request.target);
         stream.read_exact(&mut head).await?;
-        if auth.is_some() {
-            secure_http::authorize_connect(stream, &head, auth).await?;
-        }
+        let in_user = if auth.is_some() {
+            secure_http::authorize_connect(stream, &head, auth).await?
+        } else {
+            None
+        };
         let target = match parsed {
             Ok(target) => target,
             Err(error) => {
@@ -678,7 +785,7 @@ async fn http_handshake(
         stream
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await?;
-        return Ok((target, InboundType::Https, None));
+        return Ok((target, InboundType::Https, None, in_user));
     }
 
     // Absolute-form requests are valid for a proxy. Without a policy and
@@ -688,12 +795,14 @@ async fn http_handshake(
     let sanitize = auth.is_some() || exempt || secure_http::carries_credentials(&head);
     match http::parse_forward_target(request.target) {
         Ok(target) => {
-            let prefix = if sanitize {
-                Some(secure_http::authorize_absolute(stream, &head, auth).await?)
+            let (prefix, in_user) = if sanitize {
+                let (sanitized, body_length, in_user) =
+                    secure_http::authorize_absolute(stream, &head, auth).await?;
+                (Some((sanitized, body_length)), in_user)
             } else {
-                None
+                (None, None)
             };
-            Ok((target, InboundType::Http, prefix))
+            Ok((target, InboundType::Http, prefix, in_user))
         }
         Err(error) => {
             http::write_status(stream, "400 Bad Request").await?;

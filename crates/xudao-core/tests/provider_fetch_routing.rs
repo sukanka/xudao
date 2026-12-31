@@ -1402,6 +1402,7 @@ rules: ['RULE-SET,r,REJECT', 'MATCH,DIRECT']
     assert!(engine.knows_proxy("node-3"));
     assert_eq!(engine.config().rule_providers["r"].rule_count, 0);
     let flow = xudao_rules::Flow {
+        ingress: Default::default(),
         domain: Some("blocked.example"),
         dst_ip: None,
         dst_port: 443,

@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::io;
 use std::io::ErrorKind;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use base64::Engine as _;
@@ -141,7 +142,7 @@ fn nominated_headers(parsed: &Parsed<'_>) -> Result<BTreeSet<String>> {
 }
 
 enum BasicCheck {
-    Verified,
+    Verified(Option<Arc<str>>),
     Missing,
     Rejected,
 }
@@ -183,7 +184,12 @@ fn verify_basic(values: &[&str], verifier: &dyn InboundAuthenticator) -> Result<
         return Ok(BasicCheck::Rejected);
     }
     if verifier.verify(user, password) {
-        Ok(BasicCheck::Verified)
+        Ok(BasicCheck::Verified(
+            std::str::from_utf8(user)
+                .ok()
+                .filter(|user| !user.is_empty())
+                .map(Arc::from),
+        ))
     } else {
         Ok(BasicCheck::Rejected)
     }
@@ -216,12 +222,12 @@ async fn credentials(
     stream: &mut TcpStream,
     values: &[&str],
     verifier: Option<&dyn InboundAuthenticator>,
-) -> Result<()> {
+) -> Result<Option<Arc<str>>> {
     let Some(verifier) = verifier else {
-        return Ok(());
+        return Ok(None);
     };
     match verify_basic(values, verifier)? {
-        BasicCheck::Verified => Ok(()),
+        BasicCheck::Verified(user) => Ok(user),
         BasicCheck::Missing => {
             write_challenge(stream).await?;
             Err(ProxyError::Rejected)
@@ -240,7 +246,7 @@ pub(crate) async fn authorize_connect(
     stream: &mut TcpStream,
     head: &[u8],
     verifier: Option<&dyn InboundAuthenticator>,
-) -> Result<()> {
+) -> Result<Option<Arc<str>>> {
     let parsed = match parse_strict(head) {
         Ok(parsed) => parsed,
         Err(error) => {
@@ -250,7 +256,7 @@ pub(crate) async fn authorize_connect(
     };
     let values = proxy_authorizations(&parsed);
     match credentials(stream, &values, verifier).await {
-        Ok(()) => Ok(()),
+        Ok(user) => Ok(user),
         // A challenge or refusal already wrote the response.
         Err(ProxyError::Rejected) => Err(ProxyError::Rejected),
         Err(error) => reject(stream, error).await,
@@ -266,7 +272,7 @@ pub(crate) async fn authorize_absolute(
     stream: &mut TcpStream,
     head: &[u8],
     verifier: Option<&dyn InboundAuthenticator>,
-) -> Result<(Vec<u8>, usize)> {
+) -> Result<(Vec<u8>, usize, Option<Arc<str>>)> {
     let parsed = match parse_strict(head) {
         Ok(parsed) => parsed,
         Err(error) => {
@@ -275,11 +281,11 @@ pub(crate) async fn authorize_absolute(
         }
     };
     let values = proxy_authorizations(&parsed);
-    match credentials(stream, &values, verifier).await {
-        Ok(()) => {}
+    let in_user = match credentials(stream, &values, verifier).await {
+        Ok(user) => user,
         Err(ProxyError::Rejected) => return Err(ProxyError::Rejected),
         Err(error) => return reject(stream, error).await,
-    }
+    };
 
     // A restricted request never waits for a client that is waiting for an
     // interim response. Refuse before consuming the head or body.
@@ -380,7 +386,7 @@ pub(crate) async fn authorize_absolute(
     // `PrefixedStream`, so nothing beyond Content-Length is ever read.
     let mut consumed = vec![0u8; head.len()];
     stream.read_exact(&mut consumed).await?;
-    Ok((sanitized, body_length))
+    Ok((sanitized, body_length, in_user))
 }
 
 /// A stream that replays a sanitized head, streams exactly the declared body,
