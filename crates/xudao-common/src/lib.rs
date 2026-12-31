@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod domain;
 pub mod fast_path;
 pub mod http_transport;
 pub mod inbound;

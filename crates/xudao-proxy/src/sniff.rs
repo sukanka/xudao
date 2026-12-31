@@ -125,7 +125,7 @@ impl SniffConfig {
             rules,
             skip_domains: skip_domains
                 .into_iter()
-                .map(|pattern| pattern.trim().to_ascii_lowercase())
+                .map(|pattern| pattern.trim().trim_end_matches('.').to_ascii_lowercase())
                 .filter(|pattern| !pattern.is_empty())
                 .collect(),
         }
@@ -539,16 +539,15 @@ fn normalize_domain(raw: &[u8]) -> Option<String> {
 }
 
 fn skip_pattern_matches(pattern: &str, domain: &str) -> bool {
-    if let Some(suffix) = pattern.strip_prefix("+.") {
-        return domain == suffix
-            || (domain.len() > suffix.len()
-                && domain.ends_with(suffix)
-                && domain.as_bytes()[domain.len() - suffix.len() - 1] == b'.');
-    }
-    if pattern.contains(['*', '?']) {
+    // Keep generic partial-label globs for native configurations.
+    if pattern.contains('?')
+        || pattern
+            .split('.')
+            .any(|label| label != "*" && label.contains('*'))
+    {
         return wildcard_matches(pattern.as_bytes(), domain.as_bytes());
     }
-    pattern == domain
+    xudao_common::domain::matches_pattern(pattern, domain)
 }
 
 fn wildcard_matches(pattern: &[u8], value: &[u8]) -> bool {

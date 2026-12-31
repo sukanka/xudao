@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use hickory_proto::rr::domain::Label;
+use xudao_common::domain::matches_pattern;
 use xudao_rules::DomainMatcher;
 
 use crate::error::DnsError;
@@ -85,33 +86,6 @@ fn is_whole_label_wildcard(pattern: &str) -> bool {
         }
     }
     wildcard
-}
-
-// A leading dot requires at least one additional label. A leading `+.`
-// includes the suffix itself. Each whole-label star consumes one label.
-fn glob_matches(pattern: &str, domain: &str) -> bool {
-    let (suffix, inclusive) = if let Some(suffix) = pattern.strip_prefix("+.") {
-        (suffix, true)
-    } else {
-        (pattern.strip_prefix('.').unwrap_or(pattern), false)
-    };
-    let mut labels = domain.rsplit('.');
-    for part in suffix.rsplit('.') {
-        let Some(label) = labels.next() else {
-            return false;
-        };
-        if label.is_empty() || (part != "*" && label != part) {
-            return false;
-        }
-    }
-    if inclusive {
-        return true;
-    }
-    if pattern.starts_with('.') {
-        labels.next().is_some()
-    } else {
-        labels.next().is_none()
-    }
 }
 
 /// A set of domain patterns used for boolean matching (for example
@@ -201,7 +175,7 @@ impl DomainSet {
 
         self.suffix_globs
             .iter()
-            .any(|pattern| glob_matches(pattern, &domain))
+            .any(|pattern| matches_pattern(pattern, &domain))
             || self
                 .globs
                 .iter()
@@ -422,7 +396,7 @@ impl PolicySet {
             update_best(&mut best, *index, servers);
         }
         for (index, pattern, servers) in &self.label_globs {
-            if glob_matches(pattern, &domain) {
+            if matches_pattern(pattern, &domain) {
                 update_best(&mut best, *index, servers);
             }
         }
