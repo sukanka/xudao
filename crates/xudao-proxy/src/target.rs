@@ -15,21 +15,26 @@ pub struct Target {
 }
 
 impl Target {
-    pub fn new(host: TargetHost, port: u16) -> Result<Self> {
+    pub fn new(mut host: TargetHost, port: u16) -> Result<Self> {
         if port == 0 {
             return Err(ProxyError::Protocol(
                 "target port must not be zero".to_string(),
             ));
         }
+        // The optional root dot must not change exact domain routing.
+        if let TargetHost::Domain(domain) = &mut host
+            && domain.len() > 1
+            && domain.ends_with('.')
+            && !domain.ends_with("..")
+        {
+            domain.pop();
+        }
         let host = match host {
             TargetHost::Domain(domain) if !domain.is_ascii() => {
                 // SOCKS and CONNECT can supply a UTF-8 name directly. Route
                 // and dial the same DNS labels a browser would have sent.
-                let ascii =
-                    idna::domain_to_ascii_strict(domain.strip_suffix('.').unwrap_or(&domain))
-                        .map_err(|_| {
-                            ProxyError::Protocol("invalid internationalized domain".into())
-                        })?;
+                let ascii = idna::domain_to_ascii_strict(&domain)
+                    .map_err(|_| ProxyError::Protocol("invalid internationalized domain".into()))?;
                 match ascii.parse() {
                     Ok(ip) => TargetHost::Ip(ip),
                     Err(_) => TargetHost::Domain(ascii),
