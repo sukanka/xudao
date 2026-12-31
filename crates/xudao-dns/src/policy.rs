@@ -87,6 +87,33 @@ fn is_whole_label_wildcard(pattern: &str) -> bool {
     wildcard
 }
 
+// A leading dot requires at least one additional label. A leading `+.`
+// includes the suffix itself. Each whole-label star consumes one label.
+fn glob_matches(pattern: &str, domain: &str) -> bool {
+    let (suffix, inclusive) = if let Some(suffix) = pattern.strip_prefix("+.") {
+        (suffix, true)
+    } else {
+        (pattern.strip_prefix('.').unwrap_or(pattern), false)
+    };
+    let mut labels = domain.rsplit('.');
+    for part in suffix.rsplit('.') {
+        let Some(label) = labels.next() else {
+            return false;
+        };
+        if label.is_empty() || (part != "*" && label != part) {
+            return false;
+        }
+    }
+    if inclusive {
+        return true;
+    }
+    if pattern.starts_with('.') {
+        labels.next().is_some()
+    } else {
+        labels.next().is_none()
+    }
+}
+
 /// A set of domain patterns used for boolean matching (for example
 /// `fake-ip-filter`). Ordinary patterns use label walks and hash lookups;
 /// compiled geosite matchers use their own sorted indexes.
@@ -94,8 +121,10 @@ fn is_whole_label_wildcard(pattern: &str) -> bool {
 pub struct DomainSet {
     exact: HashSet<String>,
     suffix: HashSet<String>,
-    /// `*.suffix` patterns keyed by suffix, with the exact total label count.
-    wildcard: HashMap<String, usize>,
+    descendants: HashSet<String>,
+    suffix_globs: Vec<String>,
+    /// `*.suffix` patterns keyed by the suffix after the first label.
+    wildcard: HashSet<String>,
     /// Whole-label wildcard patterns indexed by their total label count.
     label_globs: HashMap<usize, Vec<LabelGlob>>,
     globs: Vec<String>,
@@ -114,6 +143,8 @@ impl DomainSet {
     pub fn is_empty(&self) -> bool {
         self.exact.is_empty()
             && self.suffix.is_empty()
+            && self.descendants.is_empty()
+            && self.suffix_globs.is_empty()
             && self.wildcard.is_empty()
             && self.label_globs.is_empty()
             && self.globs.is_empty()
@@ -143,7 +174,9 @@ impl DomainSet {
         // `+.example.com` matches example.com and every subdomain.
         let mut suffix = domain.as_ref();
         loop {
-            if self.suffix.contains(suffix) {
+            if self.suffix.contains(suffix)
+                || (suffix.len() != domain.len() && self.descendants.contains(suffix))
+            {
                 return true;
             }
             match suffix.split_once('.') {
@@ -152,17 +185,10 @@ impl DomainSet {
             }
         }
 
-        // `*.example.com` matches subdomains but not example.com itself.
-        let mut wildcard = domain.as_ref();
-        while let Some((_, rest)) = wildcard.split_once('.') {
-            if self
-                .wildcard
-                .get(rest)
-                .is_some_and(|labels| *labels == domain_labels)
-            {
-                return true;
-            }
-            wildcard = rest;
+        if let Some((_, rest)) = domain.split_once('.')
+            && self.wildcard.contains(rest)
+        {
+            return true;
         }
 
         if self
@@ -173,10 +199,13 @@ impl DomainSet {
             return true;
         }
 
-        // Partial-label and mixed globs keep the general matcher.
-        self.globs
+        self.suffix_globs
             .iter()
-            .any(|pattern| wildcard_match(pattern.as_bytes(), domain.as_bytes()))
+            .any(|pattern| glob_matches(pattern, &domain))
+            || self
+                .globs
+                .iter()
+                .any(|pattern| wildcard_match(pattern.as_bytes(), domain.as_bytes()))
             || self
                 .geosites
                 .iter()
@@ -259,11 +288,18 @@ impl DomainSetBuilder {
                         "geosite code `{code}` was not supplied and its pattern was skipped"
                     )),
                 }
-            } else if let Some(suffix) = pattern.strip_prefix("+.") {
+            } else if let Some(suffix) = pattern
+                .strip_prefix("+.")
+                .or_else(|| pattern.strip_prefix('.'))
+            {
                 let suffix = normalize_pattern(suffix);
                 if suffix.is_empty() {
                     set.warnings
                         .push(format!("invalid suffix pattern `{pattern}` was skipped"));
+                } else if is_whole_label_wildcard(&suffix) {
+                    set.suffix_globs.push(normalize_labels(classified));
+                } else if pattern.starts_with('.') {
+                    set.descendants.insert(suffix);
                 } else {
                     set.suffix.insert(suffix);
                 }
@@ -278,8 +314,7 @@ impl DomainSetBuilder {
                         set.warnings
                             .push(format!("invalid wildcard pattern `{pattern}` was skipped"));
                     } else {
-                        let labels = label_count(&suffix) + 1;
-                        set.wildcard.insert(suffix, labels);
+                        set.wildcard.insert(suffix);
                     }
                 } else {
                     let normalized = normalize_pattern(pattern);
@@ -326,7 +361,9 @@ type MatchedServers = (usize, Arc<NameserverSet>);
 pub struct PolicySet {
     exact: HashMap<String, MatchedServers>,
     suffix: HashMap<String, MatchedServers>,
+    descendants: HashMap<String, MatchedServers>,
     wildcard: HashMap<String, MatchedServers>,
+    label_globs: Vec<(usize, String, Arc<NameserverSet>)>,
     globs: Vec<(usize, String, Arc<NameserverSet>)>,
     matchers: Vec<(usize, Arc<DomainMatcher>, Arc<NameserverSet>)>,
     warnings: Vec<String>,
@@ -340,6 +377,8 @@ impl PolicySet {
     pub fn is_empty(&self) -> bool {
         self.exact.is_empty()
             && self.suffix.is_empty()
+            && self.descendants.is_empty()
+            && self.label_globs.is_empty()
             && self.wildcard.is_empty()
             && self.globs.is_empty()
             && self.matchers.is_empty()
@@ -352,7 +391,7 @@ impl PolicySet {
     pub fn match_domain(&self, domain: &str) -> Option<Arc<NameserverSet>> {
         let mut buffer = [0; MAX_HOSTNAME_BYTES];
         let domain = normalize(domain, &mut buffer);
-        if domain.is_empty() {
+        if domain.is_empty() || domain.split('.').any(str::is_empty) {
             return None;
         }
         let mut best: Option<MatchedServers> = None;
@@ -366,18 +405,26 @@ impl PolicySet {
             if let Some((index, servers)) = self.suffix.get(suffix) {
                 update_best(&mut best, *index, servers);
             }
+            if suffix.len() != domain.len()
+                && let Some((index, servers)) = self.descendants.get(suffix)
+            {
+                update_best(&mut best, *index, servers);
+            }
             match suffix.split_once('.') {
                 Some((_, rest)) => suffix = rest,
                 None => break,
             }
         }
 
-        let mut wildcard = domain.as_ref();
-        while let Some((_, rest)) = wildcard.split_once('.') {
-            if let Some((index, servers)) = self.wildcard.get(rest) {
+        if let Some((_, rest)) = domain.split_once('.')
+            && let Some((index, servers)) = self.wildcard.get(rest)
+        {
+            update_best(&mut best, *index, servers);
+        }
+        for (index, pattern, servers) in &self.label_globs {
+            if glob_matches(pattern, &domain) {
                 update_best(&mut best, *index, servers);
             }
-            wildcard = rest;
         }
 
         for (index, pattern, servers) in &self.globs {
@@ -539,18 +586,31 @@ impl PolicySetBuilder {
                         "nameserver-policy geosite `{code}` was not supplied and was skipped"
                     )),
                 }
-            } else if let Some(suffix) = pattern.strip_prefix("+.") {
+            } else if let Some(suffix) = pattern
+                .strip_prefix("+.")
+                .or_else(|| pattern.strip_prefix('.'))
+            {
                 let suffix = normalize_pattern(suffix);
                 if suffix.is_empty() {
                     set.warnings.push(format!(
                         "invalid nameserver-policy suffix `{pattern}` was skipped"
                     ));
+                } else if is_whole_label_wildcard(&suffix) {
+                    set.label_globs.push((
+                        index,
+                        normalize_labels(pattern.trim_end_matches('.')),
+                        servers,
+                    ));
+                } else if pattern.starts_with('.') {
+                    set.descendants.entry(suffix).or_insert((index, servers));
                 } else {
                     set.suffix
                         .entry(suffix)
                         .or_insert_with(|| (index, Arc::clone(&servers)));
                 }
-            } else if let Some(suffix) = pattern.strip_prefix("*.") {
+            } else if let Some(suffix) = pattern.strip_prefix("*.")
+                && !suffix.contains('*')
+            {
                 let suffix = normalize_pattern(suffix);
                 if suffix.is_empty() {
                     set.warnings.push(format!(
@@ -567,6 +627,8 @@ impl PolicySetBuilder {
                     set.warnings.push(format!(
                         "invalid nameserver-policy glob `{pattern}` was skipped"
                     ));
+                } else if is_whole_label_wildcard(&glob) {
+                    set.label_globs.push((index, glob, servers));
                 } else {
                     set.globs.push((index, glob, Arc::clone(&servers)));
                 }
