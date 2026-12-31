@@ -1550,7 +1550,7 @@ impl Resolver {
         &self,
         request: &Message,
         request_bytes: &[u8],
-        allow_fake: bool,
+        client_query: bool,
     ) -> Result<QueryAnswer, DnsError> {
         let query = request
             .queries
@@ -1572,22 +1572,20 @@ impl Resolver {
                     if let Some(response) = self.hosts_response(request, &name, addresses) {
                         return Ok(QueryAnswer::local(response));
                     }
-                    // A configured hosts entry is authoritative across both
-                    // families. Do not invent the missing family or leak it.
-                    if allow_fake
-                        && single_in
-                        && self.fake.as_ref().is_some_and(|f| f.range6_configured)
-                    {
+                    // A client gets NODATA for a known host's missing family
+                    // in every DNS mode. Internal resolve() may still look up
+                    // the requested family through the usual real DNS policy.
+                    if client_query && answers::address_question(request).is_some() {
                         return Ok(QueryAnswer::local(synth_response(request, None)));
                     }
                 }
                 Some(HostMatch::Alias(target)) if single_in => {
-                    return self.resolve_wire_alias(request, target, allow_fake).await;
+                    return self.resolve_wire_alias(request, target, client_query).await;
                 }
                 _ => {}
             }
         }
-        if allow_fake
+        if client_query
             && single_in
             && let Some(response) = self.fake_response(request, &name)
         {
