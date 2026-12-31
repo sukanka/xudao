@@ -21,6 +21,22 @@ impl Target {
                 "target port must not be zero".to_string(),
             ));
         }
+        let host = match host {
+            TargetHost::Domain(domain) if !domain.is_ascii() => {
+                // SOCKS and CONNECT can supply a UTF-8 name directly. Route
+                // and dial the same DNS labels a browser would have sent.
+                let ascii =
+                    idna::domain_to_ascii_strict(domain.strip_suffix('.').unwrap_or(&domain))
+                        .map_err(|_| {
+                            ProxyError::Protocol("invalid internationalized domain".into())
+                        })?;
+                match ascii.parse() {
+                    Ok(ip) => TargetHost::Ip(ip),
+                    Err(_) => TargetHost::Domain(ascii),
+                }
+            }
+            host => host,
+        };
         Ok(Self { host, port })
     }
 
