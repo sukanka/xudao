@@ -1716,6 +1716,9 @@ impl Resolver {
                     && let Some(id) = cached.get_mut(..2)
                 {
                     id.copy_from_slice(&request.metadata.id.to_be_bytes());
+                    // The key folds name case, so a hit can answer a differently
+                    // spelled question than the one that filled the entry.
+                    Self::echo_question_case(&mut cached, request_bytes);
                     // Textual cache keys are normalized. Check the actual DNS labels.
                     if let Ok(message) = Message::from_vec(&cached)
                         && answers::matches_request(request, &message)
@@ -1762,6 +1765,56 @@ impl Resolver {
             }
         }
         Ok(answer)
+    }
+
+    /// Echo the current question's spelling in cached wire bytes.
+    ///
+    /// A cache key folds name case, so a hit can answer a question spelled
+    /// differently than the one that filled the entry. Rewrite only the letter
+    /// case of the cached question name in place: equal label lengths keep
+    /// every name-compression pointer and every following byte at its cached
+    /// offset. A compressed, truncated or otherwise different question stays
+    /// untouched.
+    fn echo_question_case(wire: &mut [u8], request: &[u8]) -> bool {
+        let mut offset = 12;
+        let end = loop {
+            let (Some(&cached_length), Some(&current_length)) =
+                (wire.get(offset), request.get(offset))
+            else {
+                return false;
+            };
+            if cached_length & 0xc0 != 0 || cached_length != current_length {
+                return false;
+            }
+            if cached_length == 0 {
+                break offset + 1;
+            }
+            let (Some(cached), Some(current)) = (
+                wire.get(offset + 1..offset + 1 + usize::from(cached_length)),
+                request.get(offset + 1..offset + 1 + usize::from(current_length)),
+            ) else {
+                return false;
+            };
+            if !cached
+                .iter()
+                .zip(current)
+                .all(|(cached, current)| cached.eq_ignore_ascii_case(current))
+            {
+                return false;
+            }
+            offset += 1 + usize::from(cached_length);
+        };
+        let mut offset = 12;
+        while offset < end {
+            let length = usize::from(wire[offset]);
+            if length == 0 {
+                break;
+            }
+            wire[offset + 1..offset + 1 + length]
+                .copy_from_slice(&request[offset + 1..offset + 1 + length]);
+            offset += 1 + length;
+        }
+        true
     }
 
     /// Select one result before publishing cache entries or routing evidence.
