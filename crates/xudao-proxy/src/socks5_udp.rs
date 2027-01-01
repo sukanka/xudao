@@ -34,6 +34,14 @@ use crate::udp::{MAX_UDP_DATAGRAM, UDP_CHANNEL_CAPACITY, UdpFlow};
 /// dropped once the table is full.
 pub const MAX_UDP_FLOWS_PER_ASSOCIATION: usize = 64;
 
+/// Maximum number of client endpoints one association records as admitted.
+///
+/// The record keeps an endpoint that an association already serves from being
+/// re-matched when another port-less registration appears. It reuses the flow
+/// bound so a client cannot grow relay state without limit; the whole record is
+/// dropped with its association.
+const MAX_OWNED_ENDPOINTS: usize = MAX_UDP_FLOWS_PER_ASSOCIATION;
+
 /// Capacity of the relay-to-association datagram queue.
 const RELAY_QUEUE_CAPACITY: usize = 64;
 
@@ -71,14 +79,38 @@ struct ClientDatagram {
 struct RelayEntry {
     key: ClientKey,
     datagrams: mpsc::Sender<ClientDatagram>,
+    /// Authenticated registration: it keeps the original sole-candidate rule
+    /// and never records admitted endpoints.
+    protected: bool,
+    /// Endpoints this association admitted, in admission order.
+    owned: Vec<SocketAddr>,
+}
+
+impl RelayEntry {
+    /// Record one admitted endpoint, ignoring duplicates and overflow.
+    fn own(&mut self, address: SocketAddr) {
+        if self.owned.len() < MAX_OWNED_ENDPOINTS && !self.owned.contains(&address) {
+            self.owned.push(address);
+        }
+    }
+
+    fn owns(&self, address: SocketAddr) -> bool {
+        self.owned.contains(&address)
+    }
 }
 
 enum RelayCommand {
     Register {
         id: u64,
         key: ClientKey,
+        protected: bool,
         datagrams: mpsc::Sender<ClientDatagram>,
         registered: oneshot::Sender<()>,
+    },
+    /// Record an endpoint the association admitted.
+    Own {
+        id: u64,
+        address: SocketAddr,
     },
     /// Replace a wildcard key with the first admitted client endpoint.
     Pin {
@@ -168,9 +200,18 @@ impl Relay {
                 RelayEvent::Command(Some(RelayCommand::Register {
                     id,
                     key,
+                    protected,
                     datagrams,
                     registered,
-                })) => self.register(id, key, datagrams, registered),
+                })) => self.register(id, key, protected, datagrams, registered),
+                RelayEvent::Command(Some(RelayCommand::Own { id, address })) => {
+                    if let Some(entry) = self.entries.get_mut(&id)
+                        && matches!(entry.key, ClientKey::AnyPort(_))
+                        && !entry.protected
+                    {
+                        entry.own(address);
+                    }
+                }
                 RelayEvent::Command(Some(RelayCommand::Unregister { id })) => {
                     self.unregister(id);
                 }
@@ -213,6 +254,7 @@ impl Relay {
         &mut self,
         id: u64,
         key: ClientKey,
+        protected: bool,
         datagrams: mpsc::Sender<ClientDatagram>,
         registered: oneshot::Sender<()>,
     ) {
@@ -220,7 +262,15 @@ impl Relay {
             return;
         }
         let ip = key.ip();
-        self.entries.insert(id, RelayEntry { key, datagrams });
+        self.entries.insert(
+            id,
+            RelayEntry {
+                key,
+                datagrams,
+                protected,
+                owned: Vec::new(),
+            },
+        );
         self.by_ip.entry(ip).or_default().push(id);
         if registered.send(()).is_err() {
             self.unregister(id);
@@ -242,38 +292,55 @@ impl Relay {
 
     /// Find the association that owns `source`.
     ///
-    /// An exact address registration always wins. A port-less registration is
-    /// only used when it is the sole match for the client IP; ambiguous
-    /// port-less associations are rejected instead of hijacking each other.
+    /// A live exact registration wins regardless of registration order. An
+    /// endpoint an unauthenticated port-less registration already admitted stays
+    /// with that registration while it is live, so another control cannot take
+    /// over traffic that already works or disturb it when it opens and closes.
+    /// Everything else keeps the original rule: the sole port-less registration
+    /// serves the client IP, and several candidates without an admitted owner
+    /// stay unresolved and are dropped rather than guessed. While an
+    /// authenticated port-less registration is live, ownership never decides
+    /// selection, so guarded identity keeps the original sole-candidate rule.
     fn match_association(&self, source: SocketAddr) -> Option<u64> {
         let ids = self.by_ip.get(&source.ip())?;
-        let mut fallback = None;
-        let mut fallback_count = 0usize;
+        let mut portless = 0usize;
+        let mut sole = None;
+        let mut guarded = 0usize;
+        let mut owner = None;
+        let mut owners = 0usize;
         for id in ids {
             let entry = self
                 .entries
                 .get(id)
                 .filter(|entry| !entry.datagrams.is_closed());
-            match entry.map(|entry| &entry.key) {
-                Some(ClientKey::Exact(address)) if *address == source => return Some(*id),
-                Some(ClientKey::AnyPort(_)) => {
-                    fallback = Some(*id);
-                    fallback_count += 1;
-                }
-                _ => {}
+            let Some(entry) = entry else { continue };
+            match &entry.key {
+                ClientKey::Exact(address) if *address == source => return Some(*id),
+                ClientKey::AnyPort(_) => {}
+                _ => continue,
+            }
+            portless += 1;
+            sole = Some(*id);
+            if entry.protected {
+                guarded += 1;
+            } else if entry.owns(source) {
+                owner = Some(*id);
+                owners += 1;
             }
         }
-        if fallback_count == 1 {
-            fallback
-        } else {
-            if fallback_count > 1 {
-                tracing::debug!(
-                    %source,
-                    "SOCKS5 UDP datagram matches multiple port-less associations; dropping"
-                );
-            }
-            None
+        if guarded == 0 && owners == 1 {
+            return owner;
         }
+        if portless == 1 {
+            return sole;
+        }
+        if portless > 1 {
+            tracing::debug!(
+                %source,
+                "SOCKS5 UDP datagram matches multiple port-less associations; dropping"
+            );
+        }
+        None
     }
 
     fn dispatch(&mut self, source: SocketAddr, length: usize) {
@@ -322,11 +389,21 @@ impl RelayHandle {
             .is_ok()
     }
 
+    /// Record a client endpoint this association admitted.
+    ///
+    /// Returns false only when the bounded command queue is full; the caller
+    /// retries on the next admitted datagram.
+    fn own(&self, id: u64, address: SocketAddr) -> bool {
+        self.commands
+            .try_send(RelayCommand::Own { id, address })
+            .is_ok()
+    }
+
     fn next_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    async fn register(self, key: ClientKey) -> Result<Registration> {
+    async fn register(self, key: ClientKey, protected: bool) -> Result<Registration> {
         let id = self.next_id();
         let (datagrams, receiver) = mpsc::channel(RELAY_QUEUE_CAPACITY);
         let (registered, ack) = oneshot::channel();
@@ -335,6 +412,7 @@ impl RelayHandle {
             self.commands.send(RelayCommand::Register {
                 id,
                 key,
+                protected,
                 datagrams,
                 registered,
             }),
@@ -349,6 +427,7 @@ impl RelayHandle {
             id,
             datagrams: receiver,
             pin_endpoint: false,
+            protected,
         };
         timeout(RELAY_COMMAND_TIMEOUT, ack)
             .await
@@ -375,7 +454,7 @@ impl RelayHandle {
         } else {
             ClientKey::Exact(SocketAddr::new(source, port))
         };
-        let mut registration = match self.register(key).await {
+        let mut registration = match self.register(key, protected).await {
             Ok(registration) => registration,
             Err(error) => {
                 write_reply_code(control, 0x01).await;
@@ -451,6 +530,8 @@ pub(crate) struct Registration {
     id: u64,
     datagrams: mpsc::Receiver<ClientDatagram>,
     pin_endpoint: bool,
+    /// Authenticated association: it never records admitted endpoint ownership.
+    protected: bool,
 }
 
 impl Registration {
@@ -465,6 +546,7 @@ impl Registration {
         let id = self.id;
         let relay = self.relay.clone();
         let pin_endpoint = self.pin_endpoint;
+        let protected = self.protected;
         Association::new(
             relay,
             control,
@@ -473,6 +555,7 @@ impl Registration {
             idle,
             id,
             pin_endpoint,
+            protected,
             ingress,
         )
         .run(&mut self.datagrams)
@@ -554,8 +637,12 @@ struct Association {
     /// Protected port-less associations follow only the first valid admitted
     /// client endpoint; the relay key is promoted to that exact source.
     pin_endpoint: bool,
+    /// Authenticated association: it never records admitted endpoint ownership.
+    protected: bool,
     pinned_endpoint: Option<SocketAddr>,
     promoted: bool,
+    /// Endpoints already reported as admitted, bounded by `MAX_OWNED_ENDPOINTS`.
+    owned: Vec<SocketAddr>,
 }
 
 impl Association {
@@ -568,6 +655,7 @@ impl Association {
         idle: Duration,
         id: u64,
         pin_endpoint: bool,
+        protected: bool,
         ingress: IngressMetadata,
     ) -> Self {
         let socket = relay.socket();
@@ -587,8 +675,10 @@ impl Association {
             idle,
             idle_deadline: Instant::now() + idle,
             pin_endpoint,
+            protected,
             pinned_endpoint: None,
             promoted: false,
+            owned: Vec::new(),
         }
     }
 
@@ -726,14 +816,28 @@ impl Association {
     }
 
     fn admit(&mut self, source: SocketAddr) {
-        if !self.pin_endpoint {
+        if self.pin_endpoint {
+            if self.pinned_endpoint.is_none() {
+                self.pinned_endpoint = Some(source);
+            }
+            if !self.promoted {
+                self.promoted = self.relay.pin(self.id, source);
+            }
+            // Guarded identity promotes one endpoint through `Pin`; it never
+            // records admitted ownership.
             return;
         }
-        if self.pinned_endpoint.is_none() {
-            self.pinned_endpoint = Some(source);
+        self.own(source);
+    }
+
+    /// Report an admitted endpoint so another registration cannot take it over.
+    fn own(&mut self, source: SocketAddr) {
+        if self.protected || self.owned.len() >= MAX_OWNED_ENDPOINTS || self.owned.contains(&source)
+        {
+            return;
         }
-        if !self.promoted {
-            self.promoted = self.relay.pin(self.id, source);
+        if self.relay.own(self.id, source) {
+            self.owned.push(source);
         }
     }
 
@@ -861,6 +965,7 @@ mod tests {
             let Some(RelayCommand::Register {
                 id,
                 key,
+                protected,
                 datagrams,
                 registered,
             }) = self.commands.recv().await
@@ -868,7 +973,7 @@ mod tests {
                 panic!("expected a registration");
             };
             move || {
-                self.register(id, key, datagrams, registered);
+                self.register(id, key, protected, datagrams, registered);
                 self.entries.contains_key(&id)
             }
         }
@@ -888,7 +993,11 @@ mod tests {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let (mut relay, handle) = Relay::new(socket).unwrap();
         let source = handle.local_addr();
-        let mut setup = Box::pin(handle.clone().register(ClientKey::AnyPort(source.ip())));
+        let mut setup = Box::pin(
+            handle
+                .clone()
+                .register(ClientKey::AnyPort(source.ip()), false),
+        );
         let register = tokio::select! {
             _ = &mut setup => panic!("registered without an acknowledgement"),
             register = relay.pending_registration() => register,
