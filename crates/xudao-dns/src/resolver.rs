@@ -1173,7 +1173,7 @@ impl Resolver {
         let protected = scope.protected();
         let alias = lookup_alias(original, host)?;
         let mut last_error = None;
-        for qtype in qtypes {
+        for (index, qtype) in qtypes.iter().enumerate() {
             let matching: Vec<_> = addresses
                 .iter()
                 .copied()
@@ -1185,11 +1185,25 @@ impl Resolver {
                 })
                 .collect();
             if !matching.is_empty() {
+                // A static answer for this family also carries the later
+                // enabled static families, so a dual-stack entry reaches the
+                // dialer's family race without an upstream lookup. An earlier
+                // family without a static answer still tries its upstreams
+                // first, which keeps the IPv6-only fallback order intact.
+                let mut answers = matching;
+                for later in &qtypes[index + 1..] {
+                    answers.extend(addresses.iter().copied().filter(|address| {
+                        matches!(
+                            (later, address),
+                            (RecordType::A, IpAddr::V4(_)) | (RecordType::AAAA, IpAddr::V6(_))
+                        )
+                    }));
+                }
                 #[cfg(target_os = "linux")]
-                for &address in &matching {
+                for &address in &answers {
                     self.learn_host(original, address);
                 }
-                return Ok(matching);
+                return Ok(answers);
             }
             let request = build_query(host, *qtype)?;
             let bytes = encode_message_ref(&request)?;
