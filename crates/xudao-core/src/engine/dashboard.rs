@@ -11,10 +11,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use thiserror::Error;
-use xudao_config::{ApiConfig, FindProcessMode, LogLevel, Mode, SnifferConfig};
+use xudao_config::{ApiConfig, Config, FindProcessMode, LogLevel, Mode, SnifferConfig};
 
 #[cfg(target_os = "linux")]
-use xudao_config::{Config, GeoDatabase, GeoFetcher, MAX_GEO_FILE_BYTES};
+use xudao_config::{GeoDatabase, GeoFetcher, MAX_GEO_FILE_BYTES};
 #[cfg(target_os = "linux")]
 use xudao_proxy::http_download::get_geo_via;
 
