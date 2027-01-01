@@ -1175,25 +1175,28 @@ impl Resolver {
         let direct_only = scope.direct_only();
         let protected = scope.protected();
         let alias = lookup_alias(original, host)?;
+        // A static match answers every requested family it carries. Combine
+        // them in request order (A before AAAA) so a dual-stack entry reaches
+        // the dialer's family race, while a forced family or disabled IPv6
+        // keeps its narrow request and the static path stays upstream-free.
+        let mut static_answers = Vec::new();
+        for qtype in qtypes {
+            static_answers.extend(addresses.iter().copied().filter(|address| {
+                matches!(
+                    (qtype, address),
+                    (RecordType::A, IpAddr::V4(_)) | (RecordType::AAAA, IpAddr::V6(_))
+                )
+            }));
+        }
+        if !static_answers.is_empty() {
+            #[cfg(target_os = "linux")]
+            for &address in &static_answers {
+                self.learn_host(original, address);
+            }
+            return Ok(static_answers);
+        }
         let mut last_error = None;
         for qtype in qtypes {
-            let matching: Vec<_> = addresses
-                .iter()
-                .copied()
-                .filter(|address| {
-                    matches!(
-                        (qtype, address),
-                        (RecordType::A, IpAddr::V4(_)) | (RecordType::AAAA, IpAddr::V6(_))
-                    )
-                })
-                .collect();
-            if !matching.is_empty() {
-                #[cfg(target_os = "linux")]
-                for &address in &matching {
-                    self.learn_host(original, address);
-                }
-                return Ok(matching);
-            }
             let request = build_query(host, *qtype)?;
             let bytes = encode_message_ref(&request)?;
             // The proxy-server path is the only direct-only resolution. Keep
