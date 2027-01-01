@@ -58,6 +58,10 @@ pub(super) struct FlowTarget {
 /// Drop the DNS snapshot at admission, even for a long-lived UDP flow.
 pub(super) struct Lookup {
     pub(super) flow: FlowTarget,
+    /// The explicit site admitted by the client before a configured alias
+    /// rewrote the routing name. The exact UDP/443 fallback compares this
+    /// site, so an alias destination never suppresses a flow named otherwise.
+    exact_site: Option<String>,
     configured_ip: Option<IpAddr>,
     #[cfg(target_os = "linux")]
     dns: DomainCandidates,
@@ -91,10 +95,12 @@ impl EngineState {
         let original_ip = target.ip();
         let mut target = target;
         let mut configured_ip = None;
+        let mut exact_site = None;
         if let TargetHost::Domain(name) = &mut target.host {
             let (host, address) = self.configured_host(name)?;
             if host != name {
-                *name = host.to_owned();
+                let substituted = host.to_owned();
+                exact_site = Some(std::mem::replace(name, substituted));
             }
             configured_ip = address;
         }
@@ -132,6 +138,7 @@ impl EngineState {
             _ => DomainMetadata::default(),
         };
         Ok(Lookup {
+            exact_site,
             configured_ip,
             flow: FlowTarget {
                 target,
@@ -231,7 +238,7 @@ impl EngineState {
         {
             return false;
         }
-        let Some(host) = lookup.flow.host.as_deref() else {
+        let Some(host) = lookup.exact_site.as_deref().or(lookup.flow.host.as_deref()) else {
             return false;
         };
         let host = host.strip_suffix('.').unwrap_or(host);
