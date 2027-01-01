@@ -347,6 +347,7 @@ impl<A: PoolAddress> Pool<A> {
         }
         let mut mappings = snapshot.mappings;
         mappings.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.expires_ms));
+        let mut legacy_idns = Vec::new();
         for Mapping {
             domain,
             address,
@@ -357,12 +358,6 @@ impl<A: PoolAddress> Pool<A> {
             if !next.usable(address) || (expires_ms <= wall && answer_until_ms <= wall) {
                 continue;
             }
-            // Older profiles keyed IDNs by their Unicode display names.
-            let domain = if !domain.is_ascii() && valid_domain(&domain) {
-                xudao_common::domain::normalize_labels(&domain)
-            } else {
-                domain
-            };
             if expires_ms.saturating_sub(snapshot.saved_ms) > next.mapping_ttl.as_millis() as u64
                 || answer_until_ms.saturating_sub(snapshot.saved_ms) > 60_000
                 || next.forward.contains_key(domain.as_str())
@@ -376,10 +371,13 @@ impl<A: PoolAddress> Pool<A> {
                 return Err(invalid());
             }
             let answer_until = now + Duration::from_millis(answer_until_ms.saturating_sub(wall));
+            let ascii = (!domain.is_ascii() && valid_domain(&domain))
+                .then(|| xudao_common::domain::normalize_labels(&domain));
+            let key = ascii.as_deref().unwrap_or(&domain);
             if expires_ms <= wall
-                || !domain.is_ascii()
-                || !valid_domain(&domain)
-                || !eligible(&domain)
+                || !key.is_ascii()
+                || !valid_domain(key)
+                || !eligible(key)
                 || next.forward.len() == next.max_entries
             {
                 FlushedAddresses::reserve(
@@ -393,7 +391,22 @@ impl<A: PoolAddress> Pool<A> {
             }
             let expires = now + Duration::from_millis(expires_ms - wall);
             let last_used = expires.checked_sub(next.mapping_ttl).unwrap_or(now);
+            if let Some(ascii) = ascii {
+                legacy_idns.push((address, ascii));
+            }
             next.insert(domain, address, last_used, expires, answer_until);
+        }
+        // Old mixed-case queries could allocate separate Unicode and ASCII
+        // keys. Validate the original indexes first. Keep both addresses live
+        // on a collision, but only refresh the ASCII key on new queries.
+        for (address, ascii) in legacy_idns {
+            if next.forward.contains_key(ascii.as_str()) {
+                continue;
+            }
+            let entry = next.reverse.get_mut(address).ok_or_else(invalid)?;
+            next.forward.remove(&entry.domain);
+            entry.domain = ascii.into();
+            next.forward.insert(Arc::clone(&entry.domain), address);
         }
         next.revision = 1;
         *self = next;

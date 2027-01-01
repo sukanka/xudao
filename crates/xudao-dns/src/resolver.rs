@@ -1441,7 +1441,13 @@ impl Resolver {
 
     pub fn domain_for_ip(&self, address: IpAddr) -> Option<String> {
         self.fake.as_ref()?;
-        self.fake_pools.pools.lock().ok()?.domain_for_ip(address)
+        let domain = self.fake_pools.pools.lock().ok()?.domain_for_ip(address)?;
+        // A second address for a pre-migration IDN can outlive the upgrade.
+        if domain.is_ascii() {
+            Some(domain)
+        } else {
+            Some(xudao_common::domain::normalize_labels(&domain))
+        }
     }
 
     /// The original IPv4-only API for existing consumers.
