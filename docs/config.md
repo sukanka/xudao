@@ -2754,8 +2754,11 @@ Resolution behavior:
   cannot supply a destination address.
 - The response cache keys on lowercased qname, qtype, qclass, and upstream-list
   identity. Entries expire with the smallest answer/authority TTL. Cache hits
-  leave TTLs unchanged. Fake-IP synthetic
-  answers are not cached. `cache-algorithm` selects the eviction policy: `lru`
+  lower every answer, authority and additional record TTL to the smaller of
+  its own remaining lifetime and the entry's, and never raise one. A zero TTL
+  stays zero, and OPT and other pseudo-record fields keep their values.
+  Fake-IP synthetic answers are not cached. `cache-algorithm` selects the
+  eviction policy: `lru`
   (the default) or `arc` (Adaptive Replacement Cache). Both policies keep a
   bounded entry count, and eviction never changes TTL expiry or Fake-IP state.
   An unknown value fails configuration validation; native TOML uses

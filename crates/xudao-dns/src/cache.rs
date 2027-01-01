@@ -491,6 +491,141 @@ fn cache_ttl(response: &[u8]) -> Option<u32> {
     ttl.map(|ttl| ttl.min(MAX_CACHE_TTL_SECS))
 }
 
+/// Pseudo-record types whose TTL field carries protocol values, not a lifetime.
+const PSEUDO_RECORD_TYPES: [u16; 3] = [41, 249, 250];
+
+/// Bound every cached record TTL by the remaining entry lifetime.
+///
+/// The cache stores the upstream wire verbatim, so replaying it on a hit would
+/// advertise each record's original lifetime. Lower the answer, authority and
+/// additional TTLs to at most `remaining` seconds without ever raising one,
+/// keeping a zero TTL at zero. A record whose own lifetime is shorter than the
+/// entry's keeps its independent deadline, derived from the lifetime the entry
+/// was stored with and the deadline. Record lengths are unchanged, so every
+/// name compression pointer, unknown record type and unrelated byte keeps its
+/// cached offset. OPT, TKEY and TSIG fields stay untouched, and a wire that
+/// does not walk cleanly is left exactly as cached.
+pub(crate) fn bound_response_ttls(response: &mut [u8], remaining: u32) -> bool {
+    // Recover the stored entry lifetime the same way the cache did: the
+    // smallest answer/authority TTL, capped for the cache. Stored bytes keep
+    // their original record TTLs, so this walk also validates the layout
+    // before any TTL is written.
+    let mut entry_ttl: Option<u32> = None;
+    let mut zero_lifetime = false;
+    if walk_records(response, |wire, ttl_offset, _, section| {
+        if section > 1 {
+            return;
+        }
+        let old = read_u32(wire, ttl_offset).unwrap_or(0);
+        if old == 0 {
+            zero_lifetime = true;
+            return;
+        }
+        entry_ttl = Some(entry_ttl.map_or(old, |current| current.min(old)));
+    })
+    .is_none()
+        || zero_lifetime
+    {
+        return false;
+    }
+    let Some(entry_ttl) = entry_ttl.map(|ttl| ttl.min(MAX_CACHE_TTL_SECS)) else {
+        return false;
+    };
+    // The entry was stored entry_ttl seconds before its deadline, so whole
+    // elapsed seconds round up here and can retire a shorter record early.
+    let age = entry_ttl.saturating_sub(remaining);
+    walk_records(response, |wire, ttl_offset, rtype, _| {
+        if PSEUDO_RECORD_TYPES.contains(&rtype) {
+            return;
+        }
+        let Some(slot) = wire.get_mut(ttl_offset..ttl_offset + 4) else {
+            return;
+        };
+        let old = u32::from_be_bytes([slot[0], slot[1], slot[2], slot[3]]);
+        let bounded = old.min(remaining).min(old.saturating_sub(age));
+        if bounded != old {
+            slot.copy_from_slice(&bounded.to_be_bytes());
+        }
+    });
+    true
+}
+
+/// Visit `(wire, ttl_offset, record_type)` for every answer, authority and
+/// additional record and its section (0 answer, 1 authority, 2 additional).
+/// Returns `None` for a truncated or malformed wire.
+fn walk_records(
+    response: &mut [u8],
+    mut visit: impl FnMut(&mut [u8], usize, u16, usize),
+) -> Option<()> {
+    let questions = read_u16(response, 4)?;
+    let sections = [
+        read_u16(response, 6)?,
+        read_u16(response, 8)?,
+        read_u16(response, 10)?,
+    ];
+    let mut offset = 12;
+    for _ in 0..questions {
+        offset = skip_name(response, offset)?;
+        offset = offset.checked_add(4)?;
+        if offset > response.len() {
+            return None;
+        }
+    }
+    for (section, count) in sections.into_iter().enumerate() {
+        for _ in 0..count {
+            offset = skip_name(response, offset)?;
+            if offset + 10 > response.len() {
+                return None;
+            }
+            let rtype = read_u16(response, offset)?;
+            let rdlength = usize::from(read_u16(response, offset + 8)?);
+            let ttl_offset = offset + 4;
+            offset = offset.checked_add(10 + rdlength)?;
+            if offset > response.len() {
+                return None;
+            }
+            visit(&mut *response, ttl_offset, rtype, section);
+        }
+    }
+    Some(())
+}
+
+fn read_u32(response: &[u8], offset: usize) -> Option<u32> {
+    let quad = response.get(offset..offset + 4)?;
+    Some(u32::from_be_bytes([quad[0], quad[1], quad[2], quad[3]]))
+}
+
+fn read_u16(response: &[u8], offset: usize) -> Option<u16> {
+    let pair = response.get(offset..offset + 2)?;
+    Some(u16::from_be_bytes([pair[0], pair[1]]))
+}
+
+fn skip_name(response: &[u8], mut offset: usize) -> Option<usize> {
+    let mut labels = 0usize;
+    loop {
+        let length = *response.get(offset)?;
+        match length & 0xc0 {
+            0x00 => {
+                if length == 0 {
+                    return offset.checked_add(1);
+                }
+                labels += 1;
+                if labels > 128 {
+                    return None;
+                }
+                offset = offset.checked_add(1 + usize::from(length))?;
+                if offset > response.len() {
+                    return None;
+                }
+            }
+            // Only a 0xc0 prefix is a compression pointer; its target is not
+            // needed here. Other prefix bits mark malformed extended labels.
+            0xc0 => return offset.checked_add(2).filter(|end| *end <= response.len()),
+            _ => return None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use hickory_proto::op::{MessageType, OpCode, Query};

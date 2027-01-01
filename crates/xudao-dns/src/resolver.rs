@@ -26,7 +26,7 @@ use xudao_common::net::{
 };
 use xudao_rules::{DomainMatcher, IpMatcher};
 
-use crate::cache::{CacheAlgorithm, CacheKey, ResponseCache};
+use crate::cache::{CacheAlgorithm, CacheKey, ResponseCache, bound_response_ttls};
 use crate::doh3;
 use crate::domain_map::DomainMap;
 use crate::doq;
@@ -1723,13 +1723,18 @@ impl Resolver {
             // selected fallback also avoids a speculative primary query.
             for source in std::iter::once(candidate).chain(self.paired_fallback(request, set)) {
                 key.set_id = source.id();
-                if let Some((mut cached, _expires)) = self.cache.get(key)
+                if let Some((mut cached, expires)) = self.cache.get(key)
                     && let Some(id) = cached.get_mut(..2)
                 {
                     id.copy_from_slice(&request.metadata.id.to_be_bytes());
                     // The key folds name case, so a hit can answer a differently
                     // spelled question than the one that filled the entry.
                     Self::echo_question_case(&mut cached, request_bytes);
+                    // Bound the TTLs before decoding so the replayed wire and
+                    // the decoded message (also used by alias replies) carry
+                    // the remaining lifetime with a single decode.
+                    let remaining = expires.saturating_duration_since(Instant::now()).as_secs();
+                    bound_response_ttls(&mut cached, u32::try_from(remaining).unwrap_or(u32::MAX));
                     // Textual cache keys are normalized. Check the actual DNS labels.
                     if let Ok(message) = Message::from_vec(&cached)
                         && answers::matches_request(request, &message)
@@ -1744,7 +1749,7 @@ impl Resolver {
                             continue;
                         }
                         #[cfg(target_os = "linux")]
-                        self.learn_answers(request, &message, alias, Some(_expires));
+                        self.learn_answers(request, &message, alias, Some(expires));
                         return Ok(QueryAnswer {
                             wire: Some(cached),
                             message,
@@ -3892,10 +3897,17 @@ mod tests {
                 .as_deref(),
             Some("real.lan")
         );
-        assert_eq!(
-            resolver.query(&real_query).await.expect("cached answer"),
-            real_answer
-        );
+        let cached = resolver.query(&real_query).await.expect("cached answer");
+        let cached_message = Message::from_vec(&cached).expect("parse cached reply");
+        let original = Message::from_vec(&real_answer).expect("parse first reply");
+        assert_eq!(cached_message.queries, original.queries);
+        assert_eq!(cached_message.answers.len(), original.answers.len());
+        for (cached, original) in cached_message.answers.iter().zip(&original.answers) {
+            assert_eq!(cached.name, original.name);
+            assert_eq!(cached.data, original.data);
+            // A hit replays the cached answer with its remaining lifetime.
+            assert!(cached.ttl < original.ttl);
+        }
 
         let response = resolver
             .query(&query_bytes("new.test.", RecordType::A))
