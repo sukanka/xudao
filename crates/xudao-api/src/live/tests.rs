@@ -351,7 +351,11 @@ async fn mixed_inbound_reports_live_flow_types_in_http_and_websocket() {
         let get = format!("GET http://{target}/held HTTP/1.1\r\nHost: {target}\r\n\r\n");
         forward.write_all(get.as_bytes()).await.expect("HTTP request");
         let (mut forward_peer, _) = upstream.accept().await.expect("HTTP upstream");
-        assert_eq!(read_head(&mut forward_peer).await, get.as_bytes());
+        // The production engine delivers the origin-form target with a canonical
+        // Host and one request per connection instead of forwarding the proxy form.
+        let expected =
+            format!("GET /held HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n");
+        assert_eq!(read_head(&mut forward_peer).await, expected.as_bytes());
 
         let mut connect = TcpStream::connect(proxy).await.expect("CONNECT proxy connect");
         connect

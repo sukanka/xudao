@@ -32,6 +32,8 @@ mod ws;
 
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -82,6 +84,26 @@ pub trait PeekableStream: AsyncRead + AsyncWrite + Unpin + Send {
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>>;
+
+    /// Completion signal of a stream that replays one bounded request.
+    ///
+    /// Such a stream reports end-of-file once its declared request body was
+    /// fully delivered. The flag turns true at that synthetic end so a relay
+    /// can keep the origin connection open for its response instead of
+    /// forwarding the end as a client abort. The default keeps genuine
+    /// end-of-file propagation for every other stream.
+    fn bounded_completion(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
+
+    /// Watch for a confirmed client abort after a bounded request completed.
+    ///
+    /// A production relay enables this on a bounded request stream so a client
+    /// reset releases the pending origin connection instead of waiting for the
+    /// origin to respond or close. An orderly half-close and an idle client
+    /// keep the previous behavior. The default keeps it for every other
+    /// stream.
+    fn watch_client_abort(&mut self) {}
 }
 
 impl PeekableStream for tokio::net::TcpStream {

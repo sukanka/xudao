@@ -167,6 +167,16 @@ pub trait TrafficHandler: Send + Sync {
         InboundAccess::Allow
     }
 
+    /// Whether forward proxy requests must be delivered to the origin in
+    /// origin form with a canonical `Host` field.
+    ///
+    /// The default keeps the generic raw relay for handlers that own their own
+    /// HTTP semantics. The production engine opts in so ordinary clients get a
+    /// standards-compliant origin request and one destination per connection.
+    fn http_origin_form(&self) -> bool {
+        false
+    }
+
     /// Handle one terminated TCP stream.
     ///
     /// The stream is boxed and peekable so datapaths that terminate TCP in
@@ -449,6 +459,7 @@ async fn handle_connection(
         meta.source.ip(),
         auth.as_deref(),
         exempt,
+        handler.http_origin_form(),
     );
     match complete_handshake(handshake, deadline).await? {
         Request::Closed => Ok(()),
@@ -493,8 +504,15 @@ async fn handle_connection(
 enum Request {
     Closed,
     Connect(Target, InboundType, Option<Arc<str>>),
-    /// Authenticated plain HTTP: the sanitized, bounded request prefix.
-    ConnectPrefixed(Target, InboundType, Option<Arc<str>>, Vec<u8>, usize),
+    /// Plain HTTP with a rewritten request prefix. `Some` length bounds the
+    /// replayed body to one request; `None` streams the rest unbounded.
+    ConnectPrefixed(
+        Target,
+        InboundType,
+        Option<Arc<str>>,
+        Vec<u8>,
+        Option<usize>,
+    ),
     UdpAssociate(Registration, Option<Arc<str>>),
 }
 
@@ -523,6 +541,7 @@ async fn handshake(
     source: IpAddr,
     auth: Option<&dyn InboundAuthenticator>,
     exempt: bool,
+    http_origin_form: bool,
 ) -> Result<Request> {
     let mut first = [0u8; 1];
     if stream.peek(&mut first).await? == 0 {
@@ -535,7 +554,8 @@ async fn handshake(
                 "HTTP is disabled on this inbound".to_string(),
             ));
         }
-        let (target, inbound_type, prefix, user) = http_handshake(stream, auth, exempt).await?;
+        let (target, inbound_type, prefix, user) =
+            http_handshake(stream, auth, exempt, http_origin_form).await?;
         return Ok(match prefix {
             Some((prefix, body_length)) => {
                 Request::ConnectPrefixed(target, inbound_type, user, prefix, body_length)
@@ -742,10 +762,11 @@ async fn http_handshake(
     stream: &mut TcpStream,
     auth: Option<&dyn InboundAuthenticator>,
     exempt: bool,
+    http_origin_form: bool,
 ) -> Result<(
     Target,
     InboundType,
-    Option<(Vec<u8>, usize)>,
+    Option<(Vec<u8>, Option<usize>)>,
     Option<Arc<str>>,
 )> {
     let mut head = match http::peek_head(stream, 16 * 1024, http::HEAD_TIMEOUT).await {
@@ -793,37 +814,71 @@ async fn http_handshake(
     // skip-auth request that still carries credentials is sanitized so they can
     // never reach the origin.
     let sanitize = auth.is_some() || exempt || secure_http::carries_credentials(&head);
-    match http::parse_forward_target(request.target) {
-        Ok(target) => {
-            // A Unicode authority needs the same ASCII spelling for the
-            // origin request and for proxy routing.
-            let idn = request.target.split_once("://").and_then(|(_, rest)| {
-                let authority = rest.split(['/', '?', '#']).next()?;
-                if authority.is_ascii() {
-                    return None;
-                }
-                let ascii = if authority.contains(':') {
-                    target.authority()
-                } else {
-                    match &target.host {
-                        TargetHost::Domain(name) => name.clone(),
-                        TargetHost::Ip(ip) => ip.to_string(),
-                    }
-                };
-                Some((authority, ascii))
-            });
-            let (prefix, in_user) = if sanitize || idn.is_some() {
-                let (sanitized, body_length, in_user) =
-                    secure_http::authorize_absolute(stream, &head, auth, idn).await?;
-                (Some((sanitized, body_length)), in_user)
-            } else {
-                (None, None)
-            };
-            Ok((target, InboundType::Http, prefix, in_user))
-        }
+    let forward = match http::parse_forward_request(&head) {
+        Ok(forward) => forward,
         Err(error) => {
             http::write_status(stream, "400 Bad Request").await?;
-            Err(error)
+            return Err(error);
         }
+    };
+    let target = forward.target;
+    let origin = http_origin_form.then_some((forward.request_line, forward.host));
+    if !sanitize && let Some((request_line, host)) = origin.as_ref() {
+        // The production handler delivers the origin-form request line with a
+        // canonical Host. The head rewrite is bounded to one request: a
+        // declared Content-Length bounds the replayed body so a pipelined
+        // request can never reach this origin, and an ordinary request asks the
+        // origin to close so the client reconnects for the next destination.
+        // Chunked uploads keep streaming unbounded and a genuine upgrade keeps
+        // streaming after its head.
+        let (rewritten, upgrade) = http::rewrite_forward_head(&head, request_line, host)?;
+        let body_length = if upgrade {
+            // An upgraded connection keeps streaming after its head.
+            None
+        } else {
+            http::declared_body_length(&head)
+        };
+        stream.read_exact(&mut head).await?;
+        return Ok((
+            target,
+            InboundType::Http,
+            Some((rewritten, body_length)),
+            None,
+        ));
     }
+    // A Unicode authority needs the same ASCII spelling for the origin request
+    // and for proxy routing when the generic absolute-form delivery is kept.
+    let idn = if http_origin_form {
+        None
+    } else {
+        request.target.split_once("://").and_then(|(_, rest)| {
+            let authority = rest.split(['/', '?', '#']).next()?;
+            if authority.is_ascii() {
+                return None;
+            }
+            let ascii = if authority.contains(':') {
+                target.authority()
+            } else {
+                match &target.host {
+                    TargetHost::Domain(name) => name.clone(),
+                    TargetHost::Ip(ip) => ip.to_string(),
+                }
+            };
+            Some((authority, ascii))
+        })
+    };
+    let origin_form = origin
+        .as_ref()
+        .map(|(request_line, host)| (request_line.as_str(), host.as_str()));
+    if sanitize || idn.is_some() {
+        let (sanitized, body_length, in_user) =
+            secure_http::authorize_absolute(stream, &head, auth, origin_form, idn).await?;
+        return Ok((
+            target,
+            InboundType::Http,
+            Some((sanitized, Some(body_length))),
+            in_user,
+        ));
+    }
+    Ok((target, InboundType::Http, None, None))
 }

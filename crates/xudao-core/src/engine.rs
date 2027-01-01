@@ -6088,9 +6088,28 @@ impl EngineState {
         };
         let outbound = route.outbound_name;
         let destination = TcpTarget(target);
+        // Only a stream replaying one bounded request reports the synthetic end
+        // that must not become an upstream shutdown. Genuine client end-of-file
+        // keeps propagating for upgrades, chunked bodies, CONNECT, SOCKS and an
+        // incomplete declared body.
+        let bounded_completion = xudao_proxy::PeekableStream::bounded_completion(stream.as_ref());
+        if bounded_completion.is_some() {
+            // A bounded request hides a later client reset behind its synthetic
+            // end. Watch for a confirmed reset so a pending origin connection is
+            // released instead of waiting for the origin; an orderly half-close
+            // and an idle client keep waiting.
+            xudao_proxy::PeekableStream::watch_client_abort(stream.as_mut());
+        }
         let relay = async {
-            match &tracked {
-                Some(connection) => {
+            // A bounded forward HTTP request reports end-of-file once its
+            // declared body was replayed. Forwarding that as an upstream
+            // shutdown would send FIN before an asynchronous origin has written
+            // its response, which some servers treat as a client abort. Defer
+            // only that completed bounded request so the response still
+            // completes; the origin socket is dropped after the relay ends.
+            match (&tracked, bounded_completion) {
+                (Some(connection), Some(completed)) => {
+                    let remote = xudao_proxy::relay::DeferredShutdown::new(remote, completed);
                     xudao_proxy::relay::relay_counted(
                         stream,
                         remote,
@@ -6099,7 +6118,20 @@ impl EngineState {
                     )
                     .await
                 }
-                None => xudao_proxy::relay::relay(stream, remote).await,
+                (None, Some(completed)) => {
+                    let remote = xudao_proxy::relay::DeferredShutdown::new(remote, completed);
+                    xudao_proxy::relay::relay(stream, remote).await
+                }
+                (Some(connection), None) => {
+                    xudao_proxy::relay::relay_counted(
+                        stream,
+                        remote,
+                        connection.upload_counter(),
+                        connection.download_counter(),
+                    )
+                    .await
+                }
+                (None, None) => xudao_proxy::relay::relay(stream, remote).await,
             }
             .inspect_err(|error| {
                 log_tcp_failure(
@@ -6262,6 +6294,12 @@ impl TrafficHandler for Engine {
         source: IpAddr,
     ) -> xudao_common::inbound::InboundAccess {
         self.resolve_inbound_access(inbound, source)
+    }
+
+    fn http_origin_form(&self) -> bool {
+        // Production proxy browsing must reach the origin in origin form with a
+        // canonical Host, and each client connection must map to one origin.
+        true
     }
 
     #[cfg(target_os = "linux")]

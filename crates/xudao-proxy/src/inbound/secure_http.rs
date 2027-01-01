@@ -9,7 +9,8 @@ use std::io;
 use std::io::ErrorKind;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Waker};
 
 use base64::Engine as _;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -268,10 +269,15 @@ pub(crate) async fn authorize_connect(
 /// Always strips proxy credentials and connection-nominated headers and forces
 /// `Connection: close`. With no verifier (policy exemption) credentials are
 /// still dropped, never forwarded.
+///
+/// `origin` replaces the request line and `Host` field with the origin-form
+/// delivery form when the handler asked for it. `idn` keeps the historical
+/// ASCII-authority substitution for handlers that still deliver absolute form.
 pub(crate) async fn authorize_absolute(
     stream: &mut TcpStream,
     head: &[u8],
     verifier: Option<&dyn InboundAuthenticator>,
+    origin: Option<(&str, &str)>,
     idn: Option<(&str, String)>,
 ) -> Result<(Vec<u8>, usize, Option<Arc<str>>)> {
     let parsed = match parse_strict(head) {
@@ -352,7 +358,11 @@ pub(crate) async fn authorize_absolute(
 
     // The body is streamed, so reserve for the sanitized head only.
     let mut sanitized = Vec::with_capacity(head.len() + 64);
-    if let Some((original, ascii)) = &idn {
+    if let Some((request_line, host)) = origin {
+        sanitized.extend_from_slice(request_line.as_bytes());
+        sanitized.extend_from_slice(b"\r\nHost: ");
+        sanitized.extend_from_slice(host.as_bytes());
+    } else if let Some((original, ascii)) = &idn {
         let line = parsed.request_line.replacen(original, ascii, 1);
         sanitized.extend_from_slice(line.as_bytes());
         sanitized.extend_from_slice(b"\r\nHost: ");
@@ -363,7 +373,7 @@ pub(crate) async fn authorize_absolute(
     sanitized.extend_from_slice(b"\r\n");
     for header in &parsed.headers {
         let name = header.name.to_ascii_lowercase();
-        if idn.is_some() && name == "host" {
+        if (origin.is_some() || idn.is_some()) && name == "host" {
             continue;
         }
         if matches!(
@@ -406,20 +416,45 @@ pub(crate) async fn authorize_absolute(
 /// Reads beyond `Content-Length` never reach the client socket, so a pipelined
 /// second request cannot be forwarded or mistaken for body bytes. Writes still
 /// reach the client socket for the origin response.
+///
+/// An absent body length keeps the remaining stream unbounded after the reused
+/// head, which preserves chunked uploads and other framing the restricted path
+/// rejects.
 pub(crate) struct PrefixedStream {
     inner: TcpStream,
     prefix: Vec<u8>,
     offset: usize,
-    body_remaining: usize,
+    body_remaining: Option<usize>,
+    /// Turns true once a bounded request reported its synthetic end.
+    completion: Option<Arc<AtomicBool>>,
+    /// Whether the relay asked to observe a client reset before that end.
+    watch_abort: bool,
+    /// Whether the response side already shut down while the client waited.
+    response_done: bool,
+    /// Waker of a client read parked in the abort watch.
+    watch_waker: Option<Waker>,
 }
 
 impl PrefixedStream {
-    pub(crate) fn new(inner: TcpStream, prefix: Vec<u8>, body_remaining: usize) -> Self {
+    pub(crate) fn new(inner: TcpStream, prefix: Vec<u8>, body_remaining: Option<usize>) -> Self {
+        // Only a bounded request has a synthetic end that must not be forwarded
+        // as an upstream write shutdown.
+        let completion = body_remaining.map(|_| Arc::new(AtomicBool::new(false)));
         Self {
             inner,
             prefix,
             offset: 0,
             body_remaining,
+            completion,
+            watch_abort: false,
+            response_done: false,
+            watch_waker: None,
+        }
+    }
+
+    fn signal_completion(&self) {
+        if let Some(completion) = &self.completion {
+            completion.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -441,10 +476,45 @@ impl AsyncRead for PrefixedStream {
             this.offset += length;
             return Poll::Ready(Ok(()));
         }
-        if this.body_remaining == 0 || buf.remaining() == 0 {
+        let Some(body_remaining) = this.body_remaining else {
+            return Pin::new(&mut this.inner).poll_read(cx, buf);
+        };
+        if body_remaining == 0 {
+            if this.watch_abort {
+                if this.response_done {
+                    // The origin finished its response while the client was
+                    // still waiting, so the request direction can end now and
+                    // release the relay and its admission permit.
+                    this.watch_abort = false;
+                    this.watch_waker = None;
+                    this.signal_completion();
+                    return Poll::Ready(Ok(()));
+                }
+                // Non-consuming observation: a confirmed reset releases the
+                // pending origin, while an orderly FIN, further client data or
+                // a response that already ended keep the synthetic end so the
+                // origin can still finish a delayed response.
+                let mut probe_byte = [0u8; 1];
+                let mut probe = ReadBuf::new(&mut probe_byte);
+                match this.inner.poll_peek(cx, &mut probe) {
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Ready(Ok(_)) => {
+                        this.watch_abort = false;
+                        this.watch_waker = None;
+                    }
+                    Poll::Pending => {
+                        this.watch_waker = Some(cx.waker().clone());
+                        return Poll::Pending;
+                    }
+                }
+            }
+            this.signal_completion();
             return Poll::Ready(Ok(()));
         }
-        let limit = this.body_remaining.min(buf.remaining());
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let limit = body_remaining.min(buf.remaining());
         let read = {
             let unfilled = buf.initialize_unfilled_to(limit);
             let mut limited = ReadBuf::new(unfilled);
@@ -456,14 +526,14 @@ impl AsyncRead for PrefixedStream {
         };
         match read {
             Poll::Ready(Ok(0)) => {
-                this.body_remaining = 0;
+                this.body_remaining = Some(0);
                 Poll::Ready(Err(io::Error::new(
                     ErrorKind::UnexpectedEof,
                     "client closed before the declared HTTP body completed",
                 )))
             }
             Poll::Ready(Ok(length)) => {
-                this.body_remaining -= length;
+                this.body_remaining = Some(body_remaining - length);
                 buf.advance(length);
                 Poll::Ready(Ok(()))
             }
@@ -487,11 +557,31 @@ impl AsyncWrite for PrefixedStream {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.as_mut().get_mut().inner).poll_shutdown(cx)
+        let this = self.as_mut().get_mut();
+        if this.watch_abort && !this.response_done {
+            // The response side shut down while the client was parked in the
+            // abort watch. Wake it so the request direction ends and the relay
+            // releases its permit instead of waiting for the client to write or
+            // close.
+            this.response_done = true;
+            if let Some(waker) = this.watch_waker.take() {
+                waker.wake();
+            }
+        }
+        Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
 
 impl crate::PeekableStream for PrefixedStream {
+    fn bounded_completion(&self) -> Option<Arc<AtomicBool>> {
+        self.completion.clone()
+    }
+
+    fn watch_client_abort(&mut self) {
+        // Only a bounded request hides a later reset behind its synthetic end.
+        self.watch_abort = self.completion.is_some();
+    }
+
     fn poll_peek(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -504,10 +594,18 @@ impl crate::PeekableStream for PrefixedStream {
             buf[..length].copy_from_slice(&remaining[..length]);
             return Poll::Ready(Ok(length));
         }
-        if this.body_remaining == 0 || buf.is_empty() {
+        let Some(body_remaining) = this.body_remaining else {
+            let mut buffered = ReadBuf::new(buf);
+            return this.inner.poll_peek(cx, &mut buffered);
+        };
+        if body_remaining == 0 {
+            this.signal_completion();
             return Poll::Ready(Ok(0));
         }
-        let length = this.body_remaining.min(buf.len());
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let length = body_remaining.min(buf.len());
         let mut limited = ReadBuf::new(&mut buf[..length]);
         match this.inner.poll_peek(cx, &mut limited) {
             Poll::Ready(Ok(0)) => Poll::Ready(Err(io::Error::new(

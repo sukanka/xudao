@@ -34,7 +34,192 @@ pub(crate) fn parse_request_head(head: &[u8]) -> Option<RequestHead<'_>> {
 }
 
 /// Parse an absolute-form `http://` request target into a connection target.
+#[cfg(test)]
 pub(crate) fn parse_forward_target(uri: &str) -> Result<Target> {
+    Ok(split_forward_target(uri)?.0)
+}
+
+/// An absolute-form forward request prepared for origin delivery.
+pub(crate) struct ForwardTarget {
+    /// Routing target parsed from the request authority.
+    pub target: Target,
+    /// Request line with the origin-form target, for example
+    /// `GET /path?x=1 HTTP/1.1`.
+    pub request_line: String,
+    /// ASCII canonical `Host` value. An explicit port is kept and IPv6 stays
+    /// bracketed.
+    pub host: String,
+}
+
+/// Parse a forward request head into its routing target and origin delivery
+/// form.
+///
+/// Only absolute-form request targets are accepted, matching what a client
+/// sends to an HTTP proxy.
+pub(crate) fn parse_forward_request(head: &[u8]) -> Result<ForwardTarget> {
+    let text = std::str::from_utf8(head)
+        .map_err(|_| ProxyError::Protocol("HTTP request head is not valid UTF-8".to_string()))?;
+    let line = text.split("\r\n").next().unwrap_or_default();
+    let mut parts = line.split(' ');
+    let (Some(method), Some(uri), Some(version)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return Err(ProxyError::Protocol(
+            "malformed HTTP request line".to_string(),
+        ));
+    };
+    let (target, suffix, explicit_port) = split_forward_target(uri)?;
+    let origin_form = origin_form(suffix);
+    Ok(ForwardTarget {
+        request_line: format!("{method} {origin_form} {version}"),
+        host: canonical_host(&target, explicit_port),
+        target,
+    })
+}
+
+/// The origin-form request target: path and query only, fragment removed.
+fn origin_form(suffix: &str) -> String {
+    let suffix = suffix.split('#').next().unwrap_or_default();
+    if suffix.starts_with('/') {
+        suffix.to_string()
+    } else if suffix.is_empty() {
+        "/".to_string()
+    } else {
+        // A query can directly follow the authority without a path.
+        format!("/{suffix}")
+    }
+}
+
+/// ASCII canonical `Host` value from the original authority.
+fn canonical_host(target: &Target, explicit_port: bool) -> String {
+    if explicit_port {
+        return target.authority();
+    }
+    match &target.host {
+        TargetHost::Ip(IpAddr::V6(ip)) => format!("[{ip}]"),
+        TargetHost::Ip(ip) => ip.to_string(),
+        TargetHost::Domain(domain) => domain.clone(),
+    }
+}
+
+/// Declared request body length when the head carries one unambiguous
+/// `Content-Length`. `None` keeps the remaining client stream unbounded so
+/// chunked uploads and other framing keep their previous behavior.
+pub(crate) fn declared_body_length(head: &[u8]) -> Option<usize> {
+    let text = std::str::from_utf8(head).ok()?;
+    let mut length = None;
+    for line in text.split("\r\n").skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            return None;
+        }
+        if !name.eq_ignore_ascii_case("content-length") {
+            continue;
+        }
+        let value = value.trim();
+        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let parsed = value.parse::<usize>().ok()?;
+        if length.is_some_and(|previous| previous != parsed) {
+            return None;
+        }
+        length = Some(parsed);
+    }
+    Some(length.unwrap_or(0))
+}
+
+/// Rewrite a validated forward request head for origin delivery.
+///
+/// The request line becomes origin form and the `Host` field is rebuilt from
+/// the request authority. Every other header is preserved byte for byte, except
+/// that the proxy-only `Proxy-Connection` is dropped and an ordinary request
+/// gets `Connection: close`. Closing the origin connection after its response
+/// keeps one client connection mapped to one origin, so a later request on the
+/// same client connection reconnects instead of reaching the wrong origin.
+/// Only a real stream upgrade keeps its original `Connection` and `Upgrade`
+/// headers. A cleartext HTTP/2 offer is commonly declined with an ordinary
+/// response on a reusable HTTP/1.1 connection, so treating the offer alone as a
+/// tunnel would keep the first destination for a later request; it is narrowed
+/// to ordinary HTTP/1.1 close semantics instead.
+///
+/// Returns the rewritten head and whether the request opens a stream upgrade.
+/// An upgraded connection carries traffic after its head, so the caller must
+/// keep streaming it unbounded.
+pub(crate) fn rewrite_forward_head(
+    head: &[u8],
+    request_line: &str,
+    host: &str,
+) -> Result<(Vec<u8>, bool)> {
+    let text = std::str::from_utf8(head)
+        .map_err(|_| ProxyError::Protocol("HTTP request head is not valid UTF-8".to_string()))?;
+    // Offered upgrade protocols decide whether the request may tunnel. A
+    // cleartext HTTP/2 offer alone is not proof of a tunnel.
+    let mut offered = Vec::new();
+    let mut http2_settings = false;
+    // Keep each header with whether it is an `Upgrade` field so an ordinary
+    // request keeps its original header order.
+    let mut headers = Vec::new();
+    for line in text.split("\r\n").skip(1) {
+        if line.is_empty() {
+            continue;
+        }
+        // An unrecognized line is kept verbatim instead of being rejected.
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case("proxy-connection") {
+                continue;
+            }
+            if name.eq_ignore_ascii_case("upgrade") {
+                offered.extend(
+                    value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|protocol| !protocol.is_empty())
+                        .map(str::to_ascii_lowercase),
+                );
+                headers.push((line, true));
+                continue;
+            }
+            if name.eq_ignore_ascii_case("http2-settings") {
+                http2_settings = true;
+                continue;
+            }
+        }
+        headers.push((line, false));
+    }
+    let h2c = http2_settings || offered.iter().any(|protocol| protocol == "h2c");
+    let tunnels = offered.iter().any(|protocol| protocol != "h2c");
+    let declined_h2c = h2c && !tunnels;
+
+    let mut rewritten = Vec::with_capacity(head.len() + 32);
+    rewritten.extend_from_slice(request_line.as_bytes());
+    rewritten.extend_from_slice(b"\r\nHost: ");
+    rewritten.extend_from_slice(host.as_bytes());
+    rewritten.extend_from_slice(b"\r\n");
+    for (line, upgrade) in headers {
+        if upgrade && declined_h2c {
+            continue;
+        }
+        let connection = line
+            .split_once(':')
+            .is_some_and(|(name, _)| name.eq_ignore_ascii_case("connection"));
+        if !tunnels && connection {
+            continue;
+        }
+        rewritten.extend_from_slice(line.as_bytes());
+        rewritten.extend_from_slice(b"\r\n");
+    }
+    if !tunnels {
+        rewritten.extend_from_slice(b"Connection: close\r\n");
+    }
+    rewritten.extend_from_slice(b"\r\n");
+    Ok((rewritten, tunnels))
+}
+
+/// Split an absolute-form request target into its connection target, the raw
+/// suffix after the authority and whether the authority named an explicit port.
+fn split_forward_target(uri: &str) -> Result<(Target, &str, bool)> {
     let Some((scheme, rest)) = uri.split_once("://") else {
         return Err(ProxyError::Protocol(
             "HTTP proxy requests must use CONNECT or an absolute http:// URI".to_string(),
@@ -48,19 +233,20 @@ pub(crate) fn parse_forward_target(uri: &str) -> Result<Target> {
 
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..end];
+    let suffix = &rest[end..];
     if authority.is_empty() || authority.contains('@') {
         return Err(ProxyError::Protocol(
             "invalid HTTP absolute-form authority".to_string(),
         ));
     }
 
-    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
-        let (host, rest) = rest
+    let (host, port, explicit_port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let (host, rest) = after_bracket
             .split_once(']')
             .ok_or_else(|| ProxyError::Protocol(format!("invalid IPv6 authority: {authority}")))?;
-        let port = match rest.strip_prefix(':') {
-            Some(port) => parse_port(port)?,
-            None if rest.is_empty() => 80,
+        let (port, explicit_port) = match rest.strip_prefix(':') {
+            Some(port) => (parse_port(port)?, true),
+            None if rest.is_empty() => (80, false),
             None => {
                 return Err(ProxyError::Protocol(format!(
                     "invalid authority: {authority}"
@@ -70,7 +256,11 @@ pub(crate) fn parse_forward_target(uri: &str) -> Result<Target> {
         let ip = host.parse::<IpAddr>().map_err(|error| {
             ProxyError::Protocol(format!("invalid IPv6 address `{host}`: {error}"))
         })?;
-        return Target::new(TargetHost::Ip(ip), port);
+        return Ok((
+            Target::new(TargetHost::Ip(ip), port)?,
+            suffix,
+            explicit_port,
+        ));
     } else {
         match authority.rsplit_once(':') {
             Some((host, port)) => {
@@ -79,13 +269,13 @@ pub(crate) fn parse_forward_target(uri: &str) -> Result<Target> {
                         "IPv6 target must be bracketed: {authority}"
                     )));
                 }
-                (host, parse_port(port)?)
+                (host, parse_port(port)?, true)
             }
-            None => (authority, 80),
+            None => (authority, 80, false),
         }
     };
     let host = parse_host(host)?;
-    Target::new(host, port)
+    Ok((Target::new(host, port)?, suffix, explicit_port))
 }
 
 fn parse_host(host: &str) -> Result<TargetHost> {

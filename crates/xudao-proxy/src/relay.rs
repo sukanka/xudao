@@ -1,6 +1,7 @@
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, copy_bidirectional};
@@ -13,6 +14,75 @@ where
     B: AsyncRead + AsyncWrite + Unpin,
 {
     Ok(copy_bidirectional(&mut client, &mut remote).await?)
+}
+
+/// Defers the upstream write shutdown of one bounded HTTP forward request.
+///
+/// A bounded request stream reports end-of-file once its declared body has been
+/// replayed. Propagating that as a write shutdown sends FIN while an
+/// asynchronous origin may still be preparing its response, and some servers
+/// treat it as a client abort. This wrapper flushes the pending request bytes
+/// when the bounded request completed instead, so the origin can finish and
+/// close the response; the socket is dropped when the relay ends. A genuine
+/// client end-of-file, as reported for unbounded upgrades, chunked bodies or an
+/// incomplete declared body, keeps the real shutdown. Reads, writes, flush,
+/// counting and cancellation pass through unchanged.
+pub struct DeferredShutdown<S> {
+    inner: S,
+    /// Set by the bounded request stream when its synthetic end was reached.
+    completed: Arc<AtomicBool>,
+}
+
+impl<S> DeferredShutdown<S> {
+    pub fn new(inner: S, completed: Arc<AtomicBool>) -> Self {
+        Self { inner, completed }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for DeferredShutdown<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for DeferredShutdown<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, data)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    /// Flush after the synthetic end of a completed bounded request; a genuine
+    /// client end-of-file still shuts the origin write side down.
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.completed.load(Ordering::Relaxed) {
+            return Pin::new(&mut this.inner).poll_flush(cx);
+        }
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
 }
 
 /// Relay while accumulating byte counters for each direction.
