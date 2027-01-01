@@ -320,6 +320,27 @@ impl ResolverHosts {
             HostMatch::Addresses(_) => None,
         }
     }
+
+    /// The first configured alias target and the final configured address.
+    ///
+    /// Explicit proxy destinations match rules by the first alias, while a
+    /// chain that ends at a configured address entry supplies the numeric
+    /// dial target. Only the configured trie participates: system hosts
+    /// entries and the network never supply that address.
+    pub(crate) fn explicit_alias<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> Option<(&'a str, Option<&'a [IpAddr]>)> {
+        let mut buffer = [0; MAX_HOST_NAME_BYTES];
+        let key = lookup_name(name, &mut buffer)?;
+        match self.configured.find(key)? {
+            HostEntry::Addresses(addresses) => Some((name, Some(addresses.as_slice()))),
+            HostEntry::Alias(target) => match self.configured.follow_alias(target) {
+                Ok(HostMatch::Addresses(addresses)) => Some((target, Some(addresses))),
+                Ok(HostMatch::Alias(_)) | Err(_) => Some((target, None)),
+            },
+        }
+    }
 }
 
 #[cfg(test)]
