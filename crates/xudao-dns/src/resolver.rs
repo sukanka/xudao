@@ -1139,19 +1139,16 @@ impl Resolver {
     /// Apply one configured alias to an explicit proxy name. Only configured
     /// addresses can replace the remote destination, never system hosts.
     pub fn explicit_host<'a>(&'a self, host: &'a str) -> (&'a str, Option<IpAddr>) {
-        let (host, addresses) = match self.hosts.configured_host(host) {
-            Some(HostMatch::Addresses(addresses)) => (host, addresses),
-            Some(HostMatch::Alias(target)) => match self.hosts.configured_host(target) {
-                Some(HostMatch::Addresses(addresses)) => (target, addresses),
-                _ => return (target, None),
-            },
-            None => return (host, None),
+        let Some((host, addresses)) = self.hosts.explicit_alias(host) else {
+            return (host, None);
         };
-        let address = addresses
-            .iter()
-            .copied()
-            .find(IpAddr::is_ipv4)
-            .or_else(|| addresses.first().copied());
+        let address = addresses.and_then(|addresses| {
+            addresses
+                .iter()
+                .copied()
+                .find(IpAddr::is_ipv4)
+                .or_else(|| addresses.first().copied())
+        });
         (host, address.map(|ip| ip.to_canonical()))
     }
 
