@@ -1173,9 +1173,16 @@ TLS 选项、单独指定代理或路由的选项及未知字段会导致校验�
 启用访问策略或设置 `udp: false` 时，非透明监听器总数不得超过 64 个。Android VPN 导入时会
 移除桌面监听器和控制接口。若私有配置仍保留受保护的代理监听器，校验失败。
 
-HTTP 和混合入站转发明文 HTTP 时，若存在访问策略（包括免认证来源）或请求携带代理凭据，
-会移除 `Proxy-Authorization` 和逐跳首部，每个连接只转发一个请求。请求体须由单个
-`Content-Length` 指定，最多 1 MiB。拒绝 `Transfer-Encoding` 和 `Expect`。TLS 使用 `CONNECT`。
+HTTP 和混合入站接受带绝对 URL 的明文 HTTP 请求。内置引擎转发时以路径和查询串为请求目标，
+路径为空时使用 `/`。`Host` 根据 URL 生成，采用 ASCII 格式，保留显式端口和 IPv6 方括号。
+普通请求使用 `Connection: close`，客户端访问下一个 URL 时会重新连接。自定义 `TrafficHandler`
+默认保留绝对 URL。TLS 使用 `CONNECT`。直接请求 `https://` 绝对 URL 会返回 `400 Bad Request`。
+
+若存在访问策略（包括免认证来源）或请求携带代理凭据，xudao 会移除 `Proxy-Authorization`
+和逐跳首部，每个连接只转发一个请求。请求体须由单个 `Content-Length` 指定，最多 1 MiB。
+此类请求不接受 `Transfer-Encoding` 和 `Expect`。无上述限制时，内置引擎支持超过 1 MiB 的上传、
+`Expect: 100-continue`、分块传输和 WebSocket 等协议升级。仅请求升级到 `h2c` 时，
+仍按普通 HTTP/1.1 请求转发。
 
 重载校验失败时，原配置继续生效。更改监听地址、控制接口密钥、代理访问策略或监听器 UDP 开关后须重启守护进程。
 [English](../../config.md#controller-and-proxy-access) · [ADR 0042](../../adr/0042-controller-and-inbound-access.md)
