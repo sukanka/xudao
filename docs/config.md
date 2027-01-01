@@ -2875,13 +2875,21 @@ domains and bypass sniffing.
   failure falls back to normal routing.
 
 HTTP and mixed inbounds accept absolute-form requests such as
-`GET http://host[:port]/... HTTP/1.1` (default port 80). With an access policy,
-including authentication exemptions, or when the request carries proxy
-credentials, xudao strips `Proxy-Authorization` and hop-by-hop headers and
-forwards one request per connection. The body requires a single `Content-Length`
-of at most 1 MiB. `Transfer-Encoding` and `Expect` are rejected. Other plain
-HTTP requests pass through unchanged. Use `CONNECT` for TLS. An absolute
-`https://` URI returns `400 Bad Request`.
+`GET http://host[:port]/... HTTP/1.1` (default port 80). The built-in engine
+uses the path and query as the request target, with `/` for an empty path.
+It builds an ASCII `Host` from the URL, preserving explicit ports and IPv6
+brackets. Ordinary requests use `Connection: close` so the client reconnects
+for the next URL. Custom `TrafficHandler` implementations keep absolute form
+by default. Use `CONNECT` for TLS. An absolute `https://` URI returns
+`400 Bad Request`.
+
+With an access policy (including authentication exemptions) or proxy credentials,
+xudao strips `Proxy-Authorization` and hop-by-hop headers and forwards one request
+per connection. A body requires a single `Content-Length` of at most 1 MiB.
+xudao rejects `Transfer-Encoding` and `Expect` on these requests. Otherwise,
+the built-in engine supports larger uploads, `Expect: 100-continue`, chunked
+bodies and streaming upgrades such as WebSocket. An `h2c` offer alone uses
+ordinary HTTP/1.1 forwarding.
 
 ### 5.4 UDP relay
 
@@ -2979,9 +2987,12 @@ Limitations:
   requests through `lo` so prerouting TPROXY can handle assignment misses.
   Raw replies must fit the path MTU. Kernel UDP NAT is pending.
 - SOCKS5 UDP fragmentation (`FRAG != 0`) is rejected in both directions.
-- A `UDP ASSOCIATE` request with port zero is matched by client IP. Only one
-  such port-less association per client IP is unambiguous; additional port-less
-  associations are ignored for datagram delivery until the first one closes.
+- SOCKS5 UDP first matches the exact client IP and port. Otherwise a single
+  `UDP ASSOCIATE` registration with port zero for that IP receives the datagram.
+  Each unauthenticated association remembers up to 64 admitted client
+  endpoints until it closes. If several port-zero registrations match, all
+  must be unauthenticated and exactly one must have recorded the endpoint.
+  The relay drops ambiguous datagrams.
 - Hysteria2 uses the proxy dialer's UDP socket for its `rsteria2` QUIC transport.
   TCP streams, UDP sessions, and health checks through the same Hysteria2
   connection share that socket's mark and interface binding. UDP sends wait for
