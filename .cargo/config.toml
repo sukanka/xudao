@@ -1,2 +1,14 @@
 [alias]
 xtask = "run --package xtask --"
+[unstable]
+shared-object-storage = true
+
+[profile.dev]
+debug = 0
+incremental = false
+trim-paths = "all"
+
+[profile.test]
+debug = 0
+incremental = false
+trim-paths = "all"
